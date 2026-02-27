@@ -9,12 +9,14 @@ const CONFIG_PATH = path.join(app.getPath('userData'), 'supabase-config.json');
 interface SupabaseConfig {
     url: string;
     anonKey: string;
+    serviceRoleKey?: string;
 }
 
 // Built-in defaults (your project credentials)
 const DEFAULTS: SupabaseConfig = {
     url: 'https://ildkkgjrolcjijwfokek.supabase.co',
     anonKey: '***REDACTED_SUPABASE_ANON_JWT***',
+    serviceRoleKey: ''
 };
 
 function loadConfig(): SupabaseConfig {
@@ -48,6 +50,13 @@ export const supabase: SupabaseClient = createClient(config.url, config.anonKey,
         },
     },
 });
+
+export const supabaseAdmin = config.serviceRoleKey ? createClient(config.url, config.serviceRoleKey, {
+    auth: {
+        autoRefreshToken: false,
+        persistSession: false
+    }
+}) : null;
 
 console.log('[SUPABASE] Client initialized →', config.url);
 
