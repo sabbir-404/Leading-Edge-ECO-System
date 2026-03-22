@@ -97063,9 +97063,17 @@ var SKIP_KEYS = /* @__PURE__ */ new Set([
   "password_hash",
   // already hashed
   "permissions",
-  // JSONB — needs to stay as object for Supabase
-  "le_local_id"
+  // JSONB
+  "le_local_id",
   // mysql sync key
+  // ── NEW: Linkages and Search keys (PlainText for reliability) ──
+  "invoice_number",
+  "sku",
+  "name",
+  "phone",
+  "email",
+  "product_name",
+  "customer_name"
 ]);
 function encryptObject(obj) {
   if (!obj || typeof obj !== "object") return obj;
@@ -97091,9 +97099,7 @@ function decryptObject(obj) {
   if (!obj || typeof obj !== "object") return obj;
   const result = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (v === null || v === void 0 || SKIP_KEYS.has(k)) {
-      result[k] = v;
-    } else if (typeof v === "string" && (v.startsWith("e1:") || v.startsWith("e2:"))) {
+    if (typeof v === "string" && (v.startsWith("e1:") || v.startsWith("e2:"))) {
       const plain = decryptField(v);
       if (plain.startsWith("{") || plain.startsWith("[")) {
         try {
@@ -97209,6 +97215,14 @@ async function processEntry(entry) {
     await removePendingWrite(entry.id).catch(() => {
     });
     entry.onSuccess?.({ success: true });
+    try {
+      import_electron6.BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) {
+          win.webContents.send("data-updated", entry.table);
+        }
+      });
+    } catch {
+    }
   } catch (err) {
     entry.retries++;
     await incrementRetryCount(entry.id).catch(() => {
@@ -97948,9 +97962,32 @@ function registerHandlers() {
     return { success: true };
   });
   import_electron10.ipcMain.handle("get-products", async () => {
-    const { data: data2, error } = await supabase_default.from("products").select("*, unit:units(name,symbol), group:stock_groups(name)").order("name");
-    if (error) throw error;
-    return (data2 || []).map((p) => ({ ...p, unit_name: p.unit?.name || null, unit_symbol: p.unit?.symbol || null, group_name: p.group?.name || null }));
+    let allData = [];
+    let from = 0;
+    const PAGE_SIZE = 1e3;
+    let hasMore = true;
+    try {
+      while (hasMore) {
+        const { data: data2, error } = await supabase_default.from("products").select("*, unit:units(name,symbol), group:stock_groups(name)").order("name").range(from, from + PAGE_SIZE - 1);
+        if (error) throw error;
+        if (!data2 || data2.length === 0) {
+          hasMore = false;
+        } else {
+          allData = [...allData, ...data2];
+          from += PAGE_SIZE;
+          if (data2.length < PAGE_SIZE) hasMore = false;
+        }
+      }
+      return allData.map((p) => ({
+        ...p,
+        unit_name: p.unit?.name || null,
+        unit_symbol: p.unit?.symbol || null,
+        group_name: p.group?.name || null
+      }));
+    } catch (error) {
+      console.error("[IPC] get-products error:", error);
+      throw error;
+    }
   });
   import_electron10.ipcMain.handle("get-product", async (_e, id) => {
     const { data: data2, error } = await supabase_default.from("products").select("*, unit:units(name,symbol), group:stock_groups(name)").eq("id", id).maybeSingle();
@@ -97968,11 +98005,22 @@ function registerHandlers() {
     return { success: true, id: data2.id };
   });
   import_electron10.ipcMain.handle("update-product", async (_e, product) => {
-    const { id, name, sku, category, purchasePrice, sellingPrice, taxRate, hsnCode, description, unit, stockGroup, imagePath, quantity, locationRow, locationRack, locationBin } = product;
+    const { id, name, sku, category, purchasePrice, sellingPrice, taxRate, hsnCode, description, unit, stockGroup, imagePath, quantity, locationRow, locationRack, locationBin, changedBy } = product;
     const { data: uRow } = await supabase_default.from("units").select("id").eq("name", unit).maybeSingle();
     const { data: gRow } = await supabase_default.from("stock_groups").select("id").eq("name", stockGroup).maybeSingle();
-    const { error } = await supabase_default.from("products").update({ name, sku: sku || "", category: category || "", purchase_price: purchasePrice || 0, selling_price: sellingPrice || 0, tax_rate: taxRate || 0, hsn_code: hsnCode || "", description: description || "", unit_id: uRow?.id || null, stock_group_id: gRow?.id || null, image_path: imagePath || "", quantity: quantity || 0, location_row: locationRow || null, location_rack: locationRack || null, location_bin: locationBin || null }).eq("id", id);
+    const { data: oldProd } = await supabase_default.from("products").select("purchase_price, selling_price").eq("id", id).maybeSingle();
+    const { error } = await supabase_default.from("products").update({ name, sku: sku || "", category: category || "", purchase_price: purchasePrice || 0, selling_price: sellingPrice || 0, tax_rate: taxRate || 0, hsn_code: hsnCode || "", description: description || "", unit_id: uRow?.id || null, stock_group_id: gRow?.id || null, image_path: imagePath || "", quantity: quantity || 0, location_row: locationRow || null, location_rack: locationRack || null, location_bin: locationBin || null, last_modified: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", id);
     if (error) throw error;
+    if (oldProd && (oldProd.purchase_price !== (purchasePrice || 0) || oldProd.selling_price !== (sellingPrice || 0))) {
+      await supabase_default.from("product_price_history").insert({
+        product_id: id,
+        old_purchase_price: oldProd.purchase_price,
+        new_purchase_price: purchasePrice || 0,
+        old_selling_price: oldProd.selling_price,
+        new_selling_price: sellingPrice || 0,
+        changed_by: changedBy || "Admin"
+      });
+    }
     syncProductToMySQL({ localId: id, name, sku: sku || "", category: category || "", sellingPrice: sellingPrice || 0, description: description || "", imagePath: imagePath || "", quantity: quantity || 0 });
     return { success: true };
   });
@@ -97981,11 +98029,21 @@ function registerHandlers() {
     if (error) throw error;
     return { success: true };
   });
-  import_electron10.ipcMain.handle("search-products-detailed", async (_e, query) => {
-    const q = `%${query}%`;
-    const { data: data2, error } = await supabase_default.from("products").select("*, unit:units(symbol), group:stock_groups(name)").or(`name.ilike.${q},sku.ilike.${q},category.ilike.${q}`).limit(20);
+  import_electron10.ipcMain.handle("get-product-price-history", async () => {
+    const { data: data2, error } = await supabase_default.from("product_price_history").select("*, products(name, sku)").order("created_at", { ascending: false });
     if (error) throw error;
-    return (data2 || []).map((p) => ({ ...p, unit_symbol: p.unit?.symbol || null, group_name: p.group?.name || null }));
+    return data2;
+  });
+  import_electron10.ipcMain.handle("search-products-detailed", async (_e, query) => {
+    if (!query || query.trim().length < 1) return [];
+    const q = `%${query}%`;
+    const { data: data2, error } = await supabase_default.from("products").select("*, unit:units(symbol), group:stock_groups(name)").or(`name.ilike.${q},sku.ilike.${q},category.ilike.${q}`).order("name").limit(50);
+    if (error) throw error;
+    return (data2 || []).map((p) => ({
+      ...p,
+      unit_symbol: p.unit?.symbol || null,
+      group_name: p.group?.name || null
+    }));
   });
   import_electron10.ipcMain.handle("search-billing-customers", async (_e, query) => {
     const cached = search("billing_customers", ["name", "phone"], query);
@@ -98025,18 +98083,20 @@ function registerHandlers() {
       discount_total,
       installation_charge: installation_charge || 0,
       installation_note: installation_note || "",
-      grand_total
+      grand_total,
+      platform: "desktop"
     };
     enqueue({
       table: "bills",
       operation: "insert",
       data: billRow,
-      onSuccess: async (res) => {
+      onSuccess: async () => {
         if (items && items.length > 0) {
           const { data: savedBill } = await supabase_default.from("bills").select("id").eq("invoice_number", invoiceNumber).maybeSingle();
-          if (savedBill?.id) {
+          const savedBillId = savedBill?.id;
+          if (savedBillId) {
             const billItems = items.map((item) => ({
-              bill_id: savedBill.id,
+              bill_id: savedBillId,
               product_id: item.product_id,
               product_name: item.product_name,
               sku: item.sku || "",
@@ -98064,6 +98124,8 @@ function registerHandlers() {
                 });
               }
             }
+          } else {
+            console.error("[create-bill] Failed to find saved bill ID for items mapping:", invoiceNumber);
           }
         }
       }
@@ -98085,6 +98147,7 @@ function registerHandlers() {
     if (!bill) return null;
     const { data: items } = await supabase_default.from("bill_items").select("*, product:products(image_path)").eq("bill_id", billId);
     const decBill = decryptObject(bill);
+    const decItems = decryptRows(items || []);
     const cust = bill.customer || {};
     return {
       ...decBill,
@@ -98092,8 +98155,40 @@ function registerHandlers() {
       customer_phone: decryptField(cust.phone) || null,
       customer_email: decryptField(cust.email) || null,
       customer_address: decryptField(cust.address) || null,
-      items: (items || []).map((i2) => ({ ...i2, image_path: i2.product?.image_path || null }))
+      items: decItems.map((i2) => ({ ...i2, image_path: i2.product?.image_path || null }))
     };
+  });
+  import_electron10.ipcMain.handle("delete-bill", async (_e, { billId, reason, deletedBy }) => {
+    const { data: bill } = await supabase_default.from("bills").select("*").eq("id", billId).maybeSingle();
+    if (!bill) throw new Error("Bill not found");
+    const { data: items } = await supabase_default.from("bill_items").select("*").eq("bill_id", billId);
+    await supabase_default.from("bill_audit").insert({
+      bill_id: billId,
+      field_changed: "DELETED",
+      old_value: bill.invoice_number,
+      new_value: reason || "User requested deletion",
+      changed_by: deletedBy || "Admin"
+    });
+    if (items && items.length > 0) {
+      for (const i2 of items) {
+        if (i2.product_id && i2.quantity) {
+          try {
+            await supabase_default.rpc("increment_product_qty", { p_id: i2.product_id, qty: i2.quantity });
+          } catch (err) {
+            console.error("Failed to restore stock for product", i2.product_id, err);
+          }
+        }
+      }
+    }
+    await supabase_default.from("bill_items").delete().eq("bill_id", billId);
+    const { error } = await supabase_default.from("bills").delete().eq("id", billId);
+    if (error) throw error;
+    return { success: true };
+  });
+  import_electron10.ipcMain.handle("get-customer-bills", async (_e, customerId) => {
+    const { data: data2, error } = await supabase_default.from("bills").select("id, invoice_number, grand_total, created_at").eq("customer_id", customerId).order("created_at", { ascending: false }).limit(20);
+    if (error) throw error;
+    return (data2 || []).map((b) => decryptObject(b));
   });
   import_electron10.ipcMain.handle("update-bill", async (_e, billData) => {
     const { bill_id, items, subtotal, discount_total, installation_charge, installation_note, grand_total, changed_by } = billData;
@@ -98205,7 +98300,10 @@ function registerHandlers() {
     return decryptRows(filtered);
   });
   import_electron10.ipcMain.handle("create-user", async (_e, user) => {
-    const { username, password, fullName, role, groupId, email, phone } = user;
+    const { username, password, fullName, role, groupId, email, phone, requestingUserRole } = user;
+    if (role === "superadmin" && requestingUserRole !== "superadmin") {
+      return { success: false, error: "Only Super Admins can create other Super Admins." };
+    }
     if (!username?.trim()) return { success: false, error: "Username is required" };
     if (!password || password.length < 4) return { success: false, error: "Password must be at least 4 characters" };
     if (!supabaseAdmin) return { success: false, error: "Database Admin Key not configured in settings. Cannot create users." };
@@ -98227,8 +98325,11 @@ function registerHandlers() {
     return { success: true, id: localRow?.id || 0 };
   });
   import_electron10.ipcMain.handle("update-user", async (_e, user) => {
-    const { id, fullName, role, email, phone, isActive, password, groupId } = user;
+    const { id, fullName, role, email, phone, isActive, password, groupId, requestingUserRole } = user;
     const isActiveValue = isActive === void 0 || isActive === null ? 1 : Number(isActive) ? 1 : 0;
+    if (role === "superadmin" && requestingUserRole !== "superadmin") {
+      throw new Error("Only Super Admins can assign the Super Admin role.");
+    }
     if (!supabaseAdmin) throw new Error("Database Admin Key not configured in settings.");
     const updatePayload = {
       full_name: fullName,
@@ -98383,7 +98484,19 @@ function registerHandlers() {
     return data2 || {};
   });
   import_electron10.ipcMain.handle("update-settings", async (_e, s2) => {
-    const { error } = await supabase_default.from("companies").update({ name: s2.name, mailing_name: s2.mailingName || "", address: s2.address || "", country: s2.country || "Bangladesh", state: s2.state || "", phone: s2.phone || "", email: s2.email || "", financial_year_from: s2.financialYearFrom || "", books_begin_from: s2.booksBeginFrom || "", base_currency_symbol: s2.currencySymbol || "\u09F3" }).eq("id", 1);
+    const { error } = await supabase_default.from("companies").update({
+      name: s2.name,
+      mailing_name: s2.mailingName || "",
+      address: s2.address || "",
+      country: s2.country || "Bangladesh",
+      state: s2.state || "",
+      phone: s2.phone || "",
+      email: s2.email || "",
+      financial_year_from: s2.financialYearFrom || "",
+      books_begin_from: s2.booksBeginFrom || "",
+      base_currency_symbol: s2.currencySymbol || "\u09F3",
+      max_exchanges_per_bill: s2.maxExchangesPerBill || 1
+    }).eq("id", 1);
     if (error) throw error;
     return { success: true };
   });
@@ -99208,6 +99321,11 @@ function registerHandlers() {
       return { success: true, id: data2.id };
     }
   });
+  import_electron10.ipcMain.handle("get-bill-exchange-count", async (_e, billId) => {
+    const { count, error } = await supabase_default.from("exchange_orders").select("*", { count: "exact", head: true }).eq("original_bill_id", billId);
+    if (error) throw error;
+    return count || 0;
+  });
   import_electron10.ipcMain.handle("hrm-delete-employee", async (_e, id) => {
     const { error } = await supabase_default.from("hrm_employees").delete().eq("id", id);
     if (error) throw error;
@@ -99296,6 +99414,8 @@ function registerHandlers() {
     return { success: true };
   });
   import_electron10.ipcMain.handle("crm-get-customers", async () => {
+    const cached = get2("billing_customers");
+    if (cached) return cached;
     const { data: data2, error } = await supabase_default.from("billing_customers").select("*").order("name");
     if (error) throw error;
     return decryptRows(data2 || []);
@@ -99421,11 +99541,11 @@ function registerHandlers() {
     const { data: exchanges } = await supabase_default.from("exchange_orders").select("*").eq("customer_id", id).order("created_at", { ascending: false });
     return {
       customer: decryptObject(cust),
-      addresses: addresses || [],
-      payments: payments || [],
-      bills: bills || [],
+      addresses: decryptRows(addresses || []),
+      payments: decryptRows(payments || []),
+      bills: decryptRows(bills || []),
       quotations: decryptRows(quotations || []),
-      exchanges: exchanges || []
+      exchanges: decryptRows(exchanges || [])
     };
   });
   import_electron10.ipcMain.handle("add-customer-payment", async (_e, payment) => {
