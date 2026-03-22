@@ -97073,7 +97073,13 @@ var SKIP_KEYS = /* @__PURE__ */ new Set([
   "phone",
   "email",
   "product_name",
-  "customer_name"
+  "customer_name",
+  "platform",
+  "status",
+  "type",
+  "device_type",
+  "employee_code",
+  "crm_state"
 ]);
 function encryptObject(obj) {
   if (!obj || typeof obj !== "object") return obj;
@@ -97748,12 +97754,12 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("email-get-inbox", async (_e, userId) => {
     const { data: data2, error } = await supabase_default.from("system_emails").select("*, sender:sender_id(full_name, email)").eq("receiver_id", userId).eq("is_deleted_by_receiver", false).order("created_at", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("email-get-sent", async (_e, userId) => {
     const { data: data2, error } = await supabase_default.from("system_emails").select("*, receiver:receiver_id(full_name, email)").eq("sender_id", userId).eq("is_deleted_by_sender", false).order("created_at", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("email-send", async (_e, emailPayload) => {
     const { senderId, receiverId, subject, body } = emailPayload;
@@ -97781,7 +97787,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-groups", async () => {
     const { data: data2, error } = await supabase_default.from("groups").select("*, parent:groups!parent_group_id(name)").order("name");
     if (error) throw error;
-    return (data2 || []).map((g) => ({ ...g, parent_name: g.parent?.name || null }));
+    return decryptRows(data2 || []).map((g) => ({ ...g, parent_name: g.parent?.name || null }));
   });
   import_electron10.ipcMain.handle("create-group", async (_e, group) => {
     const { name, parent: parent2, nature } = group;
@@ -97802,7 +97808,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-ledgers", async () => {
     const { data: data2, error } = await supabase_default.from("ledgers").select("*, group:groups(name)").order("name");
     if (error) throw error;
-    return (data2 || []).map((l) => ({ ...l, group_name: l.group?.name || null }));
+    return decryptRows(data2 || []).map((l) => ({ ...l, group_name: l.group?.name || null }));
   });
   import_electron10.ipcMain.handle("create-ledger", async (_e, ledger) => {
     const { name, group, openingBalance, type, mailingName, address, gstin } = ledger;
@@ -97819,7 +97825,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-vouchers", async () => {
     const { data: data2, error } = await supabase_default.from("vouchers").select("*, voucher_entries(ledger_id, amount, type, ledger:ledgers(name))").order("date", { ascending: false }).order("id", { ascending: false });
     if (error) throw error;
-    return (data2 || []).map((v) => ({ ...v, particulars: v.voucher_entries?.map((e2) => e2.ledger?.name).filter(Boolean).join(", ") || "" }));
+    return decryptRows(data2 || []).map((v) => ({ ...v, particulars: v.voucher_entries?.map((e2) => e2.ledger?.name).filter(Boolean).join(", ") || "" }));
   });
   import_electron10.ipcMain.handle("create-voucher", async (_e, voucher) => {
     const { voucherType, voucherDate, narration, rows } = voucher;
@@ -97844,7 +97850,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-units", async () => {
     const { data: data2, error } = await supabase_default.from("units").select("*").order("name");
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("create-unit", async (_e, unit) => {
     const { data: data2, error } = await supabase_default.from("units").insert({ name: unit.name, symbol: unit.symbol, precision: unit.precision || 0, company_id: 1 }).select("id").single();
@@ -97859,7 +97865,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-stock-groups", async () => {
     const { data: data2, error } = await supabase_default.from("stock_groups").select("*, parent:stock_groups!parent_id(name)").order("name");
     if (error) throw error;
-    return (data2 || []).map((g) => ({ ...g, parent_name: g.parent?.name || null }));
+    return decryptRows(data2 || []).map((g) => ({ ...g, parent_name: g.parent?.name || null }));
   });
   import_electron10.ipcMain.handle("create-stock-group", async (_e, group) => {
     let parentId = null;
@@ -97879,7 +97885,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-stock-items", async () => {
     const { data: data2, error } = await supabase_default.from("stock_items").select("*, group:stock_groups(name), unit:units(name,symbol)").order("name");
     if (error) throw error;
-    return (data2 || []).map((i2) => ({ ...i2, group_name: i2.group?.name || null, unit_name: i2.unit?.name || null, unit_symbol: i2.unit?.symbol || null }));
+    return decryptRows(data2 || []).map((i2) => ({ ...i2, group_name: i2.group?.name || null, unit_name: i2.unit?.name || null, unit_symbol: i2.unit?.symbol || null }));
   });
   import_electron10.ipcMain.handle("create-stock-item", async (_e, item) => {
     const { name, group, unit, openingQty, openingRate } = item;
@@ -97898,7 +97904,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-companies", async () => {
     const { data: data2, error } = await supabase_default.from("companies").select("*").order("name");
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("create-company", async (_e, c) => {
     const { data: data2, error } = await supabase_default.from("companies").insert({ name: c.name, mailing_name: c.mailingName || c.name, address: c.address || "", country: c.country || "Bangladesh", state: c.state || "", phone: c.phone || "", email: c.email || "", financial_year_from: c.financialYearFrom || "", books_begin_from: c.booksBeginFrom || "", base_currency_symbol: c.currencySymbol || "\u09F3" }).select("id").single();
@@ -97929,7 +97935,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-godowns", async () => {
     const { data: data2, error } = await supabase_default.from("godowns").select("*").order("name");
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("create-godown", async (_e, g) => {
     const { error } = await supabase_default.from("godowns").insert({
@@ -98039,7 +98045,7 @@ function registerHandlers() {
     const q = `%${query}%`;
     const { data: data2, error } = await supabase_default.from("products").select("*, unit:units(symbol), group:stock_groups(name)").or(`name.ilike.${q},sku.ilike.${q},category.ilike.${q}`).order("name").limit(50);
     if (error) throw error;
-    return (data2 || []).map((p) => ({
+    return decryptRows(data2 || []).map((p) => ({
       ...p,
       unit_symbol: p.unit?.symbol || null,
       group_name: p.group?.name || null
@@ -98055,18 +98061,34 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("create-billing-customer", async (_e, customer) => {
     const { name, phone, email, address } = customer;
     if (phone) {
-      const existing = search("billing_customers", ["phone"], phone)?.find((c) => c.phone === phone);
+      const { data: existing } = await supabase_default.from("billing_customers").select("*").eq("phone", phone).maybeSingle();
       if (existing) {
-        const updates = { name: name || existing.name, email: email || existing.email, address: address || existing.address };
-        enqueue({ table: "billing_customers", operation: "update", data: updates, filter: [{ column: "id", value: existing.id }] });
+        const updates = {
+          name: name || existing.name,
+          email: email || existing.email,
+          address: address || existing.address
+        };
+        await supabase_default.from("billing_customers").update(updates).eq("id", existing.id);
+        const updated = { ...existing, ...updates };
         updateOne("billing_customers", (r2) => r2.id === existing.id, updates);
-        return { ...existing, ...updates };
+        return updated;
       }
     }
-    const newCustomer = { name, phone: phone || null, email: email || "", address: address || "", total_bills: 0 };
-    enqueue({ table: "billing_customers", operation: "insert", data: newCustomer });
-    addOne("billing_customers", { ...newCustomer, id: Date.now() });
-    return newCustomer;
+    const payload = {
+      name: name || "Walk-in",
+      phone: phone || null,
+      email: email || null,
+      address: address || null
+    };
+    const { data: inserted, error } = await supabase_default.from("billing_customers").insert(payload).select("*").single();
+    if (error || !inserted) {
+      console.error("[create-billing-customer] Insert error:", error);
+      return { ...payload, id: null };
+    }
+    addOne("billing_customers", inserted);
+    const { BrowserWindow: BrowserWindow5 } = require("electron");
+    BrowserWindow5.getAllWindows().forEach((win) => win.webContents.send("data-updated", "billing_customers"));
+    return inserted;
   });
   import_electron10.ipcMain.handle("create-bill", async (_e, billData) => {
     const { customer_id, billed_by, items, subtotal, discount_total, installation_charge, installation_note, grand_total } = billData;
@@ -98132,8 +98154,15 @@ function registerHandlers() {
     });
     return { success: true, invoice_number: invoiceNumber, queued: true };
   });
-  import_electron10.ipcMain.handle("get-bills", async () => {
-    const { data: data2, error } = await supabase_default.from("bills").select("*, customer:billing_customers(name,phone)").order("created_at", { ascending: false });
+  import_electron10.ipcMain.handle("get-bills", async (_e, opts) => {
+    const isAdmin = opts?.isSuperadmin === true;
+    const seeAll = isAdmin || opts?.canSeeAllBills === true;
+    const caller = opts?.callerUsername || "";
+    let query = supabase_default.from("bills").select("*, customer:billing_customers(name,phone)").order("created_at", { ascending: false });
+    if (!seeAll && caller) {
+      query = query.eq("billed_by", caller);
+    }
+    const { data: data2, error } = await query;
     if (error) throw error;
     return (data2 || []).map((b) => {
       const dec = decryptObject(b);
@@ -98198,34 +98227,67 @@ function registerHandlers() {
     const auditRows = [];
     if (Math.abs(oldBill.subtotal - subtotal) > 0.01) auditRows.push({ bill_id, field_changed: "subtotal", old_value: String(oldBill.subtotal), new_value: String(subtotal), changed_by });
     if (Math.abs(oldBill.grand_total - grand_total) > 0.01) auditRows.push({ bill_id, field_changed: "grand_total", old_value: String(oldBill.grand_total), new_value: String(grand_total), changed_by });
-    if (auditRows.length) await supabase_default.from("bill_audit").insert(auditRows);
     for (const oi of oldItems || []) {
-      try {
-        await supabase_default.from("products").update({ quantity: supabase_default.sql`quantity + ${oi.quantity}` }).eq("id", oi.product_id);
-      } catch {
-      }
-    }
-    await supabase_default.from("bills").update({ subtotal, discount_total, installation_charge: installation_charge || 0, installation_note: installation_note || "", grand_total }).eq("id", bill_id);
-    await supabase_default.from("bill_items").delete().eq("bill_id", bill_id);
-    if (items.length) {
-      await supabase_default.from("bill_items").insert(items.map((i2) => ({ bill_id, product_id: i2.product_id, product_name: i2.product_name, sku: i2.sku || "", quantity: i2.quantity, mrp: i2.mrp, discount_pct: i2.discount_pct || 0, discount_amt: i2.discount_amt || 0, price: i2.price })));
-      for (const i2 of items) {
+      if (oi.product_id && oi.quantity) {
         try {
-          await supabase_default.from("products").update({ quantity: supabase_default.sql`GREATEST(quantity - ${i2.quantity}, 0)` }).eq("id", i2.product_id);
+          await supabase_default.rpc("increment_product_qty", { p_id: oi.product_id, qty: oi.quantity });
         } catch {
         }
       }
+    }
+    const updates = {
+      subtotal,
+      discount_total,
+      installation_charge: installation_charge || 0,
+      installation_note: installation_note || "",
+      grand_total,
+      is_altered: true
+    };
+    const encUpdates = encryptObject(updates);
+    await supabase_default.from("bills").update(encUpdates).eq("id", bill_id);
+    await supabase_default.from("bill_items").delete().eq("bill_id", bill_id);
+    if (items && items.length) {
+      const newItems = items.map((i2) => encryptObject({
+        bill_id,
+        product_id: i2.product_id,
+        product_name: i2.product_name,
+        sku: i2.sku || "",
+        quantity: i2.quantity,
+        mrp: i2.mrp,
+        discount_pct: i2.discount_pct || 0,
+        discount_amt: i2.discount_amt || 0,
+        price: i2.price
+      }));
+      await supabase_default.from("bill_items").insert(newItems);
+      for (const i2 of items) {
+        if (i2.product_id && i2.quantity) {
+          try {
+            await supabase_default.rpc("decrement_product_qty", { p_id: i2.product_id, qty: i2.quantity });
+          } catch {
+          }
+        }
+      }
+    }
+    if (auditRows.length) {
+      const encAudit = auditRows.map(encryptObject);
+      await supabase_default.from("bill_audit").insert(encAudit);
+    }
+    try {
+      import_electron10.BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send("data-updated", "bills");
+      });
+    } catch {
     }
     return { success: true };
   });
   import_electron10.ipcMain.handle("get-bill-audit", async (_e, billId) => {
     const { data: data2 } = await supabase_default.from("bill_audit").select("*").eq("bill_id", billId).order("changed_at", { ascending: false });
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("get-purchase-bills", async () => {
     const { data: data2, error } = await supabase_default.from("purchase_bills").select("*, supplier:ledgers(name)").order("bill_date", { ascending: false }).order("id", { ascending: false });
     if (error) throw error;
-    return (data2 || []).map((b) => ({ ...b, supplier_name: b.supplier?.name || null }));
+    return decryptRows(data2 || []).map((b) => ({ ...b, supplier_name: b.supplier?.name || null }));
   });
   import_electron10.ipcMain.handle("create-purchase-bill", async (_e, bill) => {
     const { billNumber, billDate, dueDate, supplierLedgerId, narration, items } = bill;
@@ -98563,7 +98625,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-notifications", async (_e, userId) => {
     const { data: data2, error } = await supabase_default.from("notifications").select("*, sender:users!sender_id(full_name)").or(`recipient_id.eq.${userId},recipient_id.is.null`).order("created_at", { ascending: false }).limit(100);
     if (error) throw error;
-    return (data2 || []).map((n) => ({ ...n, sender_name: n.sender?.full_name || null }));
+    return decryptRows(data2 || []).map((n) => ({ ...n, sender_name: n.sender?.full_name || null }));
   });
   import_electron10.ipcMain.handle("send-notification", async (_e, notification) => {
     const { title, message, senderId, recipientIds } = notification;
@@ -98619,7 +98681,7 @@ function registerHandlers() {
       if (e2.type === "Dr") em[e2.ledger_id].dr += e2.amount;
       else em[e2.ledger_id].cr += e2.amount;
     }
-    return (data2 || []).map((l) => ({ ...l, group_name: l.group?.name, nature: l.group?.nature, total_debit: em[l.id]?.dr || 0, total_credit: em[l.id]?.cr || 0 }));
+    return decryptRows(data2 || []).map((l) => ({ ...l, group_name: l.group?.name, nature: l.group?.nature, total_debit: em[l.id]?.dr || 0, total_credit: em[l.id]?.cr || 0 }));
   });
   import_electron10.ipcMain.handle("report-profit-and-loss", async () => {
     const { data: data2 } = await supabase_default.from("ledgers").select("id,name,opening_balance,opening_balance_type,group:groups!inner(name,nature)").in("groups.nature", ["Income", "Expenses"]).order("name");
@@ -98630,7 +98692,7 @@ function registerHandlers() {
       if (e2.type === "Dr") em[e2.ledger_id].dr += e2.amount;
       else em[e2.ledger_id].cr += e2.amount;
     }
-    return (data2 || []).map((l) => ({ ...l, group_name: l.group?.name, nature: l.group?.nature, total_debit: em[l.id]?.dr || 0, total_credit: em[l.id]?.cr || 0 }));
+    return decryptRows(data2 || []).map((l) => ({ ...l, group_name: l.group?.name, nature: l.group?.nature, total_debit: em[l.id]?.dr || 0, total_credit: em[l.id]?.cr || 0 }));
   });
   import_electron10.ipcMain.handle("report-stock-summary", async () => {
     const { data: products } = await supabase_default.from("products").select("id,name,sku,category,quantity,purchase_price,selling_price,image_path,unit:units(symbol)").order("name");
@@ -98656,14 +98718,14 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-make-orders", async () => {
     const { data: data2, error } = await supabase_default.from("make_orders").select("*, salesman:users(full_name)").order("created_at", { ascending: false });
     if (error) throw error;
-    return (data2 || []).map((o) => ({ ...o, salesman_name: o.salesman?.full_name || "Unassigned" }));
+    return decryptRows(data2 || []).map((o) => ({ ...o, salesman_name: o.salesman?.full_name || "Unassigned" }));
   });
   import_electron10.ipcMain.handle("get-salesmen", async () => {
     const { data: grp } = await supabase_default.from("user_groups").select("id").eq("name", "Salesman").maybeSingle();
     if (!grp) return [];
     const { data: data2, error } = await supabase_default.from("users").select("id, username, full_name, email").eq("group_id", grp.id).eq("is_active", 1);
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("approve-make-order", async (_e, { orderId, approvedBy }) => {
     const { error } = await supabase_default.from("make_orders").update({
@@ -98730,7 +98792,7 @@ function registerHandlers() {
   });
   import_electron10.ipcMain.handle("get-make-order-updates", async (_e, orderId) => {
     const { data: data2 } = await supabase_default.from("make_order_updates").select("*").eq("order_id", orderId).order("created_at");
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("delete-make-order", async (_e, id) => {
     await supabase_default.from("make_order_updates").delete().eq("order_id", id);
@@ -98755,7 +98817,7 @@ function registerHandlers() {
     let q = supabase_default.from("system_audit_log").select("*").order("performed_at", { ascending: false }).limit(limit || 200);
     if (module2) q = q.eq("module", module2);
     const { data: data2 } = await q;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("stage-bill-alteration", async (_e, { billId, changes, reason, changedBy }) => {
     const { data: currentBill } = await supabase_default.from("bills").select("*").eq("id", billId).maybeSingle();
@@ -98828,7 +98890,7 @@ function registerHandlers() {
   });
   import_electron10.ipcMain.handle("get-shipment-history", async (_e, shipmentId) => {
     const { data: data2 } = await supabase_default.from("shipping_status_log").select("*").eq("shipment_id", shipmentId).order("created_at");
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("update-shipment-status", async (_e, { shipmentId, billId, status, note, updatedBy, userRole, imagePath }) => {
     const upd = { status, updated_by: updatedBy, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
@@ -99204,17 +99266,17 @@ function registerHandlers() {
   });
   import_electron10.ipcMain.handle("make-get-order-parts", async (_e, orderId) => {
     const { data: data2 } = await supabase_default.from("make_order_parts").select("*").eq("order_id", orderId).order("sort_order").order("id");
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("make-upsert-part", async (_e, part) => {
     if (part.id) {
       const { data: data2, error } = await supabase_default.from("make_order_parts").update({ part_name: part.part_name, length: part.length, width: part.width, height: part.height, notes: part.notes, sort_order: part.sort_order }).eq("id", part.id).select().maybeSingle();
       if (error) return { error: error.message };
-      return data2;
+      return decryptObject(data2);
     } else {
       const { data: data2, error } = await supabase_default.from("make_order_parts").insert({ order_id: part.order_id, part_name: part.part_name, length: part.length || "", width: part.width || "", height: part.height || "", notes: part.notes || "", sort_order: part.sort_order || 0 }).select().maybeSingle();
       if (error) return { error: error.message };
-      return data2;
+      return decryptObject(data2);
     }
   });
   import_electron10.ipcMain.handle("make-delete-part", async (_e, partId) => {
@@ -99257,7 +99319,7 @@ function registerHandlers() {
   });
   import_electron10.ipcMain.handle("make-get-alteration-log", async (_e, orderId) => {
     const { data: data2 } = await supabase_default.from("make_order_alteration_log").select("*").eq("order_id", orderId).order("altered_at", { ascending: false });
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("make-get-dashboard-stats", async () => {
     const { data: allOrders } = await supabase_default.from("make_orders").select("status, priority, created_at, furniture_name, designer_name, id").order("created_at", { ascending: false });
@@ -99308,7 +99370,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("hrm-get-employees", async () => {
     const { data: data2, error } = await supabase_default.from("hrm_employees").select("*").order("name");
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("hrm-upsert-employee", async (_e, emp) => {
     if (emp.id) {
@@ -99336,7 +99398,7 @@ function registerHandlers() {
     if (date) q = q.eq("date", date);
     const { data: data2, error } = await q.order("date", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("hrm-mark-attendance", async (_e, att) => {
     const { error } = await supabase_default.from("hrm_attendance").upsert({
@@ -99352,7 +99414,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("hrm-get-leaves", async () => {
     const { data: data2, error } = await supabase_default.from("hrm_leaves").select("*, employee:employee_id(name)").order("created_at", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("hrm-request-leave", async (_e, leave) => {
     const { data: data2, error } = await supabase_default.from("hrm_leaves").insert(leave).select("id").single();
@@ -99370,12 +99432,12 @@ function registerHandlers() {
     if (year) q = q.eq("year", year);
     const { data: data2, error } = await q.order("created_at", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("get-godowns", async () => {
     const { data: data2, error } = await supabase_default.from("godowns").select("*").order("name");
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("create-godown", async (_e, godown) => {
     const { data: data2, error } = await supabase_default.from("godowns").insert(godown).select("id").single();
@@ -99435,7 +99497,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("crm-get-tracking-logs", async (_e, { customerId }) => {
     const { data: data2, error } = await supabase_default.from("crm_tracking").select("*, user:user_id(full_name)").eq("customer_id", customerId).order("created_at", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("crm-add-tracking-log", async (_e, log) => {
     const { data: data2, error } = await supabase_default.from("crm_tracking").insert(log).select("id").single();
@@ -99523,13 +99585,36 @@ function registerHandlers() {
     if (error) throw error;
     return { success: true };
   });
-  import_electron10.ipcMain.handle("get-customer-ledger-list", async () => {
-    const cached = get2("billing_customers");
-    if (cached) return cached;
-    const { data: customers, error } = await supabase_default.from("billing_customers").select("*").order("name");
+  import_electron10.ipcMain.handle("get-customer-ledger-list", async (_e, opts) => {
+    const isAdmin = opts?.isSuperadmin === true;
+    const seeAll = isAdmin || opts?.canSeeAllCustomers === true;
+    const caller = opts?.callerUsername || "";
+    if (seeAll) {
+      const cached = get2("billing_customers");
+      const rows = cached || [];
+      if (rows.length > 0) return decryptRows(rows);
+      const { data: customers2, error: error2 } = await supabase_default.from("billing_customers").select("*").order("name");
+      if (error2) throw error2;
+      return decryptRows(customers2 || []);
+    }
+    if (!caller) return [];
+    const { data: bills } = await supabase_default.from("bills").select("customer_id").eq("billed_by", caller).not("customer_id", "is", null);
+    const custIds = [...new Set((bills || []).map((b) => b.customer_id).filter(Boolean))];
+    if (custIds.length === 0) return [];
+    const { data: customers, error } = await supabase_default.from("billing_customers").select("*").in("id", custIds).order("name");
     if (error) throw error;
-    const decryptedCustomers = decryptRows(customers || []);
-    return decryptedCustomers;
+    return decryptRows(customers || []);
+  });
+  import_electron10.ipcMain.handle("delete-billing-customer", async (_e, id) => {
+    await supabase_default.from("bills").update({ customer_id: null }).eq("customer_id", id);
+    await supabase_default.from("quotations").update({ customer_id: null }).eq("customer_id", id);
+    await supabase_default.from("exchange_orders").update({ customer_id: null }).eq("customer_id", id);
+    await supabase_default.from("customer_payments").delete().eq("customer_id", id);
+    await supabase_default.from("customer_addresses").delete().eq("customer_id", id);
+    const { error } = await supabase_default.from("billing_customers").delete().eq("id", id);
+    if (error) throw error;
+    import_electron10.BrowserWindow.getAllWindows().forEach((win) => win.webContents.send("data-updated", "billing_customers"));
+    return { success: true };
   });
   import_electron10.ipcMain.handle("get-customer-ledger-detail", async (_e, id) => {
     const { data: cust } = await supabase_default.from("billing_customers").select("*").eq("id", id).single();
@@ -99624,7 +99709,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-permission-levels", async () => {
     const { data: data2, error } = await supabase_default.from("permission_levels").select("*, approver:approver_user_id(full_name, username)").order("feature_name");
     if (error) throw error;
-    return (data2 || []).map((p) => ({
+    return decryptRows(data2 || []).map((p) => ({
       ...p,
       approver_user_name: p.approver ? p.approver.full_name || p.approver.username : null
     }));
@@ -99680,7 +99765,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-competitor-urls", async (_e, productId) => {
     const { data: data2, error } = await supabase_default.from("product_competitor_urls").select("*").eq("product_id", productId).order("created_at", { ascending: false });
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("add-competitor-url", async (_e, data2) => {
     const { error } = await supabase_default.from("product_competitor_urls").insert([data2]);
@@ -99697,7 +99782,7 @@ function registerHandlers() {
     if (productId) q = q.eq("product_id", productId);
     const { data: data2, error } = await q;
     if (error) throw error;
-    return (data2 || []).map((row) => ({
+    return decryptRows(data2 || []).map((row) => ({
       ...row,
       product_name: row.product ? row.product.item_name : "Unknown Product"
     }));
@@ -99745,7 +99830,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-payment-methods", async () => {
     const { data: data2, error } = await supabase_default.from("payment_methods").select("*").order("name");
     if (error) throw error;
-    return data2 || [];
+    return decryptRows(data2 || []);
   });
   import_electron10.ipcMain.handle("create-payment-method", async (_e, method) => {
     const { data: data2, error } = await supabase_default.from("payment_methods").insert([method]).select("id").single();
@@ -99775,6 +99860,59 @@ function registerHandlers() {
       win.setTitleBarOverlay({ color: "#141414", symbolColor: "#f5f5f5" });
     } else {
       win.setTitleBarOverlay({ color: "#c0c0c0", symbolColor: "#111111" });
+    }
+  });
+  import_electron10.ipcMain.handle("get-payment-methods", async () => {
+    try {
+      const { data: data2, error } = await supabase_default.from("payment_methods").select("*").order("name");
+      if (error) {
+        console.warn("[payment-methods] Table not found, returning defaults:", error.message);
+        return [
+          { id: 1, name: "Cash", provider: "Cash", type: "manual", is_active: true },
+          { id: 2, name: "bKash", provider: "bKash", type: "automated", is_active: true },
+          { id: 3, name: "Card", provider: "Card", type: "manual", is_active: true }
+        ];
+      }
+      return data2 || [];
+    } catch (e2) {
+      console.error("[payment-methods] Error:", e2.message);
+      return [
+        { id: 1, name: "Cash", provider: "Cash", type: "manual", is_active: true },
+        { id: 2, name: "bKash", provider: "bKash", type: "automated", is_active: true },
+        { id: 3, name: "Card", provider: "Card", type: "manual", is_active: true }
+      ];
+    }
+  });
+  import_electron10.ipcMain.handle("create-payment-method", async (_e, method) => {
+    try {
+      const { data: data2, error } = await supabase_default.from("payment_methods").insert({ name: method.name, provider: method.provider, type: method.type, is_active: method.is_active ?? true }).select("id").single();
+      if (error) throw error;
+      return { success: true, id: data2.id };
+    } catch (e2) {
+      return { success: false, error: e2.message };
+    }
+  });
+  import_electron10.ipcMain.handle("delete-payment-method", async (_e, id) => {
+    try {
+      const { error } = await supabase_default.from("payment_methods").delete().eq("id", id);
+      if (error) throw error;
+      return { success: true };
+    } catch (e2) {
+      return { success: false, error: e2.message };
+    }
+  });
+  import_electron10.ipcMain.handle("update-payment-method", async (_e, method) => {
+    try {
+      const { error } = await supabase_default.from("payment_methods").update({
+        name: method.name,
+        provider: method.provider,
+        type: method.type,
+        is_active: method.is_active
+      }).eq("id", method.id);
+      if (error) throw error;
+      return { success: true };
+    } catch (e2) {
+      return { success: false, error: e2.message };
     }
   });
 }
