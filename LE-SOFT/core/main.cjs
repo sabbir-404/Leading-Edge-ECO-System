@@ -98066,32 +98066,33 @@ function registerHandlers() {
         const updates = {
           name: name || existing.name,
           email: email || existing.email,
-          address: address || existing.address
+          address: address ? encryptField(address) : existing.address
         };
         await supabase_default.from("billing_customers").update(updates).eq("id", existing.id);
         const updated = { ...existing, ...updates };
         updateOne("billing_customers", (r2) => r2.id === existing.id, updates);
-        return updated;
+        return { ...updated, address: address || decryptField(existing.address) };
       }
     }
     const payload = {
       name: name || "Walk-in",
       phone: phone || null,
       email: email || null,
-      address: address || null
+      address: address ? encryptField(address) : null
     };
     const { data: inserted, error } = await supabase_default.from("billing_customers").insert(payload).select("*").single();
     if (error || !inserted) {
       console.error("[create-billing-customer] Insert error:", error);
-      return { ...payload, id: null };
+      return { ...payload, id: null, address: address || null };
     }
-    addOne("billing_customers", inserted);
+    const insertedWithPlain = { ...inserted, address: address || null };
+    addOne("billing_customers", insertedWithPlain);
     const { BrowserWindow: BrowserWindow5 } = require("electron");
     BrowserWindow5.getAllWindows().forEach((win) => win.webContents.send("data-updated", "billing_customers"));
-    return inserted;
+    return insertedWithPlain;
   });
   import_electron10.ipcMain.handle("create-bill", async (_e, billData) => {
-    const { customer_id, billed_by, items, subtotal, discount_total, installation_charge, installation_note, grand_total } = billData;
+    const { customer_id, billed_by, items, subtotal, discount_total, installation_charge, installation_note, grand_total, price_adjustment } = billData;
     const now = /* @__PURE__ */ new Date();
     const dateStr = now.getFullYear().toString() + String(now.getMonth() + 1).padStart(2, "0") + String(now.getDate()).padStart(2, "0");
     const serial = String(Math.floor(Math.random() * 9e3) + 1e3);
@@ -98103,6 +98104,7 @@ function registerHandlers() {
       billed_by: billed_by || "Admin",
       subtotal,
       discount_total,
+      price_adjustment: price_adjustment || 0,
       installation_charge: installation_charge || 0,
       installation_note: installation_note || "",
       grand_total,
@@ -98149,6 +98151,12 @@ function registerHandlers() {
           } else {
             console.error("[create-bill] Failed to find saved bill ID for items mapping:", invoiceNumber);
           }
+        }
+        try {
+          import_electron10.BrowserWindow.getAllWindows().forEach((win) => {
+            if (!win.isDestroyed()) win.webContents.send("data-updated", "bills");
+          });
+        } catch {
         }
       }
     });
@@ -98283,6 +98291,172 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-bill-audit", async (_e, billId) => {
     const { data: data2 } = await supabase_default.from("bill_audit").select("*").eq("bill_id", billId).order("changed_at", { ascending: false });
     return decryptRows(data2 || []);
+  });
+  import_electron10.ipcMain.handle("get-customer-ledger-list", async (_e, _opts) => {
+    const { data: customers, error } = await supabase_default.from("billing_customers").select("id, name, phone, email").order("name");
+    if (error) throw error;
+    const { data: billSums } = await supabase_default.from("bills").select("customer_id, grand_total");
+    const { data: paymentSums } = await supabase_default.from("customer_payments").select("customer_id, amount, payment_type");
+    const result = (customers || []).map((c) => {
+      const cBills = (billSums || []).filter((b) => b.customer_id === c.id);
+      const totalBilled = cBills.reduce((s2, b) => s2 + (b.grand_total || 0), 0);
+      const cPayments = (paymentSums || []).filter((p) => p.customer_id === c.id);
+      const totalPaid = cPayments.filter((p) => p.payment_type === "CREDIT").reduce((s2, p) => s2 + (p.amount || 0), 0);
+      return {
+        id: c.id,
+        name: decryptField(c.name) || c.name,
+        phone: decryptField(c.phone) || c.phone,
+        email: decryptField(c.email) || c.email,
+        total_bills: cBills.length,
+        balance: totalBilled - totalPaid
+      };
+    });
+    return result;
+  });
+  import_electron10.ipcMain.handle("get-customer-ledger-detail", async (_e, customerId) => {
+    const [custRes, billsRes, paymentsRes, addressesRes, exchangesRes, quotationsRes] = await Promise.all([
+      supabase_default.from("billing_customers").select("*").eq("id", customerId).maybeSingle(),
+      supabase_default.from("bills").select("id, invoice_number, grand_total, created_at, billed_by").eq("customer_id", customerId).order("created_at", { ascending: false }),
+      supabase_default.from("customer_payments").select("*").eq("customer_id", customerId).order("created_at", { ascending: false }),
+      supabase_default.from("customer_addresses").select("*").eq("customer_id", customerId).order("created_at", { ascending: false }),
+      supabase_default.from("exchange_orders").select("*").eq("customer_id", customerId).order("created_at", { ascending: false }),
+      supabase_default.from("quotations").select("id, quotation_number, grand_total, created_at").eq("customer_id", customerId).order("created_at", { ascending: false }).limit(20)
+    ]);
+    if (!custRes.data) return null;
+    const cust = custRes.data;
+    return {
+      customer: {
+        ...cust,
+        name: decryptField(cust.name) || cust.name,
+        phone: decryptField(cust.phone) || cust.phone,
+        email: decryptField(cust.email) || cust.email,
+        address: decryptField(cust.address) || cust.address
+      },
+      bills: (billsRes.data || []).map((b) => decryptObject(b)),
+      payments: (paymentsRes.data || []).map((p) => decryptObject(p)),
+      addresses: (addressesRes.data || []).map((a) => decryptObject(a)),
+      exchanges: (exchangesRes.data || []).map((e2) => decryptObject(e2)),
+      quotations: (quotationsRes.data || []).map((q) => decryptObject(q))
+    };
+  });
+  import_electron10.ipcMain.handle("add-customer-payment", async (_e, payment) => {
+    const { customer_id, amount, payment_type, payment_method, note, recorded_by } = payment;
+    if (!customer_id || !amount) throw new Error("customer_id and amount are required");
+    const { data: data2, error } = await supabase_default.from("customer_payments").insert({
+      customer_id,
+      amount: Number(amount),
+      payment_type: payment_type || "CREDIT",
+      payment_method: payment_method || "CASH",
+      note: note || null,
+      recorded_by: recorded_by || "Admin"
+    }).select("id").single();
+    if (error) throw error;
+    try {
+      import_electron10.BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send("data-updated", "customer_payments");
+      });
+    } catch {
+    }
+    return { success: true, id: data2.id };
+  });
+  import_electron10.ipcMain.handle("add-customer-address", async (_e, addr) => {
+    const { customer_id, label, address } = addr;
+    if (!customer_id || !address) throw new Error("customer_id and address are required");
+    const { data: data2, error } = await supabase_default.from("customer_addresses").insert({
+      customer_id,
+      label: label || "Address",
+      address: encryptField(address)
+    }).select("id").single();
+    if (error) throw error;
+    return { success: true, id: data2.id };
+  });
+  import_electron10.ipcMain.handle("delete-billing-customer", async (_e, customerId) => {
+    await supabase_default.from("bills").update({ customer_id: null }).eq("customer_id", customerId);
+    const { error } = await supabase_default.from("billing_customers").delete().eq("id", customerId);
+    if (error) throw error;
+    try {
+      import_electron10.BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send("data-updated", "billing_customers");
+      });
+    } catch {
+    }
+    return { success: true };
+  });
+  import_electron10.ipcMain.handle("create-exchange-order", async (_e, exchange) => {
+    const { customer_id, original_bill_id, returned_items, new_items } = exchange;
+    const totalReturnValue = (returned_items || []).reduce((s2, i2) => s2 + (Number(i2.amount) || 0), 0);
+    const totalNewValue = (new_items || []).reduce((s2, i2) => s2 + (Number(i2.amount) || 0), 0);
+    const differenceAmount = totalNewValue - totalReturnValue;
+    const { data: order, error } = await supabase_default.from("exchange_orders").insert({
+      exchange_number: "",
+      // Trigger generates this automatically
+      customer_id: customer_id || null,
+      original_bill_id: original_bill_id || null,
+      total_return_value: totalReturnValue,
+      total_new_value: totalNewValue,
+      difference_amount: differenceAmount,
+      status: "completed"
+    }).select("id, exchange_number").single();
+    if (error) throw error;
+    const allItems = [
+      ...(returned_items || []).map((i2) => ({ ...i2, exchange_id: order.id, item_type: "RETURNED" })),
+      ...(new_items || []).map((i2) => ({ ...i2, exchange_id: order.id, item_type: "NEW" }))
+    ];
+    if (allItems.length > 0) {
+      await supabase_default.from("exchange_items").insert(allItems.map((i2) => ({
+        exchange_id: i2.exchange_id,
+        item_type: i2.item_type,
+        product_id: i2.product_id || null,
+        product_name: i2.product_name || "",
+        sku: i2.sku || "",
+        quantity: i2.quantity || 1,
+        rate: i2.rate || 0,
+        amount: i2.amount || 0
+      })));
+      for (const item of returned_items || []) {
+        if (item.product_id && item.quantity) {
+          try {
+            await supabase_default.rpc("increment_product_qty", { p_id: item.product_id, qty: item.quantity });
+          } catch {
+          }
+        }
+      }
+      for (const item of new_items || []) {
+        if (item.product_id && item.quantity) {
+          try {
+            await supabase_default.rpc("decrement_product_qty", { p_id: item.product_id, qty: item.quantity });
+          } catch {
+          }
+        }
+      }
+    }
+    try {
+      import_electron10.BrowserWindow.getAllWindows().forEach((win) => {
+        if (!win.isDestroyed()) win.webContents.send("data-updated", "exchange_orders");
+      });
+    } catch {
+    }
+    return { success: true, id: order.id, exchange_number: order.exchange_number, difference_amount: differenceAmount };
+  });
+  import_electron10.ipcMain.handle("get-exchange-orders", async () => {
+    const { data: data2, error } = await supabase_default.from("exchange_orders").select("*, customer:billing_customers(name, phone)").order("created_at", { ascending: false });
+    if (error) throw error;
+    return (data2 || []).map((ex) => ({
+      ...decryptObject(ex),
+      customer_name: ex.customer?.name ? decryptField(ex.customer.name) : null,
+      customer_phone: ex.customer?.phone ? decryptField(ex.customer.phone) : null
+    }));
+  });
+  import_electron10.ipcMain.handle("get-exchange-details", async (_e, id) => {
+    const { data: order, error } = await supabase_default.from("exchange_orders").select("*, customer:billing_customers(name, phone)").eq("id", id).maybeSingle();
+    if (error) throw error;
+    if (!order) return null;
+    const { data: items } = await supabase_default.from("exchange_items").select("*").eq("exchange_id", id);
+    return {
+      ...decryptObject(order),
+      customer_name: order.customer?.name ? decryptField(order.customer.name) : null,
+      items: decryptRows(items || [])
+    };
   });
   import_electron10.ipcMain.handle("get-purchase-bills", async () => {
     const { data: data2, error } = await supabase_default.from("purchase_bills").select("*, supplier:ledgers(name)").order("bill_date", { ascending: false }).order("id", { ascending: false });
@@ -98559,6 +98733,15 @@ function registerHandlers() {
       base_currency_symbol: s2.currencySymbol || "\u09F3",
       max_exchanges_per_bill: s2.maxExchangesPerBill || 1
     }).eq("id", 1);
+    if (error) throw error;
+    return { success: true };
+  });
+  import_electron10.ipcMain.handle("get-policy", async () => {
+    const { data: data2 } = await supabase_default.from("companies").select("max_price_adjustment").eq("id", 1).maybeSingle();
+    return { maxPriceAdjustment: Number(data2?.max_price_adjustment ?? 0) };
+  });
+  import_electron10.ipcMain.handle("save-policy", async (_e, policy) => {
+    const { error } = await supabase_default.from("companies").update({ max_price_adjustment: Number(policy.maxPriceAdjustment ?? 0) }).eq("id", 1);
     if (error) throw error;
     return { success: true };
   });
@@ -99588,8 +99771,9 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-customer-ledger-list", async (_e, opts) => {
     const isAdmin = opts?.isSuperadmin === true;
     const seeAll = isAdmin || opts?.canSeeAllCustomers === true;
-    const caller = opts?.callerUsername || "";
-    if (seeAll) {
+    const caller = (opts?.callerUsername || "").trim();
+    console.log("[customer-ledger-list] opts:", { isAdmin, seeAll, caller });
+    if (seeAll || !caller) {
       const cached = get2("billing_customers");
       const rows = cached || [];
       if (rows.length > 0) return decryptRows(rows);
@@ -99597,10 +99781,15 @@ function registerHandlers() {
       if (error2) throw error2;
       return decryptRows(customers2 || []);
     }
-    if (!caller) return [];
     const { data: bills } = await supabase_default.from("bills").select("customer_id").eq("billed_by", caller).not("customer_id", "is", null);
     const custIds = [...new Set((bills || []).map((b) => b.customer_id).filter(Boolean))];
-    if (custIds.length === 0) return [];
+    console.log("[customer-ledger-list] bills found for caller:", (bills || []).length, "custIds:", custIds.length);
+    if (custIds.length === 0) {
+      console.log("[customer-ledger-list] No bills matched, falling back to full list");
+      const { data: allCustomers, error: error2 } = await supabase_default.from("billing_customers").select("*").order("name");
+      if (error2) throw error2;
+      return decryptRows(allCustomers || []);
+    }
     const { data: customers, error } = await supabase_default.from("billing_customers").select("*").in("id", custIds).order("name");
     if (error) throw error;
     return decryptRows(customers || []);
