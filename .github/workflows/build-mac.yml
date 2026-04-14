@@ -1,13 +1,13 @@
-name: Build macOS Version
+name: Build & Publish macOS
 
 on:
   push:
     branches:
-      - main
+      - main-mac
   workflow_dispatch:
 
 jobs:
-  build:
+  build-mac:
     runs-on: macos-latest
 
     defaults:
@@ -28,10 +28,10 @@ jobs:
       - name: Install Dependencies
         run: npm install
 
-      - name: Build Application
-        run: npm run dist:mac
+      - name: Build & Publish macOS Release
+        run: npm run dist:mac:publish
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
 
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v4
@@ -40,3 +40,4 @@ jobs:
           path: |
             LE-SOFT/release/*.dmg
             LE-SOFT/release/*.zip
+            LE-SOFT/release/latest-mac.yml
