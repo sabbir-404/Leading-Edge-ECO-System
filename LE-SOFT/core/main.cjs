@@ -107585,7 +107585,7 @@ function registerHandlers() {
     return { success: true, id: localRow?.id || 0 };
   });
   import_electron10.ipcMain.handle("update-user", async (_e, user) => {
-    const { id, fullName, role, email, phone, isActive, password, groupId, requestingUserRole } = user;
+    const { id, username, fullName, role, email, phone, isActive, password, groupId, requestingUserRole } = user;
     const isActiveValue = isActive === void 0 || isActive === null ? 1 : Number(isActive) ? 1 : 0;
     if (role === "superadmin" && requestingUserRole !== "superadmin") {
       throw new Error("Only Super Admins can assign the Super Admin role.");
@@ -107598,19 +107598,35 @@ function registerHandlers() {
       phone: phone || "",
       is_active: isActiveValue
     };
+    if (username) {
+      updatePayload.username = username;
+    }
     if (groupId) {
       updatePayload.group_id = parseInt(groupId);
     }
+    const { data: row } = await supabaseAdmin.from("users").select("auth_id").eq("id", id).single();
+    try {
+      if (row?.auth_id) {
+        const authUpdates = {};
+        if (password && password.trim() !== "") {
+          authUpdates.password = password;
+        }
+        if (username || fullName || role) {
+          authUpdates.user_metadata = {
+            ...username ? { username } : {},
+            ...fullName ? { full_name: fullName } : {},
+            ...role ? { role } : {}
+          };
+        }
+        if (Object.keys(authUpdates).length > 0) {
+          await supabaseAdmin.auth.admin.updateUserById(row.auth_id, authUpdates);
+        }
+      }
+    } catch (e2) {
+      console.error("Could not update auth user", e2);
+    }
     if (password && password.trim() !== "") {
       updatePayload.password_hash = await import_bcryptjs2.default.hash(password, BCRYPT_ROUNDS);
-      try {
-        const { data: row } = await supabaseAdmin.from("users").select("auth_id").eq("id", id).single();
-        if (row?.auth_id) {
-          await supabaseAdmin.auth.admin.updateUserById(row.auth_id, { password });
-        }
-      } catch (e2) {
-        console.error("Could not update auth password", e2);
-      }
     }
     const { error } = await supabaseAdmin.from("users").update(updatePayload).eq("id", id);
     if (error) throw error;
@@ -109183,11 +109199,50 @@ function setupAutoUpdater() {
   });
   import_electron_updater.autoUpdater.on("download-progress", (prog) => broadcast({ status: "downloading", progress: prog }));
   import_electron_updater.autoUpdater.on("update-downloaded", (info) => broadcast({ status: "ready", info }));
+  const performManualMacCheck = async () => {
+    try {
+      const response = await fetch("https://api.github.com/repos/sabbir-404/Leading-Edge-ECO-System/releases/latest");
+      if (!response.ok) return;
+      const data2 = await response.json();
+      if (data2 && data2.tag_name) {
+        const current = import_electron11.app.getVersion().replace("v", "").split(".").map(Number);
+        const latest = data2.tag_name.replace("v", "").split(".").map(Number);
+        let isNewer = false;
+        for (let i2 = 0; i2 < 3; i2++) {
+          if ((latest[i2] || 0) > (current[i2] || 0)) {
+            isNewer = true;
+            break;
+          }
+          if ((latest[i2] || 0) < (current[i2] || 0)) {
+            break;
+          }
+        }
+        if (isNewer) {
+          broadcast({
+            status: "available",
+            isManual: true,
+            info: {
+              version: data2.tag_name,
+              releaseNotes: "Automatic installation is unavailable because this Mac build is unsigned. Please download the latest version from the releases page manually."
+            }
+          });
+        } else {
+          broadcast({ status: "up-to-date" });
+        }
+      }
+    } catch (err) {
+      console.error("Manual fallback fetch failed", err);
+    }
+  };
   import_electron11.ipcMain.handle("check-for-update", async () => {
     try {
       await import_electron_updater.autoUpdater.checkForUpdates();
       return { success: true };
     } catch (e2) {
+      if (process.platform === "darwin") {
+        await performManualMacCheck();
+        return { success: true };
+      }
       return { success: false, error: e2.message };
     }
   });
@@ -109203,8 +109258,13 @@ function setupAutoUpdater() {
     import_electron_updater.autoUpdater.quitAndInstall(false, true);
   });
   import_electron11.ipcMain.handle("get-app-version", () => import_electron11.app.getVersion());
-  setTimeout(() => import_electron_updater.autoUpdater.checkForUpdates().catch(() => {
-  }), 5e3);
+  setTimeout(() => {
+    import_electron_updater.autoUpdater.checkForUpdates().catch((e2) => {
+      if (process.platform === "darwin") {
+        performManualMacCheck();
+      }
+    });
+  }, 5e3);
 }
 function createWindow() {
   import_electron11.Menu.setApplicationMenu(null);
