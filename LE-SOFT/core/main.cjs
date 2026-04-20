@@ -24254,22 +24254,22 @@ var require_crypto2 = __commonJS({
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.NodeCrypto = void 0;
-    var crypto5 = require("crypto");
+    var crypto6 = require("crypto");
     var NodeCrypto = class {
       async sha256DigestBase64(str) {
-        return crypto5.createHash("sha256").update(str).digest("base64");
+        return crypto6.createHash("sha256").update(str).digest("base64");
       }
       randomBytesBase64(count) {
-        return crypto5.randomBytes(count).toString("base64");
+        return crypto6.randomBytes(count).toString("base64");
       }
       async verify(pubkey, data2, signature) {
-        const verifier = crypto5.createVerify("RSA-SHA256");
+        const verifier = crypto6.createVerify("RSA-SHA256");
         verifier.update(data2);
         verifier.end();
         return verifier.verify(pubkey, signature, "base64");
       }
       async sign(privateKey, data2) {
-        const signer = crypto5.createSign("RSA-SHA256");
+        const signer = crypto6.createSign("RSA-SHA256");
         signer.update(data2);
         signer.end();
         return signer.sign(privateKey, "base64");
@@ -24287,7 +24287,7 @@ var require_crypto2 = __commonJS({
        *   string in hexadecimal encoding.
        */
       async sha256DigestHex(str) {
-        return crypto5.createHash("sha256").update(str).digest("hex");
+        return crypto6.createHash("sha256").update(str).digest("hex");
       }
       /**
        * Computes the HMAC hash of a message using the provided crypto key and the
@@ -24299,7 +24299,7 @@ var require_crypto2 = __commonJS({
        */
       async signWithHmacSha256(key, msg) {
         const cryptoKey = typeof key === "string" ? key : toBuffer(key);
-        return toArrayBuffer(crypto5.createHmac("sha256", cryptoKey).update(msg).digest());
+        return toArrayBuffer(crypto6.createHmac("sha256", cryptoKey).update(msg).digest());
       }
     };
     exports2.NodeCrypto = NodeCrypto;
@@ -25214,10 +25214,10 @@ var require_oauth2client = __commonJS({
        * https://github.com/googleapis/google-auth-library-nodejs/blob/main/samples/oauth2-codeVerifier.js
        */
       async generateCodeVerifierAsync() {
-        const crypto5 = (0, crypto_1.createCrypto)();
-        const randomString = crypto5.randomBytesBase64(96);
+        const crypto6 = (0, crypto_1.createCrypto)();
+        const randomString = crypto6.randomBytesBase64(96);
         const codeVerifier = randomString.replace(/\+/g, "~").replace(/=/g, "_").replace(/\//g, "-");
-        const unencodedCodeChallenge = await crypto5.sha256DigestBase64(codeVerifier);
+        const unencodedCodeChallenge = await crypto6.sha256DigestBase64(codeVerifier);
         const codeChallenge = unencodedCodeChallenge.split("=")[0].replace(/\+/g, "-").replace(/\//g, "_");
         return { codeVerifier, codeChallenge };
       }
@@ -25658,7 +25658,7 @@ var require_oauth2client = __commonJS({
        * @return Returns a promise resolving to LoginTicket on verification.
        */
       async verifySignedJwtWithCertsAsync(jwt, certs, requiredAudience, issuers, maxExpiry) {
-        const crypto5 = (0, crypto_1.createCrypto)();
+        const crypto6 = (0, crypto_1.createCrypto)();
         if (!maxExpiry) {
           maxExpiry = _OAuth2Client.DEFAULT_MAX_TOKEN_LIFETIME_SECS_;
         }
@@ -25671,7 +25671,7 @@ var require_oauth2client = __commonJS({
         let envelope;
         let payload;
         try {
-          envelope = JSON.parse(crypto5.decodeBase64StringUtf8(segments[0]));
+          envelope = JSON.parse(crypto6.decodeBase64StringUtf8(segments[0]));
         } catch (err) {
           if (err instanceof Error) {
             err.message = `Can't parse token envelope: ${segments[0]}': ${err.message}`;
@@ -25682,7 +25682,7 @@ var require_oauth2client = __commonJS({
           throw new Error("Can't parse token envelope: " + segments[0]);
         }
         try {
-          payload = JSON.parse(crypto5.decodeBase64StringUtf8(segments[1]));
+          payload = JSON.parse(crypto6.decodeBase64StringUtf8(segments[1]));
         } catch (err) {
           if (err instanceof Error) {
             err.message = `Can't parse token payload '${segments[0]}`;
@@ -25699,7 +25699,7 @@ var require_oauth2client = __commonJS({
         if (envelope.alg === "ES256") {
           signature = formatEcdsa.joseToDer(signature, "ES256").toString("base64");
         }
-        const verified = await crypto5.verify(cert, signed, signature);
+        const verified = await crypto6.verify(cert, signed, signature);
         if (!verified) {
           throw new Error("Invalid token signature: " + jwt);
         }
@@ -26074,14 +26074,14 @@ var require_buffer_equal_constant_time = __commonJS({
 var require_jwa = __commonJS({
   "node_modules/jwa/index.js"(exports2, module2) {
     var Buffer4 = require_safe_buffer().Buffer;
-    var crypto5 = require("crypto");
+    var crypto6 = require("crypto");
     var formatEcdsa = require_ecdsa_sig_formatter();
     var util = require("util");
     var MSG_INVALID_ALGORITHM = '"%s" is not a valid algorithm.\n  Supported algorithms are:\n  "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512" and "none".';
     var MSG_INVALID_SECRET = "secret must be a string or buffer";
     var MSG_INVALID_VERIFIER_KEY = "key must be a string or a buffer";
     var MSG_INVALID_SIGNER_KEY = "key must be a string, a buffer or an object";
-    var supportsKeyObjects = typeof crypto5.createPublicKey === "function";
+    var supportsKeyObjects = typeof crypto6.createPublicKey === "function";
     if (supportsKeyObjects) {
       MSG_INVALID_VERIFIER_KEY += " or a KeyObject";
       MSG_INVALID_SECRET += "or a KeyObject";
@@ -26171,17 +26171,17 @@ var require_jwa = __commonJS({
       return function sign(thing, secret) {
         checkIsSecretKey(secret);
         thing = normalizeInput(thing);
-        var hmac = crypto5.createHmac("sha" + bits, secret);
+        var hmac = crypto6.createHmac("sha" + bits, secret);
         var sig = (hmac.update(thing), hmac.digest("base64"));
         return fromBase64(sig);
       };
     }
     var bufferEqual;
-    var timingSafeEqual = "timingSafeEqual" in crypto5 ? function timingSafeEqual2(a, b) {
+    var timingSafeEqual = "timingSafeEqual" in crypto6 ? function timingSafeEqual2(a, b) {
       if (a.byteLength !== b.byteLength) {
         return false;
       }
-      return crypto5.timingSafeEqual(a, b);
+      return crypto6.timingSafeEqual(a, b);
     } : function timingSafeEqual2(a, b) {
       if (!bufferEqual) {
         bufferEqual = require_buffer_equal_constant_time();
@@ -26198,7 +26198,7 @@ var require_jwa = __commonJS({
       return function sign(thing, privateKey) {
         checkIsPrivateKey(privateKey);
         thing = normalizeInput(thing);
-        var signer = crypto5.createSign("RSA-SHA" + bits);
+        var signer = crypto6.createSign("RSA-SHA" + bits);
         var sig = (signer.update(thing), signer.sign(privateKey, "base64"));
         return fromBase64(sig);
       };
@@ -26208,7 +26208,7 @@ var require_jwa = __commonJS({
         checkIsPublicKey(publicKey);
         thing = normalizeInput(thing);
         signature = toBase64(signature);
-        var verifier = crypto5.createVerify("RSA-SHA" + bits);
+        var verifier = crypto6.createVerify("RSA-SHA" + bits);
         verifier.update(thing);
         return verifier.verify(publicKey, signature, "base64");
       };
@@ -26217,11 +26217,11 @@ var require_jwa = __commonJS({
       return function sign(thing, privateKey) {
         checkIsPrivateKey(privateKey);
         thing = normalizeInput(thing);
-        var signer = crypto5.createSign("RSA-SHA" + bits);
+        var signer = crypto6.createSign("RSA-SHA" + bits);
         var sig = (signer.update(thing), signer.sign({
           key: privateKey,
-          padding: crypto5.constants.RSA_PKCS1_PSS_PADDING,
-          saltLength: crypto5.constants.RSA_PSS_SALTLEN_DIGEST
+          padding: crypto6.constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: crypto6.constants.RSA_PSS_SALTLEN_DIGEST
         }, "base64"));
         return fromBase64(sig);
       };
@@ -26231,12 +26231,12 @@ var require_jwa = __commonJS({
         checkIsPublicKey(publicKey);
         thing = normalizeInput(thing);
         signature = toBase64(signature);
-        var verifier = crypto5.createVerify("RSA-SHA" + bits);
+        var verifier = crypto6.createVerify("RSA-SHA" + bits);
         verifier.update(thing);
         return verifier.verify({
           key: publicKey,
-          padding: crypto5.constants.RSA_PKCS1_PSS_PADDING,
-          saltLength: crypto5.constants.RSA_PSS_SALTLEN_DIGEST
+          padding: crypto6.constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: crypto6.constants.RSA_PSS_SALTLEN_DIGEST
         }, signature, "base64");
       };
     }
@@ -28812,14 +28812,14 @@ var require_awsrequestsigner = __commonJS({
       }
     };
     exports2.AwsRequestSigner = AwsRequestSigner;
-    async function sign(crypto5, key, msg) {
-      return await crypto5.signWithHmacSha256(key, msg);
+    async function sign(crypto6, key, msg) {
+      return await crypto6.signWithHmacSha256(key, msg);
     }
-    async function getSigningKey(crypto5, key, dateStamp, region, serviceName) {
-      const kDate = await sign(crypto5, `AWS4${key}`, dateStamp);
-      const kRegion = await sign(crypto5, kDate, region);
-      const kService = await sign(crypto5, kRegion, serviceName);
-      const kSigning = await sign(crypto5, kService, "aws4_request");
+    async function getSigningKey(crypto6, key, dateStamp, region, serviceName) {
+      const kDate = await sign(crypto6, `AWS4${key}`, dateStamp);
+      const kRegion = await sign(crypto6, kDate, region);
+      const kService = await sign(crypto6, kRegion, serviceName);
+      const kSigning = await sign(crypto6, kService, "aws4_request");
       return kSigning;
     }
     async function generateAuthenticationHeaderMap(options) {
@@ -30538,24 +30538,24 @@ var require_googleauth = __commonJS({
           const signed = await client.sign(data2);
           return signed.signedBlob;
         }
-        const crypto5 = (0, crypto_1.createCrypto)();
+        const crypto6 = (0, crypto_1.createCrypto)();
         if (client instanceof jwtclient_1.JWT && client.key) {
-          const sign = await crypto5.sign(client.key, data2);
+          const sign = await crypto6.sign(client.key, data2);
           return sign;
         }
         const creds = await this.getCredentials();
         if (!creds.client_email) {
           throw new Error("Cannot sign data without `client_email`.");
         }
-        return this.signBlob(crypto5, creds.client_email, data2, endpoint);
+        return this.signBlob(crypto6, creds.client_email, data2, endpoint);
       }
-      async signBlob(crypto5, emailOrUniqueId, data2, endpoint) {
+      async signBlob(crypto6, emailOrUniqueId, data2, endpoint) {
         const url = new URL(endpoint + `${emailOrUniqueId}:signBlob`);
         const res = await this.request({
           method: "POST",
           url: url.href,
           data: {
-            payload: crypto5.encodeBase64StringUtf8(data2)
+            payload: crypto6.encodeBase64StringUtf8(data2)
           },
           retry: true,
           retryConfig: {
@@ -50595,13 +50595,13 @@ var init_node = __esm({
       }
     };
     uuid4Internal = function() {
-      const { crypto: crypto5 } = globalThis;
-      if (crypto5 === null || crypto5 === void 0 ? void 0 : crypto5.randomUUID) {
-        uuid4Internal = crypto5.randomUUID.bind(crypto5);
-        return crypto5.randomUUID();
+      const { crypto: crypto6 } = globalThis;
+      if (crypto6 === null || crypto6 === void 0 ? void 0 : crypto6.randomUUID) {
+        uuid4Internal = crypto6.randomUUID.bind(crypto6);
+        return crypto6.randomUUID();
       }
       const u8 = new Uint8Array(1);
-      const randomByte = crypto5 ? () => crypto5.getRandomValues(u8)[0] : () => Math.random() * 255 & 255;
+      const randomByte = crypto6 ? () => crypto6.getRandomValues(u8)[0] : () => Math.random() * 255 & 255;
       return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (+c ^ randomByte() & 15 >> +c / 4).toString(16));
     };
     uuid4 = () => uuid4Internal();
@@ -85292,8 +85292,8 @@ var require_snapshot_utils = __commonJS({
         match: new Set(matchHeaders.map((header) => caseSensitive ? header : header.toLowerCase()))
       };
     }
-    var crypto5 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
-    var hashId = crypto5?.hash ? (value) => crypto5.hash("sha256", value, "base64url") : (value) => Buffer.from(value).toString("base64url");
+    var crypto6 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
+    var hashId = crypto6?.hash ? (value) => crypto6.hash("sha256", value, "base64url") : (value) => Buffer.from(value).toString("base64url");
     function isUndiciHeaders(headers) {
       return Array.isArray(headers) && (headers.length & 1) === 0;
     }
@@ -91350,10 +91350,10 @@ var require_subresource_integrity = __commonJS({
     var assert = require("node:assert");
     var { runtimeFeatures } = require_runtime_features();
     var validSRIHashAlgorithmTokenSet = /* @__PURE__ */ new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
-    var crypto5;
+    var crypto6;
     if (runtimeFeatures.has("crypto")) {
-      crypto5 = require("node:crypto");
-      const cryptoHashes = crypto5.getHashes();
+      crypto6 = require("node:crypto");
+      const cryptoHashes = crypto6.getHashes();
       if (cryptoHashes.length === 0) {
         validSRIHashAlgorithmTokenSet.clear();
       }
@@ -91443,7 +91443,7 @@ var require_subresource_integrity = __commonJS({
       return result;
     }
     var applyAlgorithmToBytes = (algorithm, bytes) => {
-      return crypto5.hash(algorithm, bytes, "base64");
+      return crypto6.hash(algorithm, bytes, "base64");
     };
     function caseSensitiveMatch(actualValue, expectedValue) {
       let actualValueLength = actualValue.length;
@@ -94393,7 +94393,7 @@ var require_connection = __commonJS({
     var { WebsocketFrameSend } = require_frame();
     var assert = require("node:assert");
     var { runtimeFeatures } = require_runtime_features();
-    var crypto5 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
+    var crypto6 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
     var warningEmitted = false;
     function establishWebSocketConnection(url, protocols, client, handler, options) {
       const requestURL = url;
@@ -94413,7 +94413,7 @@ var require_connection = __commonJS({
         const headersList = getHeadersList(new Headers3(options.headers));
         request.headersList = headersList;
       }
-      const keyValue = crypto5.randomBytes(16).toString("base64");
+      const keyValue = crypto6.randomBytes(16).toString("base64");
       request.headersList.append("sec-websocket-key", keyValue, true);
       request.headersList.append("sec-websocket-version", "13", true);
       for (const protocol of protocols) {
@@ -94453,7 +94453,7 @@ var require_connection = __commonJS({
             return;
           }
           const secWSAccept = response.headersList.get("Sec-WebSocket-Accept");
-          const digest = crypto5.hash("sha1", keyValue + uid, "base64");
+          const digest = crypto6.hash("sha1", keyValue + uid, "base64");
           if (secWSAccept !== digest) {
             failWebsocketConnection(handler, 1002, "Incorrect hash received in Sec-WebSocket-Accept header.");
             return;
@@ -97144,6 +97144,7 @@ var init_ai_agent = __esm({
 var import_electron11 = require("electron");
 var import_fs9 = __toESM(require("fs"), 1);
 var import_path9 = __toESM(require("path"), 1);
+var import_electron_updater = require("electron-updater");
 
 // node_modules/@supabase/supabase-js/dist/index.mjs
 var dist_exports = {};
@@ -105844,6 +105845,7 @@ var import_electron10 = require("electron");
 var import_path8 = __toESM(require("path"), 1);
 var import_fs8 = __toESM(require("fs"), 1);
 var import_os4 = __toESM(require("os"), 1);
+var import_crypto5 = __toESM(require("crypto"), 1);
 var import_bcryptjs2 = __toESM(require("bcryptjs"), 1);
 var import_promise = __toESM(require("mysql2/promise"), 1);
 
@@ -107583,7 +107585,7 @@ function registerHandlers() {
     return { success: true, id: localRow?.id || 0 };
   });
   import_electron10.ipcMain.handle("update-user", async (_e, user) => {
-    const { id, fullName, role, email, phone, isActive, password, groupId, requestingUserRole } = user;
+    const { id, username, fullName, role, email, phone, isActive, password, groupId, requestingUserRole } = user;
     const isActiveValue = isActive === void 0 || isActive === null ? 1 : Number(isActive) ? 1 : 0;
     if (role === "superadmin" && requestingUserRole !== "superadmin") {
       throw new Error("Only Super Admins can assign the Super Admin role.");
@@ -107596,19 +107598,35 @@ function registerHandlers() {
       phone: phone || "",
       is_active: isActiveValue
     };
+    if (username) {
+      updatePayload.username = username;
+    }
     if (groupId) {
       updatePayload.group_id = parseInt(groupId);
     }
+    const { data: row } = await supabaseAdmin.from("users").select("auth_id").eq("id", id).single();
+    try {
+      if (row?.auth_id) {
+        const authUpdates = {};
+        if (password && password.trim() !== "") {
+          authUpdates.password = password;
+        }
+        if (username || fullName || role) {
+          authUpdates.user_metadata = {
+            ...username ? { username } : {},
+            ...fullName ? { full_name: fullName } : {},
+            ...role ? { role } : {}
+          };
+        }
+        if (Object.keys(authUpdates).length > 0) {
+          await supabaseAdmin.auth.admin.updateUserById(row.auth_id, authUpdates);
+        }
+      }
+    } catch (e2) {
+      console.error("Could not update auth user", e2);
+    }
     if (password && password.trim() !== "") {
       updatePayload.password_hash = await import_bcryptjs2.default.hash(password, BCRYPT_ROUNDS);
-      try {
-        const { data: row } = await supabaseAdmin.from("users").select("auth_id").eq("id", id).single();
-        if (row?.auth_id) {
-          await supabaseAdmin.auth.admin.updateUserById(row.auth_id, { password });
-        }
-      } catch (e2) {
-        console.error("Could not update auth password", e2);
-      }
     }
     const { error } = await supabaseAdmin.from("users").update(updatePayload).eq("id", id);
     if (error) throw error;
@@ -108385,20 +108403,20 @@ function registerHandlers() {
     import_electron10.app.relaunch();
     import_electron10.app.exit();
   });
-  let autoUpdater = null;
+  let autoUpdater2 = null;
   try {
-    autoUpdater = require("electron-updater").autoUpdater;
-    autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater2 = require("electron-updater").autoUpdater;
+    autoUpdater2.autoDownload = false;
+    autoUpdater2.autoInstallOnAppQuit = true;
     const broadcast = (payload) => import_electron10.BrowserWindow.getAllWindows().forEach((w) => w.webContents.send("update-status", payload));
-    autoUpdater.on("update-available", (info) => broadcast({ status: "available", info }));
-    autoUpdater.on("update-not-available", () => broadcast({ status: "up-to-date" }));
-    autoUpdater.on("download-progress", (progress) => broadcast({ status: "downloading", progress }));
-    autoUpdater.on("update-downloaded", () => broadcast({ status: "ready" }));
-    autoUpdater.on("error", (err) => broadcast({ status: "error", error: err?.message || "Update failed" }));
+    autoUpdater2.on("update-available", (info) => broadcast({ status: "available", info }));
+    autoUpdater2.on("update-not-available", () => broadcast({ status: "up-to-date" }));
+    autoUpdater2.on("download-progress", (progress) => broadcast({ status: "downloading", progress }));
+    autoUpdater2.on("update-downloaded", () => broadcast({ status: "ready" }));
+    autoUpdater2.on("error", (err) => broadcast({ status: "error", error: err?.message || "Update failed" }));
     setTimeout(() => {
       try {
-        autoUpdater.checkForUpdates();
+        autoUpdater2.checkForUpdates();
       } catch {
       }
     }, 1e4);
@@ -108406,26 +108424,26 @@ function registerHandlers() {
     console.warn("electron-updater not available");
   }
   import_electron10.ipcMain.handle("check-for-update", async () => {
-    if (!autoUpdater) return { status: "unavailable" };
+    if (!autoUpdater2) return { status: "unavailable" };
     try {
-      await autoUpdater.checkForUpdates();
+      await autoUpdater2.checkForUpdates();
       return { status: "checking" };
     } catch (e2) {
       return { status: "error", message: e2.message };
     }
   });
   import_electron10.ipcMain.handle("download-update", async () => {
-    if (!autoUpdater) return { status: "unavailable" };
+    if (!autoUpdater2) return { status: "unavailable" };
     try {
-      await autoUpdater.downloadUpdate();
+      await autoUpdater2.downloadUpdate();
       return { status: "downloading" };
     } catch (e2) {
       return { status: "error", message: e2.message };
     }
   });
   import_electron10.ipcMain.handle("install-update", async () => {
-    if (!autoUpdater) return { status: "unavailable" };
-    autoUpdater.quitAndInstall();
+    if (!autoUpdater2) return { status: "unavailable" };
+    autoUpdater2.quitAndInstall();
     return { status: "installing" };
   });
   import_electron10.ipcMain.handle("get-network-config", async () => ({}));
@@ -109077,27 +109095,6 @@ function registerHandlers() {
       return { success: false, error: err.message };
     }
   });
-  import_electron10.ipcMain.handle("get-payment-methods", async () => {
-    const { data: data2, error } = await supabase_default.from("payment_methods").select("*").order("name");
-    if (error) throw error;
-    return decryptRows(data2 || []);
-  });
-  import_electron10.ipcMain.handle("create-payment-method", async (_e, method) => {
-    const { data: data2, error } = await supabase_default.from("payment_methods").insert([method]).select("id").single();
-    if (error) throw error;
-    return { success: true, id: data2.id };
-  });
-  import_electron10.ipcMain.handle("update-payment-method", async (_e, method) => {
-    const { id, ...updates } = method;
-    const { error } = await supabase_default.from("payment_methods").update(updates).eq("id", id);
-    if (error) throw error;
-    return { success: true };
-  });
-  import_electron10.ipcMain.handle("delete-payment-method", async (_e, id) => {
-    const { error } = await supabase_default.from("payment_methods").delete().eq("id", id);
-    if (error) throw error;
-    return { success: true };
-  });
   import_electron10.ipcMain.handle("verify-bill-payment", async (_e, { paymentRef, status }) => {
     const { error } = await supabase_default.from("bills").update({ payment_status: status }).eq("payment_ref", paymentRef);
     if (error) throw error;
@@ -109165,9 +109162,110 @@ function registerHandlers() {
       return { success: false, error: e2.message };
     }
   });
+  import_electron10.ipcMain.handle("generate-license-key", async (_e, { machineId, requestedBy }) => {
+    if (!requestedBy || requestedBy !== "superadmin") {
+      return { success: false, error: "Unauthorized: superadmin access required" };
+    }
+    if (!machineId || typeof machineId !== "string" || !machineId.trim().startsWith("LE-")) {
+      return { success: false, error: 'Invalid Machine ID \u2014 must start with "LE-"' };
+    }
+    const GENERATION_SECRET = "***REDACTED_GENERATION_SECRET***";
+    const VERIFICATION_SALT2 = "LE-SOFT-2026-VERIFY-SALT-xK9mQ2";
+    const id = machineId.trim();
+    const prefix = import_crypto5.default.createHmac("sha256", VERIFICATION_SALT2).update(id).digest("hex").substring(0, 8).toUpperCase();
+    const body = import_crypto5.default.createHmac("sha256", GENERATION_SECRET).update(id).digest("hex").substring(0, 24).toUpperCase();
+    const formatted = (prefix + body).match(/.{1,4}/g).join("-");
+    return { success: true, key: formatted };
+  });
 }
 
 // electron/main.ts
+function setupAutoUpdater() {
+  if (!import_electron11.app.isPackaged) return;
+  import_electron_updater.autoUpdater.logger = null;
+  import_electron_updater.autoUpdater.autoDownload = false;
+  import_electron_updater.autoUpdater.autoInstallOnAppQuit = true;
+  const broadcast = (data2) => {
+    import_electron11.BrowserWindow.getAllWindows().forEach((win) => {
+      if (!win.isDestroyed()) win.webContents.send("update-status", data2);
+    });
+  };
+  import_electron_updater.autoUpdater.on("checking-for-update", () => broadcast({ status: "checking" }));
+  import_electron_updater.autoUpdater.on("update-not-available", () => broadcast({ status: "up-to-date" }));
+  import_electron_updater.autoUpdater.on("update-available", (info) => broadcast({ status: "available", info }));
+  import_electron_updater.autoUpdater.on("error", (err) => {
+    console.error("[Updater] Error:", err.message);
+    broadcast({ status: "error", message: err.message });
+  });
+  import_electron_updater.autoUpdater.on("download-progress", (prog) => broadcast({ status: "downloading", progress: prog }));
+  import_electron_updater.autoUpdater.on("update-downloaded", (info) => broadcast({ status: "ready", info }));
+  const performManualMacCheck = async () => {
+    try {
+      const response = await fetch("https://api.github.com/repos/sabbir-404/Leading-Edge-ECO-System/releases/latest");
+      if (!response.ok) return;
+      const data2 = await response.json();
+      if (data2 && data2.tag_name) {
+        const current = import_electron11.app.getVersion().replace("v", "").split(".").map(Number);
+        const latest = data2.tag_name.replace("v", "").split(".").map(Number);
+        let isNewer = false;
+        for (let i2 = 0; i2 < 3; i2++) {
+          if ((latest[i2] || 0) > (current[i2] || 0)) {
+            isNewer = true;
+            break;
+          }
+          if ((latest[i2] || 0) < (current[i2] || 0)) {
+            break;
+          }
+        }
+        if (isNewer) {
+          broadcast({
+            status: "available",
+            isManual: true,
+            info: {
+              version: data2.tag_name,
+              releaseNotes: "Automatic installation is unavailable because this Mac build is unsigned. Please download the latest version from the releases page manually."
+            }
+          });
+        } else {
+          broadcast({ status: "up-to-date" });
+        }
+      }
+    } catch (err) {
+      console.error("Manual fallback fetch failed", err);
+    }
+  };
+  import_electron11.ipcMain.handle("check-for-update", async () => {
+    try {
+      await import_electron_updater.autoUpdater.checkForUpdates();
+      return { success: true };
+    } catch (e2) {
+      if (process.platform === "darwin") {
+        await performManualMacCheck();
+        return { success: true };
+      }
+      return { success: false, error: e2.message };
+    }
+  });
+  import_electron11.ipcMain.handle("download-update", async () => {
+    try {
+      await import_electron_updater.autoUpdater.downloadUpdate();
+      return { success: true };
+    } catch (e2) {
+      return { success: false, error: e2.message };
+    }
+  });
+  import_electron11.ipcMain.handle("install-update", () => {
+    import_electron_updater.autoUpdater.quitAndInstall(false, true);
+  });
+  import_electron11.ipcMain.handle("get-app-version", () => import_electron11.app.getVersion());
+  setTimeout(() => {
+    import_electron_updater.autoUpdater.checkForUpdates().catch((e2) => {
+      if (process.platform === "darwin") {
+        performManualMacCheck();
+      }
+    });
+  }, 5e3);
+}
 function createWindow() {
   import_electron11.Menu.setApplicationMenu(null);
   const logPath = import_path9.default.join(import_electron11.app.getPath("userData"), "app.log");
@@ -109329,6 +109427,7 @@ import_electron11.app.whenReady().then(() => {
       registerDevice();
       startHeartbeat(6e4);
       registerHandlers();
+      setupAutoUpdater();
       log("Background services registered");
     } catch (e2) {
       log(`Service start error: ${e2.message}`);
