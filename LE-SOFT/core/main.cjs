@@ -105839,6 +105839,21 @@ function startHeartbeat(intervalMs = 6e4) {
     await supabase_default.from("device_sessions").update({ last_seen: (/* @__PURE__ */ new Date()).toISOString() }).eq("device_id", DEVICE_ID);
   }, intervalMs);
 }
+function startBroadcastListener() {
+  supabase_default.channel("system_broadcasts").on("broadcast", { event: "force-update" }, () => {
+    console.log("[DEVICE] Received Global Force Update Signal");
+    try {
+      const autoUpdater2 = require("electron-updater").autoUpdater;
+      autoUpdater2.checkForUpdates();
+    } catch (e2) {
+      console.warn("[DEVICE] autoUpdater trigger failed", e2);
+    }
+  }).subscribe((status) => {
+    if (status === "SUBSCRIBED") {
+      console.log("[DEVICE] Listening to global system broadcasts");
+    }
+  });
+}
 
 // electron/ipc-handlers.ts
 var import_electron10 = require("electron");
@@ -107759,6 +107774,25 @@ function registerHandlers() {
     const { data: data2 } = await supabase_default.from("companies").select("*").eq("id", 1).maybeSingle();
     return data2 || {};
   });
+  import_electron10.ipcMain.handle("get-device-sessions", async (_e, callerContext) => {
+    if (!callerContext?.isSuperadmin) return { success: false, error: "Unauthorized" };
+    if (!supabaseAdmin) return { success: false, error: "Database Admin Key not configured in settings." };
+    const { data: data2, error } = await supabaseAdmin.from("device_sessions").select("*").order("last_seen", { ascending: false });
+    if (error) return { success: false, error: error.message };
+    return { success: true, data: data2 };
+  });
+  import_electron10.ipcMain.handle("force-update-all", async (_e, callerContext) => {
+    if (!callerContext?.isSuperadmin) return { success: false, error: "Unauthorized" };
+    if (!supabaseAdmin) return { success: false, error: "Database Admin Key not configured in settings." };
+    const channel = supabaseAdmin.channel("system_broadcasts");
+    await channel.send({
+      type: "broadcast",
+      event: "force-update",
+      payload: { timestamp: Date.now() }
+    });
+    supabaseAdmin.removeChannel(channel);
+    return { success: true };
+  });
   import_electron10.ipcMain.handle("update-settings", async (_e, s2) => {
     const { error } = await supabase_default.from("companies").update({
       name: s2.name,
@@ -109426,6 +109460,7 @@ import_electron11.app.whenReady().then(() => {
       startQueue();
       registerDevice();
       startHeartbeat(6e4);
+      startBroadcastListener();
       registerHandlers();
       setupAutoUpdater();
       log("Background services registered");
