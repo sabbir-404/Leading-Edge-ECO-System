@@ -107793,6 +107793,38 @@ function registerHandlers() {
     supabaseAdmin.removeChannel(channel);
     return { success: true };
   });
+  import_electron10.ipcMain.handle("clear-database", async (_e, { section, password, username }) => {
+    if (!supabaseAdmin) return { success: false, error: "Database Admin Key not configured in settings." };
+    const emailToUse = username.includes("@") ? username : `${username}@lesoft.local`;
+    const { error: authError } = await supabaseAdmin.auth.signInWithPassword({
+      email: emailToUse,
+      password
+    });
+    if (authError) return { success: false, error: "Invalid password. Action denied." };
+    const { data: userData } = await supabaseAdmin.from("users").select("role").eq("username", username).single();
+    if (userData?.role !== "superadmin") {
+      return { success: false, error: "Unauthorized: Only superadmin can perform this action." };
+    }
+    try {
+      if (section === "products") {
+        await supabaseAdmin.from("products").delete().neq("id", 0);
+      } else if (section === "billing") {
+        await supabaseAdmin.from("shipping_status_log").delete().neq("id", 0);
+        await supabaseAdmin.from("bill_shipping").delete().neq("id", 0);
+        await supabaseAdmin.from("bill_audit").delete().neq("id", 0);
+        await supabaseAdmin.from("bill_items").delete().neq("id", 0);
+        await supabaseAdmin.from("bills").delete().neq("id", 0);
+      } else if (section === "customer") {
+        await supabaseAdmin.from("bills").update({ customer_id: null }).neq("id", 0);
+        await supabaseAdmin.from("billing_customers").delete().neq("id", 0);
+      } else {
+        return { success: false, error: "Unknown database section" };
+      }
+      return { success: true };
+    } catch (e2) {
+      return { success: false, error: e2.message };
+    }
+  });
   import_electron10.ipcMain.handle("update-settings", async (_e, s2) => {
     const { error } = await supabase_default.from("companies").update({
       name: s2.name,
@@ -108124,7 +108156,7 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("add-bill-shipping", async (_e, data2) => {
     enqueue({
       table: "bill_shipping",
-      operation: "custom_insert_shipping",
+      operation: "custom",
       // Use custom queue op or a wrapper
       data: data2,
       onSuccess: async () => {
