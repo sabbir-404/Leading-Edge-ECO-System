@@ -12469,6 +12469,6550 @@ var require_main3 = __commonJS({
   }
 });
 
+// node_modules/sharp/lib/is.js
+var require_is = __commonJS({
+  "node_modules/sharp/lib/is.js"(exports2, module2) {
+    var defined = (val2) => typeof val2 !== "undefined" && val2 !== null;
+    var object = (val2) => typeof val2 === "object";
+    var plainObject = (val2) => Object.prototype.toString.call(val2) === "[object Object]";
+    var fn = (val2) => typeof val2 === "function";
+    var bool = (val2) => typeof val2 === "boolean";
+    var buffer = (val2) => val2 instanceof Buffer;
+    var typedArray = (val2) => {
+      if (defined(val2)) {
+        switch (val2.constructor) {
+          case Uint8Array:
+          case Uint8ClampedArray:
+          case Int8Array:
+          case Uint16Array:
+          case Int16Array:
+          case Uint32Array:
+          case Int32Array:
+          case Float32Array:
+          case Float64Array:
+            return true;
+        }
+      }
+      return false;
+    };
+    var arrayBuffer = (val2) => val2 instanceof ArrayBuffer;
+    var string = (val2) => typeof val2 === "string" && val2.length > 0;
+    var number = (val2) => typeof val2 === "number" && !Number.isNaN(val2);
+    var integer = (val2) => Number.isInteger(val2);
+    var inRange = (val2, min, max) => val2 >= min && val2 <= max;
+    var inArray = (val2, list) => list.includes(val2);
+    var invalidParameterError = (name, expected, actual) => new Error(
+      `Expected ${expected} for ${name} but received ${actual} of type ${typeof actual}`
+    );
+    var nativeError = (native, context) => {
+      context.message = native.message;
+      return context;
+    };
+    module2.exports = {
+      defined,
+      object,
+      plainObject,
+      fn,
+      bool,
+      buffer,
+      typedArray,
+      arrayBuffer,
+      string,
+      number,
+      integer,
+      inRange,
+      inArray,
+      invalidParameterError,
+      nativeError
+    };
+  }
+});
+
+// node_modules/detect-libc/lib/process.js
+var require_process = __commonJS({
+  "node_modules/detect-libc/lib/process.js"(exports2, module2) {
+    "use strict";
+    var isLinux = () => process.platform === "linux";
+    var report = null;
+    var getReport = () => {
+      if (!report) {
+        if (isLinux() && process.report) {
+          const orig = process.report.excludeNetwork;
+          process.report.excludeNetwork = true;
+          report = process.report.getReport();
+          process.report.excludeNetwork = orig;
+        } else {
+          report = {};
+        }
+      }
+      return report;
+    };
+    module2.exports = { isLinux, getReport };
+  }
+});
+
+// node_modules/detect-libc/lib/filesystem.js
+var require_filesystem = __commonJS({
+  "node_modules/detect-libc/lib/filesystem.js"(exports2, module2) {
+    "use strict";
+    var fs11 = require("fs");
+    var LDD_PATH = "/usr/bin/ldd";
+    var SELF_PATH = "/proc/self/exe";
+    var MAX_LENGTH = 2048;
+    var readFileSync = (path11) => {
+      const fd = fs11.openSync(path11, "r");
+      const buffer = Buffer.alloc(MAX_LENGTH);
+      const bytesRead = fs11.readSync(fd, buffer, 0, MAX_LENGTH, 0);
+      fs11.close(fd, () => {
+      });
+      return buffer.subarray(0, bytesRead);
+    };
+    var readFile = (path11) => new Promise((resolve, reject) => {
+      fs11.open(path11, "r", (err, fd) => {
+        if (err) {
+          reject(err);
+        } else {
+          const buffer = Buffer.alloc(MAX_LENGTH);
+          fs11.read(fd, buffer, 0, MAX_LENGTH, 0, (_, bytesRead) => {
+            resolve(buffer.subarray(0, bytesRead));
+            fs11.close(fd, () => {
+            });
+          });
+        }
+      });
+    });
+    module2.exports = {
+      LDD_PATH,
+      SELF_PATH,
+      readFileSync,
+      readFile
+    };
+  }
+});
+
+// node_modules/detect-libc/lib/elf.js
+var require_elf = __commonJS({
+  "node_modules/detect-libc/lib/elf.js"(exports2, module2) {
+    "use strict";
+    var interpreterPath = (elf) => {
+      if (elf.length < 64) {
+        return null;
+      }
+      if (elf.readUInt32BE(0) !== 2135247942) {
+        return null;
+      }
+      if (elf.readUInt8(4) !== 2) {
+        return null;
+      }
+      if (elf.readUInt8(5) !== 1) {
+        return null;
+      }
+      const offset = elf.readUInt32LE(32);
+      const size = elf.readUInt16LE(54);
+      const count = elf.readUInt16LE(56);
+      for (let i2 = 0; i2 < count; i2++) {
+        const headerOffset = offset + i2 * size;
+        const type = elf.readUInt32LE(headerOffset);
+        if (type === 3) {
+          const fileOffset = elf.readUInt32LE(headerOffset + 8);
+          const fileSize = elf.readUInt32LE(headerOffset + 32);
+          return elf.subarray(fileOffset, fileOffset + fileSize).toString().replace(/\0.*$/g, "");
+        }
+      }
+      return null;
+    };
+    module2.exports = {
+      interpreterPath
+    };
+  }
+});
+
+// node_modules/detect-libc/lib/detect-libc.js
+var require_detect_libc = __commonJS({
+  "node_modules/detect-libc/lib/detect-libc.js"(exports2, module2) {
+    "use strict";
+    var childProcess = require("child_process");
+    var { isLinux, getReport } = require_process();
+    var { LDD_PATH, SELF_PATH, readFile, readFileSync } = require_filesystem();
+    var { interpreterPath } = require_elf();
+    var cachedFamilyInterpreter;
+    var cachedFamilyFilesystem;
+    var cachedVersionFilesystem;
+    var command = "getconf GNU_LIBC_VERSION 2>&1 || true; ldd --version 2>&1 || true";
+    var commandOut = "";
+    var safeCommand = () => {
+      if (!commandOut) {
+        return new Promise((resolve) => {
+          childProcess.exec(command, (err, out) => {
+            commandOut = err ? " " : out;
+            resolve(commandOut);
+          });
+        });
+      }
+      return commandOut;
+    };
+    var safeCommandSync = () => {
+      if (!commandOut) {
+        try {
+          commandOut = childProcess.execSync(command, { encoding: "utf8" });
+        } catch (_err) {
+          commandOut = " ";
+        }
+      }
+      return commandOut;
+    };
+    var GLIBC = "glibc";
+    var RE_GLIBC_VERSION = /LIBC[a-z0-9 \-).]*?(\d+\.\d+)/i;
+    var MUSL = "musl";
+    var isFileMusl = (f3) => f3.includes("libc.musl-") || f3.includes("ld-musl-");
+    var familyFromReport = () => {
+      const report = getReport();
+      if (report.header && report.header.glibcVersionRuntime) {
+        return GLIBC;
+      }
+      if (Array.isArray(report.sharedObjects)) {
+        if (report.sharedObjects.some(isFileMusl)) {
+          return MUSL;
+        }
+      }
+      return null;
+    };
+    var familyFromCommand = (out) => {
+      const [getconf, ldd1] = out.split(/[\r\n]+/);
+      if (getconf && getconf.includes(GLIBC)) {
+        return GLIBC;
+      }
+      if (ldd1 && ldd1.includes(MUSL)) {
+        return MUSL;
+      }
+      return null;
+    };
+    var familyFromInterpreterPath = (path11) => {
+      if (path11) {
+        if (path11.includes("/ld-musl-")) {
+          return MUSL;
+        } else if (path11.includes("/ld-linux-")) {
+          return GLIBC;
+        }
+      }
+      return null;
+    };
+    var getFamilyFromLddContent = (content) => {
+      content = content.toString();
+      if (content.includes("musl")) {
+        return MUSL;
+      }
+      if (content.includes("GNU C Library")) {
+        return GLIBC;
+      }
+      return null;
+    };
+    var familyFromFilesystem = async () => {
+      if (cachedFamilyFilesystem !== void 0) {
+        return cachedFamilyFilesystem;
+      }
+      cachedFamilyFilesystem = null;
+      try {
+        const lddContent = await readFile(LDD_PATH);
+        cachedFamilyFilesystem = getFamilyFromLddContent(lddContent);
+      } catch (e2) {
+      }
+      return cachedFamilyFilesystem;
+    };
+    var familyFromFilesystemSync = () => {
+      if (cachedFamilyFilesystem !== void 0) {
+        return cachedFamilyFilesystem;
+      }
+      cachedFamilyFilesystem = null;
+      try {
+        const lddContent = readFileSync(LDD_PATH);
+        cachedFamilyFilesystem = getFamilyFromLddContent(lddContent);
+      } catch (e2) {
+      }
+      return cachedFamilyFilesystem;
+    };
+    var familyFromInterpreter = async () => {
+      if (cachedFamilyInterpreter !== void 0) {
+        return cachedFamilyInterpreter;
+      }
+      cachedFamilyInterpreter = null;
+      try {
+        const selfContent = await readFile(SELF_PATH);
+        const path11 = interpreterPath(selfContent);
+        cachedFamilyInterpreter = familyFromInterpreterPath(path11);
+      } catch (e2) {
+      }
+      return cachedFamilyInterpreter;
+    };
+    var familyFromInterpreterSync = () => {
+      if (cachedFamilyInterpreter !== void 0) {
+        return cachedFamilyInterpreter;
+      }
+      cachedFamilyInterpreter = null;
+      try {
+        const selfContent = readFileSync(SELF_PATH);
+        const path11 = interpreterPath(selfContent);
+        cachedFamilyInterpreter = familyFromInterpreterPath(path11);
+      } catch (e2) {
+      }
+      return cachedFamilyInterpreter;
+    };
+    var family = async () => {
+      let family2 = null;
+      if (isLinux()) {
+        family2 = await familyFromInterpreter();
+        if (!family2) {
+          family2 = await familyFromFilesystem();
+          if (!family2) {
+            family2 = familyFromReport();
+          }
+          if (!family2) {
+            const out = await safeCommand();
+            family2 = familyFromCommand(out);
+          }
+        }
+      }
+      return family2;
+    };
+    var familySync = () => {
+      let family2 = null;
+      if (isLinux()) {
+        family2 = familyFromInterpreterSync();
+        if (!family2) {
+          family2 = familyFromFilesystemSync();
+          if (!family2) {
+            family2 = familyFromReport();
+          }
+          if (!family2) {
+            const out = safeCommandSync();
+            family2 = familyFromCommand(out);
+          }
+        }
+      }
+      return family2;
+    };
+    var isNonGlibcLinux = async () => isLinux() && await family() !== GLIBC;
+    var isNonGlibcLinuxSync = () => isLinux() && familySync() !== GLIBC;
+    var versionFromFilesystem = async () => {
+      if (cachedVersionFilesystem !== void 0) {
+        return cachedVersionFilesystem;
+      }
+      cachedVersionFilesystem = null;
+      try {
+        const lddContent = await readFile(LDD_PATH);
+        const versionMatch = lddContent.match(RE_GLIBC_VERSION);
+        if (versionMatch) {
+          cachedVersionFilesystem = versionMatch[1];
+        }
+      } catch (e2) {
+      }
+      return cachedVersionFilesystem;
+    };
+    var versionFromFilesystemSync = () => {
+      if (cachedVersionFilesystem !== void 0) {
+        return cachedVersionFilesystem;
+      }
+      cachedVersionFilesystem = null;
+      try {
+        const lddContent = readFileSync(LDD_PATH);
+        const versionMatch = lddContent.match(RE_GLIBC_VERSION);
+        if (versionMatch) {
+          cachedVersionFilesystem = versionMatch[1];
+        }
+      } catch (e2) {
+      }
+      return cachedVersionFilesystem;
+    };
+    var versionFromReport = () => {
+      const report = getReport();
+      if (report.header && report.header.glibcVersionRuntime) {
+        return report.header.glibcVersionRuntime;
+      }
+      return null;
+    };
+    var versionSuffix = (s2) => s2.trim().split(/\s+/)[1];
+    var versionFromCommand = (out) => {
+      const [getconf, ldd1, ldd2] = out.split(/[\r\n]+/);
+      if (getconf && getconf.includes(GLIBC)) {
+        return versionSuffix(getconf);
+      }
+      if (ldd1 && ldd2 && ldd1.includes(MUSL)) {
+        return versionSuffix(ldd2);
+      }
+      return null;
+    };
+    var version3 = async () => {
+      let version4 = null;
+      if (isLinux()) {
+        version4 = await versionFromFilesystem();
+        if (!version4) {
+          version4 = versionFromReport();
+        }
+        if (!version4) {
+          const out = await safeCommand();
+          version4 = versionFromCommand(out);
+        }
+      }
+      return version4;
+    };
+    var versionSync = () => {
+      let version4 = null;
+      if (isLinux()) {
+        version4 = versionFromFilesystemSync();
+        if (!version4) {
+          version4 = versionFromReport();
+        }
+        if (!version4) {
+          const out = safeCommandSync();
+          version4 = versionFromCommand(out);
+        }
+      }
+      return version4;
+    };
+    module2.exports = {
+      GLIBC,
+      MUSL,
+      family,
+      familySync,
+      isNonGlibcLinux,
+      isNonGlibcLinuxSync,
+      version: version3,
+      versionSync
+    };
+  }
+});
+
+// node_modules/semver/internal/debug.js
+var require_debug = __commonJS({
+  "node_modules/semver/internal/debug.js"(exports2, module2) {
+    "use strict";
+    var debug = typeof process === "object" && process.env && process.env.NODE_DEBUG && /\bsemver\b/i.test(process.env.NODE_DEBUG) ? (...args) => console.error("SEMVER", ...args) : () => {
+    };
+    module2.exports = debug;
+  }
+});
+
+// node_modules/semver/internal/constants.js
+var require_constants3 = __commonJS({
+  "node_modules/semver/internal/constants.js"(exports2, module2) {
+    "use strict";
+    var SEMVER_SPEC_VERSION = "2.0.0";
+    var MAX_LENGTH = 256;
+    var MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER || /* istanbul ignore next */
+    9007199254740991;
+    var MAX_SAFE_COMPONENT_LENGTH = 16;
+    var MAX_SAFE_BUILD_LENGTH = MAX_LENGTH - 6;
+    var RELEASE_TYPES = [
+      "major",
+      "premajor",
+      "minor",
+      "preminor",
+      "patch",
+      "prepatch",
+      "prerelease"
+    ];
+    module2.exports = {
+      MAX_LENGTH,
+      MAX_SAFE_COMPONENT_LENGTH,
+      MAX_SAFE_BUILD_LENGTH,
+      MAX_SAFE_INTEGER,
+      RELEASE_TYPES,
+      SEMVER_SPEC_VERSION,
+      FLAG_INCLUDE_PRERELEASE: 1,
+      FLAG_LOOSE: 2
+    };
+  }
+});
+
+// node_modules/semver/internal/re.js
+var require_re = __commonJS({
+  "node_modules/semver/internal/re.js"(exports2, module2) {
+    "use strict";
+    var {
+      MAX_SAFE_COMPONENT_LENGTH,
+      MAX_SAFE_BUILD_LENGTH,
+      MAX_LENGTH
+    } = require_constants3();
+    var debug = require_debug();
+    exports2 = module2.exports = {};
+    var re = exports2.re = [];
+    var safeRe = exports2.safeRe = [];
+    var src = exports2.src = [];
+    var safeSrc = exports2.safeSrc = [];
+    var t2 = exports2.t = {};
+    var R = 0;
+    var LETTERDASHNUMBER = "[a-zA-Z0-9-]";
+    var safeRegexReplacements = [
+      ["\\s", 1],
+      ["\\d", MAX_LENGTH],
+      [LETTERDASHNUMBER, MAX_SAFE_BUILD_LENGTH]
+    ];
+    var makeSafeRegex = (value) => {
+      for (const [token, max] of safeRegexReplacements) {
+        value = value.split(`${token}*`).join(`${token}{0,${max}}`).split(`${token}+`).join(`${token}{1,${max}}`);
+      }
+      return value;
+    };
+    var createToken = (name, value, isGlobal) => {
+      const safe = makeSafeRegex(value);
+      const index2 = R++;
+      debug(name, index2, value);
+      t2[name] = index2;
+      src[index2] = value;
+      safeSrc[index2] = safe;
+      re[index2] = new RegExp(value, isGlobal ? "g" : void 0);
+      safeRe[index2] = new RegExp(safe, isGlobal ? "g" : void 0);
+    };
+    createToken("NUMERICIDENTIFIER", "0|[1-9]\\d*");
+    createToken("NUMERICIDENTIFIERLOOSE", "\\d+");
+    createToken("NONNUMERICIDENTIFIER", `\\d*[a-zA-Z-]${LETTERDASHNUMBER}*`);
+    createToken("MAINVERSION", `(${src[t2.NUMERICIDENTIFIER]})\\.(${src[t2.NUMERICIDENTIFIER]})\\.(${src[t2.NUMERICIDENTIFIER]})`);
+    createToken("MAINVERSIONLOOSE", `(${src[t2.NUMERICIDENTIFIERLOOSE]})\\.(${src[t2.NUMERICIDENTIFIERLOOSE]})\\.(${src[t2.NUMERICIDENTIFIERLOOSE]})`);
+    createToken("PRERELEASEIDENTIFIER", `(?:${src[t2.NONNUMERICIDENTIFIER]}|${src[t2.NUMERICIDENTIFIER]})`);
+    createToken("PRERELEASEIDENTIFIERLOOSE", `(?:${src[t2.NONNUMERICIDENTIFIER]}|${src[t2.NUMERICIDENTIFIERLOOSE]})`);
+    createToken("PRERELEASE", `(?:-(${src[t2.PRERELEASEIDENTIFIER]}(?:\\.${src[t2.PRERELEASEIDENTIFIER]})*))`);
+    createToken("PRERELEASELOOSE", `(?:-?(${src[t2.PRERELEASEIDENTIFIERLOOSE]}(?:\\.${src[t2.PRERELEASEIDENTIFIERLOOSE]})*))`);
+    createToken("BUILDIDENTIFIER", `${LETTERDASHNUMBER}+`);
+    createToken("BUILD", `(?:\\+(${src[t2.BUILDIDENTIFIER]}(?:\\.${src[t2.BUILDIDENTIFIER]})*))`);
+    createToken("FULLPLAIN", `v?${src[t2.MAINVERSION]}${src[t2.PRERELEASE]}?${src[t2.BUILD]}?`);
+    createToken("FULL", `^${src[t2.FULLPLAIN]}$`);
+    createToken("LOOSEPLAIN", `[v=\\s]*${src[t2.MAINVERSIONLOOSE]}${src[t2.PRERELEASELOOSE]}?${src[t2.BUILD]}?`);
+    createToken("LOOSE", `^${src[t2.LOOSEPLAIN]}$`);
+    createToken("GTLT", "((?:<|>)?=?)");
+    createToken("XRANGEIDENTIFIERLOOSE", `${src[t2.NUMERICIDENTIFIERLOOSE]}|x|X|\\*`);
+    createToken("XRANGEIDENTIFIER", `${src[t2.NUMERICIDENTIFIER]}|x|X|\\*`);
+    createToken("XRANGEPLAIN", `[v=\\s]*(${src[t2.XRANGEIDENTIFIER]})(?:\\.(${src[t2.XRANGEIDENTIFIER]})(?:\\.(${src[t2.XRANGEIDENTIFIER]})(?:${src[t2.PRERELEASE]})?${src[t2.BUILD]}?)?)?`);
+    createToken("XRANGEPLAINLOOSE", `[v=\\s]*(${src[t2.XRANGEIDENTIFIERLOOSE]})(?:\\.(${src[t2.XRANGEIDENTIFIERLOOSE]})(?:\\.(${src[t2.XRANGEIDENTIFIERLOOSE]})(?:${src[t2.PRERELEASELOOSE]})?${src[t2.BUILD]}?)?)?`);
+    createToken("XRANGE", `^${src[t2.GTLT]}\\s*${src[t2.XRANGEPLAIN]}$`);
+    createToken("XRANGELOOSE", `^${src[t2.GTLT]}\\s*${src[t2.XRANGEPLAINLOOSE]}$`);
+    createToken("COERCEPLAIN", `${"(^|[^\\d])(\\d{1,"}${MAX_SAFE_COMPONENT_LENGTH}})(?:\\.(\\d{1,${MAX_SAFE_COMPONENT_LENGTH}}))?(?:\\.(\\d{1,${MAX_SAFE_COMPONENT_LENGTH}}))?`);
+    createToken("COERCE", `${src[t2.COERCEPLAIN]}(?:$|[^\\d])`);
+    createToken("COERCEFULL", src[t2.COERCEPLAIN] + `(?:${src[t2.PRERELEASE]})?(?:${src[t2.BUILD]})?(?:$|[^\\d])`);
+    createToken("COERCERTL", src[t2.COERCE], true);
+    createToken("COERCERTLFULL", src[t2.COERCEFULL], true);
+    createToken("LONETILDE", "(?:~>?)");
+    createToken("TILDETRIM", `(\\s*)${src[t2.LONETILDE]}\\s+`, true);
+    exports2.tildeTrimReplace = "$1~";
+    createToken("TILDE", `^${src[t2.LONETILDE]}${src[t2.XRANGEPLAIN]}$`);
+    createToken("TILDELOOSE", `^${src[t2.LONETILDE]}${src[t2.XRANGEPLAINLOOSE]}$`);
+    createToken("LONECARET", "(?:\\^)");
+    createToken("CARETTRIM", `(\\s*)${src[t2.LONECARET]}\\s+`, true);
+    exports2.caretTrimReplace = "$1^";
+    createToken("CARET", `^${src[t2.LONECARET]}${src[t2.XRANGEPLAIN]}$`);
+    createToken("CARETLOOSE", `^${src[t2.LONECARET]}${src[t2.XRANGEPLAINLOOSE]}$`);
+    createToken("COMPARATORLOOSE", `^${src[t2.GTLT]}\\s*(${src[t2.LOOSEPLAIN]})$|^$`);
+    createToken("COMPARATOR", `^${src[t2.GTLT]}\\s*(${src[t2.FULLPLAIN]})$|^$`);
+    createToken("COMPARATORTRIM", `(\\s*)${src[t2.GTLT]}\\s*(${src[t2.LOOSEPLAIN]}|${src[t2.XRANGEPLAIN]})`, true);
+    exports2.comparatorTrimReplace = "$1$2$3";
+    createToken("HYPHENRANGE", `^\\s*(${src[t2.XRANGEPLAIN]})\\s+-\\s+(${src[t2.XRANGEPLAIN]})\\s*$`);
+    createToken("HYPHENRANGELOOSE", `^\\s*(${src[t2.XRANGEPLAINLOOSE]})\\s+-\\s+(${src[t2.XRANGEPLAINLOOSE]})\\s*$`);
+    createToken("STAR", "(<|>)?=?\\s*\\*");
+    createToken("GTE0", "^\\s*>=\\s*0\\.0\\.0\\s*$");
+    createToken("GTE0PRE", "^\\s*>=\\s*0\\.0\\.0-0\\s*$");
+  }
+});
+
+// node_modules/semver/internal/parse-options.js
+var require_parse_options = __commonJS({
+  "node_modules/semver/internal/parse-options.js"(exports2, module2) {
+    "use strict";
+    var looseOption = Object.freeze({ loose: true });
+    var emptyOpts = Object.freeze({});
+    var parseOptions = (options) => {
+      if (!options) {
+        return emptyOpts;
+      }
+      if (typeof options !== "object") {
+        return looseOption;
+      }
+      return options;
+    };
+    module2.exports = parseOptions;
+  }
+});
+
+// node_modules/semver/internal/identifiers.js
+var require_identifiers = __commonJS({
+  "node_modules/semver/internal/identifiers.js"(exports2, module2) {
+    "use strict";
+    var numeric = /^[0-9]+$/;
+    var compareIdentifiers = (a, b) => {
+      if (typeof a === "number" && typeof b === "number") {
+        return a === b ? 0 : a < b ? -1 : 1;
+      }
+      const anum = numeric.test(a);
+      const bnum = numeric.test(b);
+      if (anum && bnum) {
+        a = +a;
+        b = +b;
+      }
+      return a === b ? 0 : anum && !bnum ? -1 : bnum && !anum ? 1 : a < b ? -1 : 1;
+    };
+    var rcompareIdentifiers = (a, b) => compareIdentifiers(b, a);
+    module2.exports = {
+      compareIdentifiers,
+      rcompareIdentifiers
+    };
+  }
+});
+
+// node_modules/semver/classes/semver.js
+var require_semver = __commonJS({
+  "node_modules/semver/classes/semver.js"(exports2, module2) {
+    "use strict";
+    var debug = require_debug();
+    var { MAX_LENGTH, MAX_SAFE_INTEGER } = require_constants3();
+    var { safeRe: re, t: t2 } = require_re();
+    var parseOptions = require_parse_options();
+    var { compareIdentifiers } = require_identifiers();
+    var SemVer = class _SemVer {
+      constructor(version3, options) {
+        options = parseOptions(options);
+        if (version3 instanceof _SemVer) {
+          if (version3.loose === !!options.loose && version3.includePrerelease === !!options.includePrerelease) {
+            return version3;
+          } else {
+            version3 = version3.version;
+          }
+        } else if (typeof version3 !== "string") {
+          throw new TypeError(`Invalid version. Must be a string. Got type "${typeof version3}".`);
+        }
+        if (version3.length > MAX_LENGTH) {
+          throw new TypeError(
+            `version is longer than ${MAX_LENGTH} characters`
+          );
+        }
+        debug("SemVer", version3, options);
+        this.options = options;
+        this.loose = !!options.loose;
+        this.includePrerelease = !!options.includePrerelease;
+        const m2 = version3.trim().match(options.loose ? re[t2.LOOSE] : re[t2.FULL]);
+        if (!m2) {
+          throw new TypeError(`Invalid Version: ${version3}`);
+        }
+        this.raw = version3;
+        this.major = +m2[1];
+        this.minor = +m2[2];
+        this.patch = +m2[3];
+        if (this.major > MAX_SAFE_INTEGER || this.major < 0) {
+          throw new TypeError("Invalid major version");
+        }
+        if (this.minor > MAX_SAFE_INTEGER || this.minor < 0) {
+          throw new TypeError("Invalid minor version");
+        }
+        if (this.patch > MAX_SAFE_INTEGER || this.patch < 0) {
+          throw new TypeError("Invalid patch version");
+        }
+        if (!m2[4]) {
+          this.prerelease = [];
+        } else {
+          this.prerelease = m2[4].split(".").map((id) => {
+            if (/^[0-9]+$/.test(id)) {
+              const num = +id;
+              if (num >= 0 && num < MAX_SAFE_INTEGER) {
+                return num;
+              }
+            }
+            return id;
+          });
+        }
+        this.build = m2[5] ? m2[5].split(".") : [];
+        this.format();
+      }
+      format() {
+        this.version = `${this.major}.${this.minor}.${this.patch}`;
+        if (this.prerelease.length) {
+          this.version += `-${this.prerelease.join(".")}`;
+        }
+        return this.version;
+      }
+      toString() {
+        return this.version;
+      }
+      compare(other) {
+        debug("SemVer.compare", this.version, this.options, other);
+        if (!(other instanceof _SemVer)) {
+          if (typeof other === "string" && other === this.version) {
+            return 0;
+          }
+          other = new _SemVer(other, this.options);
+        }
+        if (other.version === this.version) {
+          return 0;
+        }
+        return this.compareMain(other) || this.comparePre(other);
+      }
+      compareMain(other) {
+        if (!(other instanceof _SemVer)) {
+          other = new _SemVer(other, this.options);
+        }
+        if (this.major < other.major) {
+          return -1;
+        }
+        if (this.major > other.major) {
+          return 1;
+        }
+        if (this.minor < other.minor) {
+          return -1;
+        }
+        if (this.minor > other.minor) {
+          return 1;
+        }
+        if (this.patch < other.patch) {
+          return -1;
+        }
+        if (this.patch > other.patch) {
+          return 1;
+        }
+        return 0;
+      }
+      comparePre(other) {
+        if (!(other instanceof _SemVer)) {
+          other = new _SemVer(other, this.options);
+        }
+        if (this.prerelease.length && !other.prerelease.length) {
+          return -1;
+        } else if (!this.prerelease.length && other.prerelease.length) {
+          return 1;
+        } else if (!this.prerelease.length && !other.prerelease.length) {
+          return 0;
+        }
+        let i2 = 0;
+        do {
+          const a = this.prerelease[i2];
+          const b = other.prerelease[i2];
+          debug("prerelease compare", i2, a, b);
+          if (a === void 0 && b === void 0) {
+            return 0;
+          } else if (b === void 0) {
+            return 1;
+          } else if (a === void 0) {
+            return -1;
+          } else if (a === b) {
+            continue;
+          } else {
+            return compareIdentifiers(a, b);
+          }
+        } while (++i2);
+      }
+      compareBuild(other) {
+        if (!(other instanceof _SemVer)) {
+          other = new _SemVer(other, this.options);
+        }
+        let i2 = 0;
+        do {
+          const a = this.build[i2];
+          const b = other.build[i2];
+          debug("build compare", i2, a, b);
+          if (a === void 0 && b === void 0) {
+            return 0;
+          } else if (b === void 0) {
+            return 1;
+          } else if (a === void 0) {
+            return -1;
+          } else if (a === b) {
+            continue;
+          } else {
+            return compareIdentifiers(a, b);
+          }
+        } while (++i2);
+      }
+      // preminor will bump the version up to the next minor release, and immediately
+      // down to pre-release. premajor and prepatch work the same way.
+      inc(release, identifier, identifierBase) {
+        if (release.startsWith("pre")) {
+          if (!identifier && identifierBase === false) {
+            throw new Error("invalid increment argument: identifier is empty");
+          }
+          if (identifier) {
+            const match = `-${identifier}`.match(this.options.loose ? re[t2.PRERELEASELOOSE] : re[t2.PRERELEASE]);
+            if (!match || match[1] !== identifier) {
+              throw new Error(`invalid identifier: ${identifier}`);
+            }
+          }
+        }
+        switch (release) {
+          case "premajor":
+            this.prerelease.length = 0;
+            this.patch = 0;
+            this.minor = 0;
+            this.major++;
+            this.inc("pre", identifier, identifierBase);
+            break;
+          case "preminor":
+            this.prerelease.length = 0;
+            this.patch = 0;
+            this.minor++;
+            this.inc("pre", identifier, identifierBase);
+            break;
+          case "prepatch":
+            this.prerelease.length = 0;
+            this.inc("patch", identifier, identifierBase);
+            this.inc("pre", identifier, identifierBase);
+            break;
+          case "prerelease":
+            if (this.prerelease.length === 0) {
+              this.inc("patch", identifier, identifierBase);
+            }
+            this.inc("pre", identifier, identifierBase);
+            break;
+          case "release":
+            if (this.prerelease.length === 0) {
+              throw new Error(`version ${this.raw} is not a prerelease`);
+            }
+            this.prerelease.length = 0;
+            break;
+          case "major":
+            if (this.minor !== 0 || this.patch !== 0 || this.prerelease.length === 0) {
+              this.major++;
+            }
+            this.minor = 0;
+            this.patch = 0;
+            this.prerelease = [];
+            break;
+          case "minor":
+            if (this.patch !== 0 || this.prerelease.length === 0) {
+              this.minor++;
+            }
+            this.patch = 0;
+            this.prerelease = [];
+            break;
+          case "patch":
+            if (this.prerelease.length === 0) {
+              this.patch++;
+            }
+            this.prerelease = [];
+            break;
+          case "pre": {
+            const base = Number(identifierBase) ? 1 : 0;
+            if (this.prerelease.length === 0) {
+              this.prerelease = [base];
+            } else {
+              let i2 = this.prerelease.length;
+              while (--i2 >= 0) {
+                if (typeof this.prerelease[i2] === "number") {
+                  this.prerelease[i2]++;
+                  i2 = -2;
+                }
+              }
+              if (i2 === -1) {
+                if (identifier === this.prerelease.join(".") && identifierBase === false) {
+                  throw new Error("invalid increment argument: identifier already exists");
+                }
+                this.prerelease.push(base);
+              }
+            }
+            if (identifier) {
+              let prerelease = [identifier, base];
+              if (identifierBase === false) {
+                prerelease = [identifier];
+              }
+              if (compareIdentifiers(this.prerelease[0], identifier) === 0) {
+                if (isNaN(this.prerelease[1])) {
+                  this.prerelease = prerelease;
+                }
+              } else {
+                this.prerelease = prerelease;
+              }
+            }
+            break;
+          }
+          default:
+            throw new Error(`invalid increment argument: ${release}`);
+        }
+        this.raw = this.format();
+        if (this.build.length) {
+          this.raw += `+${this.build.join(".")}`;
+        }
+        return this;
+      }
+    };
+    module2.exports = SemVer;
+  }
+});
+
+// node_modules/semver/functions/parse.js
+var require_parse = __commonJS({
+  "node_modules/semver/functions/parse.js"(exports2, module2) {
+    "use strict";
+    var SemVer = require_semver();
+    var parse8 = (version3, options, throwErrors = false) => {
+      if (version3 instanceof SemVer) {
+        return version3;
+      }
+      try {
+        return new SemVer(version3, options);
+      } catch (er) {
+        if (!throwErrors) {
+          return null;
+        }
+        throw er;
+      }
+    };
+    module2.exports = parse8;
+  }
+});
+
+// node_modules/semver/functions/coerce.js
+var require_coerce = __commonJS({
+  "node_modules/semver/functions/coerce.js"(exports2, module2) {
+    "use strict";
+    var SemVer = require_semver();
+    var parse8 = require_parse();
+    var { safeRe: re, t: t2 } = require_re();
+    var coerce = (version3, options) => {
+      if (version3 instanceof SemVer) {
+        return version3;
+      }
+      if (typeof version3 === "number") {
+        version3 = String(version3);
+      }
+      if (typeof version3 !== "string") {
+        return null;
+      }
+      options = options || {};
+      let match = null;
+      if (!options.rtl) {
+        match = version3.match(options.includePrerelease ? re[t2.COERCEFULL] : re[t2.COERCE]);
+      } else {
+        const coerceRtlRegex = options.includePrerelease ? re[t2.COERCERTLFULL] : re[t2.COERCERTL];
+        let next2;
+        while ((next2 = coerceRtlRegex.exec(version3)) && (!match || match.index + match[0].length !== version3.length)) {
+          if (!match || next2.index + next2[0].length !== match.index + match[0].length) {
+            match = next2;
+          }
+          coerceRtlRegex.lastIndex = next2.index + next2[1].length + next2[2].length;
+        }
+        coerceRtlRegex.lastIndex = -1;
+      }
+      if (match === null) {
+        return null;
+      }
+      const major = match[2];
+      const minor = match[3] || "0";
+      const patch = match[4] || "0";
+      const prerelease = options.includePrerelease && match[5] ? `-${match[5]}` : "";
+      const build = options.includePrerelease && match[6] ? `+${match[6]}` : "";
+      return parse8(`${major}.${minor}.${patch}${prerelease}${build}`, options);
+    };
+    module2.exports = coerce;
+  }
+});
+
+// node_modules/semver/functions/compare.js
+var require_compare = __commonJS({
+  "node_modules/semver/functions/compare.js"(exports2, module2) {
+    "use strict";
+    var SemVer = require_semver();
+    var compare = (a, b, loose) => new SemVer(a, loose).compare(new SemVer(b, loose));
+    module2.exports = compare;
+  }
+});
+
+// node_modules/semver/functions/gte.js
+var require_gte = __commonJS({
+  "node_modules/semver/functions/gte.js"(exports2, module2) {
+    "use strict";
+    var compare = require_compare();
+    var gte = (a, b, loose) => compare(a, b, loose) >= 0;
+    module2.exports = gte;
+  }
+});
+
+// node_modules/semver/internal/lrucache.js
+var require_lrucache = __commonJS({
+  "node_modules/semver/internal/lrucache.js"(exports2, module2) {
+    "use strict";
+    var LRUCache = class {
+      constructor() {
+        this.max = 1e3;
+        this.map = /* @__PURE__ */ new Map();
+      }
+      get(key) {
+        const value = this.map.get(key);
+        if (value === void 0) {
+          return void 0;
+        } else {
+          this.map.delete(key);
+          this.map.set(key, value);
+          return value;
+        }
+      }
+      delete(key) {
+        return this.map.delete(key);
+      }
+      set(key, value) {
+        const deleted = this.delete(key);
+        if (!deleted && value !== void 0) {
+          if (this.map.size >= this.max) {
+            const firstKey = this.map.keys().next().value;
+            this.delete(firstKey);
+          }
+          this.map.set(key, value);
+        }
+        return this;
+      }
+    };
+    module2.exports = LRUCache;
+  }
+});
+
+// node_modules/semver/functions/eq.js
+var require_eq = __commonJS({
+  "node_modules/semver/functions/eq.js"(exports2, module2) {
+    "use strict";
+    var compare = require_compare();
+    var eq2 = (a, b, loose) => compare(a, b, loose) === 0;
+    module2.exports = eq2;
+  }
+});
+
+// node_modules/semver/functions/neq.js
+var require_neq = __commonJS({
+  "node_modules/semver/functions/neq.js"(exports2, module2) {
+    "use strict";
+    var compare = require_compare();
+    var neq = (a, b, loose) => compare(a, b, loose) !== 0;
+    module2.exports = neq;
+  }
+});
+
+// node_modules/semver/functions/gt.js
+var require_gt = __commonJS({
+  "node_modules/semver/functions/gt.js"(exports2, module2) {
+    "use strict";
+    var compare = require_compare();
+    var gt = (a, b, loose) => compare(a, b, loose) > 0;
+    module2.exports = gt;
+  }
+});
+
+// node_modules/semver/functions/lt.js
+var require_lt = __commonJS({
+  "node_modules/semver/functions/lt.js"(exports2, module2) {
+    "use strict";
+    var compare = require_compare();
+    var lt = (a, b, loose) => compare(a, b, loose) < 0;
+    module2.exports = lt;
+  }
+});
+
+// node_modules/semver/functions/lte.js
+var require_lte = __commonJS({
+  "node_modules/semver/functions/lte.js"(exports2, module2) {
+    "use strict";
+    var compare = require_compare();
+    var lte = (a, b, loose) => compare(a, b, loose) <= 0;
+    module2.exports = lte;
+  }
+});
+
+// node_modules/semver/functions/cmp.js
+var require_cmp = __commonJS({
+  "node_modules/semver/functions/cmp.js"(exports2, module2) {
+    "use strict";
+    var eq2 = require_eq();
+    var neq = require_neq();
+    var gt = require_gt();
+    var gte = require_gte();
+    var lt = require_lt();
+    var lte = require_lte();
+    var cmp = (a, op, b, loose) => {
+      switch (op) {
+        case "===":
+          if (typeof a === "object") {
+            a = a.version;
+          }
+          if (typeof b === "object") {
+            b = b.version;
+          }
+          return a === b;
+        case "!==":
+          if (typeof a === "object") {
+            a = a.version;
+          }
+          if (typeof b === "object") {
+            b = b.version;
+          }
+          return a !== b;
+        case "":
+        case "=":
+        case "==":
+          return eq2(a, b, loose);
+        case "!=":
+          return neq(a, b, loose);
+        case ">":
+          return gt(a, b, loose);
+        case ">=":
+          return gte(a, b, loose);
+        case "<":
+          return lt(a, b, loose);
+        case "<=":
+          return lte(a, b, loose);
+        default:
+          throw new TypeError(`Invalid operator: ${op}`);
+      }
+    };
+    module2.exports = cmp;
+  }
+});
+
+// node_modules/semver/classes/comparator.js
+var require_comparator = __commonJS({
+  "node_modules/semver/classes/comparator.js"(exports2, module2) {
+    "use strict";
+    var ANY = Symbol("SemVer ANY");
+    var Comparator = class _Comparator {
+      static get ANY() {
+        return ANY;
+      }
+      constructor(comp, options) {
+        options = parseOptions(options);
+        if (comp instanceof _Comparator) {
+          if (comp.loose === !!options.loose) {
+            return comp;
+          } else {
+            comp = comp.value;
+          }
+        }
+        comp = comp.trim().split(/\s+/).join(" ");
+        debug("comparator", comp, options);
+        this.options = options;
+        this.loose = !!options.loose;
+        this.parse(comp);
+        if (this.semver === ANY) {
+          this.value = "";
+        } else {
+          this.value = this.operator + this.semver.version;
+        }
+        debug("comp", this);
+      }
+      parse(comp) {
+        const r2 = this.options.loose ? re[t2.COMPARATORLOOSE] : re[t2.COMPARATOR];
+        const m2 = comp.match(r2);
+        if (!m2) {
+          throw new TypeError(`Invalid comparator: ${comp}`);
+        }
+        this.operator = m2[1] !== void 0 ? m2[1] : "";
+        if (this.operator === "=") {
+          this.operator = "";
+        }
+        if (!m2[2]) {
+          this.semver = ANY;
+        } else {
+          this.semver = new SemVer(m2[2], this.options.loose);
+        }
+      }
+      toString() {
+        return this.value;
+      }
+      test(version3) {
+        debug("Comparator.test", version3, this.options.loose);
+        if (this.semver === ANY || version3 === ANY) {
+          return true;
+        }
+        if (typeof version3 === "string") {
+          try {
+            version3 = new SemVer(version3, this.options);
+          } catch (er) {
+            return false;
+          }
+        }
+        return cmp(version3, this.operator, this.semver, this.options);
+      }
+      intersects(comp, options) {
+        if (!(comp instanceof _Comparator)) {
+          throw new TypeError("a Comparator is required");
+        }
+        if (this.operator === "") {
+          if (this.value === "") {
+            return true;
+          }
+          return new Range(comp.value, options).test(this.value);
+        } else if (comp.operator === "") {
+          if (comp.value === "") {
+            return true;
+          }
+          return new Range(this.value, options).test(comp.semver);
+        }
+        options = parseOptions(options);
+        if (options.includePrerelease && (this.value === "<0.0.0-0" || comp.value === "<0.0.0-0")) {
+          return false;
+        }
+        if (!options.includePrerelease && (this.value.startsWith("<0.0.0") || comp.value.startsWith("<0.0.0"))) {
+          return false;
+        }
+        if (this.operator.startsWith(">") && comp.operator.startsWith(">")) {
+          return true;
+        }
+        if (this.operator.startsWith("<") && comp.operator.startsWith("<")) {
+          return true;
+        }
+        if (this.semver.version === comp.semver.version && this.operator.includes("=") && comp.operator.includes("=")) {
+          return true;
+        }
+        if (cmp(this.semver, "<", comp.semver, options) && this.operator.startsWith(">") && comp.operator.startsWith("<")) {
+          return true;
+        }
+        if (cmp(this.semver, ">", comp.semver, options) && this.operator.startsWith("<") && comp.operator.startsWith(">")) {
+          return true;
+        }
+        return false;
+      }
+    };
+    module2.exports = Comparator;
+    var parseOptions = require_parse_options();
+    var { safeRe: re, t: t2 } = require_re();
+    var cmp = require_cmp();
+    var debug = require_debug();
+    var SemVer = require_semver();
+    var Range = require_range();
+  }
+});
+
+// node_modules/semver/classes/range.js
+var require_range = __commonJS({
+  "node_modules/semver/classes/range.js"(exports2, module2) {
+    "use strict";
+    var SPACE_CHARACTERS2 = /\s+/g;
+    var Range = class _Range {
+      constructor(range, options) {
+        options = parseOptions(options);
+        if (range instanceof _Range) {
+          if (range.loose === !!options.loose && range.includePrerelease === !!options.includePrerelease) {
+            return range;
+          } else {
+            return new _Range(range.raw, options);
+          }
+        }
+        if (range instanceof Comparator) {
+          this.raw = range.value;
+          this.set = [[range]];
+          this.formatted = void 0;
+          return this;
+        }
+        this.options = options;
+        this.loose = !!options.loose;
+        this.includePrerelease = !!options.includePrerelease;
+        this.raw = range.trim().replace(SPACE_CHARACTERS2, " ");
+        this.set = this.raw.split("||").map((r2) => this.parseRange(r2.trim())).filter((c) => c.length);
+        if (!this.set.length) {
+          throw new TypeError(`Invalid SemVer Range: ${this.raw}`);
+        }
+        if (this.set.length > 1) {
+          const first2 = this.set[0];
+          this.set = this.set.filter((c) => !isNullSet(c[0]));
+          if (this.set.length === 0) {
+            this.set = [first2];
+          } else if (this.set.length > 1) {
+            for (const c of this.set) {
+              if (c.length === 1 && isAny(c[0])) {
+                this.set = [c];
+                break;
+              }
+            }
+          }
+        }
+        this.formatted = void 0;
+      }
+      get range() {
+        if (this.formatted === void 0) {
+          this.formatted = "";
+          for (let i2 = 0; i2 < this.set.length; i2++) {
+            if (i2 > 0) {
+              this.formatted += "||";
+            }
+            const comps = this.set[i2];
+            for (let k = 0; k < comps.length; k++) {
+              if (k > 0) {
+                this.formatted += " ";
+              }
+              this.formatted += comps[k].toString().trim();
+            }
+          }
+        }
+        return this.formatted;
+      }
+      format() {
+        return this.range;
+      }
+      toString() {
+        return this.range;
+      }
+      parseRange(range) {
+        const memoOpts = (this.options.includePrerelease && FLAG_INCLUDE_PRERELEASE) | (this.options.loose && FLAG_LOOSE);
+        const memoKey = memoOpts + ":" + range;
+        const cached = cache.get(memoKey);
+        if (cached) {
+          return cached;
+        }
+        const loose = this.options.loose;
+        const hr = loose ? re[t2.HYPHENRANGELOOSE] : re[t2.HYPHENRANGE];
+        range = range.replace(hr, hyphenReplace(this.options.includePrerelease));
+        debug("hyphen replace", range);
+        range = range.replace(re[t2.COMPARATORTRIM], comparatorTrimReplace);
+        debug("comparator trim", range);
+        range = range.replace(re[t2.TILDETRIM], tildeTrimReplace);
+        debug("tilde trim", range);
+        range = range.replace(re[t2.CARETTRIM], caretTrimReplace);
+        debug("caret trim", range);
+        let rangeList = range.split(" ").map((comp) => parseComparator(comp, this.options)).join(" ").split(/\s+/).map((comp) => replaceGTE0(comp, this.options));
+        if (loose) {
+          rangeList = rangeList.filter((comp) => {
+            debug("loose invalid filter", comp, this.options);
+            return !!comp.match(re[t2.COMPARATORLOOSE]);
+          });
+        }
+        debug("range list", rangeList);
+        const rangeMap = /* @__PURE__ */ new Map();
+        const comparators = rangeList.map((comp) => new Comparator(comp, this.options));
+        for (const comp of comparators) {
+          if (isNullSet(comp)) {
+            return [comp];
+          }
+          rangeMap.set(comp.value, comp);
+        }
+        if (rangeMap.size > 1 && rangeMap.has("")) {
+          rangeMap.delete("");
+        }
+        const result = [...rangeMap.values()];
+        cache.set(memoKey, result);
+        return result;
+      }
+      intersects(range, options) {
+        if (!(range instanceof _Range)) {
+          throw new TypeError("a Range is required");
+        }
+        return this.set.some((thisComparators) => {
+          return isSatisfiable(thisComparators, options) && range.set.some((rangeComparators) => {
+            return isSatisfiable(rangeComparators, options) && thisComparators.every((thisComparator) => {
+              return rangeComparators.every((rangeComparator) => {
+                return thisComparator.intersects(rangeComparator, options);
+              });
+            });
+          });
+        });
+      }
+      // if ANY of the sets match ALL of its comparators, then pass
+      test(version3) {
+        if (!version3) {
+          return false;
+        }
+        if (typeof version3 === "string") {
+          try {
+            version3 = new SemVer(version3, this.options);
+          } catch (er) {
+            return false;
+          }
+        }
+        for (let i2 = 0; i2 < this.set.length; i2++) {
+          if (testSet(this.set[i2], version3, this.options)) {
+            return true;
+          }
+        }
+        return false;
+      }
+    };
+    module2.exports = Range;
+    var LRU = require_lrucache();
+    var cache = new LRU();
+    var parseOptions = require_parse_options();
+    var Comparator = require_comparator();
+    var debug = require_debug();
+    var SemVer = require_semver();
+    var {
+      safeRe: re,
+      t: t2,
+      comparatorTrimReplace,
+      tildeTrimReplace,
+      caretTrimReplace
+    } = require_re();
+    var { FLAG_INCLUDE_PRERELEASE, FLAG_LOOSE } = require_constants3();
+    var isNullSet = (c) => c.value === "<0.0.0-0";
+    var isAny = (c) => c.value === "";
+    var isSatisfiable = (comparators, options) => {
+      let result = true;
+      const remainingComparators = comparators.slice();
+      let testComparator = remainingComparators.pop();
+      while (result && remainingComparators.length) {
+        result = remainingComparators.every((otherComparator) => {
+          return testComparator.intersects(otherComparator, options);
+        });
+        testComparator = remainingComparators.pop();
+      }
+      return result;
+    };
+    var parseComparator = (comp, options) => {
+      comp = comp.replace(re[t2.BUILD], "");
+      debug("comp", comp, options);
+      comp = replaceCarets(comp, options);
+      debug("caret", comp);
+      comp = replaceTildes(comp, options);
+      debug("tildes", comp);
+      comp = replaceXRanges(comp, options);
+      debug("xrange", comp);
+      comp = replaceStars(comp, options);
+      debug("stars", comp);
+      return comp;
+    };
+    var isX = (id) => !id || id.toLowerCase() === "x" || id === "*";
+    var replaceTildes = (comp, options) => {
+      return comp.trim().split(/\s+/).map((c) => replaceTilde(c, options)).join(" ");
+    };
+    var replaceTilde = (comp, options) => {
+      const r2 = options.loose ? re[t2.TILDELOOSE] : re[t2.TILDE];
+      return comp.replace(r2, (_, M, m2, p, pr) => {
+        debug("tilde", comp, _, M, m2, p, pr);
+        let ret;
+        if (isX(M)) {
+          ret = "";
+        } else if (isX(m2)) {
+          ret = `>=${M}.0.0 <${+M + 1}.0.0-0`;
+        } else if (isX(p)) {
+          ret = `>=${M}.${m2}.0 <${M}.${+m2 + 1}.0-0`;
+        } else if (pr) {
+          debug("replaceTilde pr", pr);
+          ret = `>=${M}.${m2}.${p}-${pr} <${M}.${+m2 + 1}.0-0`;
+        } else {
+          ret = `>=${M}.${m2}.${p} <${M}.${+m2 + 1}.0-0`;
+        }
+        debug("tilde return", ret);
+        return ret;
+      });
+    };
+    var replaceCarets = (comp, options) => {
+      return comp.trim().split(/\s+/).map((c) => replaceCaret(c, options)).join(" ");
+    };
+    var replaceCaret = (comp, options) => {
+      debug("caret", comp, options);
+      const r2 = options.loose ? re[t2.CARETLOOSE] : re[t2.CARET];
+      const z = options.includePrerelease ? "-0" : "";
+      return comp.replace(r2, (_, M, m2, p, pr) => {
+        debug("caret", comp, _, M, m2, p, pr);
+        let ret;
+        if (isX(M)) {
+          ret = "";
+        } else if (isX(m2)) {
+          ret = `>=${M}.0.0${z} <${+M + 1}.0.0-0`;
+        } else if (isX(p)) {
+          if (M === "0") {
+            ret = `>=${M}.${m2}.0${z} <${M}.${+m2 + 1}.0-0`;
+          } else {
+            ret = `>=${M}.${m2}.0${z} <${+M + 1}.0.0-0`;
+          }
+        } else if (pr) {
+          debug("replaceCaret pr", pr);
+          if (M === "0") {
+            if (m2 === "0") {
+              ret = `>=${M}.${m2}.${p}-${pr} <${M}.${m2}.${+p + 1}-0`;
+            } else {
+              ret = `>=${M}.${m2}.${p}-${pr} <${M}.${+m2 + 1}.0-0`;
+            }
+          } else {
+            ret = `>=${M}.${m2}.${p}-${pr} <${+M + 1}.0.0-0`;
+          }
+        } else {
+          debug("no pr");
+          if (M === "0") {
+            if (m2 === "0") {
+              ret = `>=${M}.${m2}.${p}${z} <${M}.${m2}.${+p + 1}-0`;
+            } else {
+              ret = `>=${M}.${m2}.${p}${z} <${M}.${+m2 + 1}.0-0`;
+            }
+          } else {
+            ret = `>=${M}.${m2}.${p} <${+M + 1}.0.0-0`;
+          }
+        }
+        debug("caret return", ret);
+        return ret;
+      });
+    };
+    var replaceXRanges = (comp, options) => {
+      debug("replaceXRanges", comp, options);
+      return comp.split(/\s+/).map((c) => replaceXRange(c, options)).join(" ");
+    };
+    var replaceXRange = (comp, options) => {
+      comp = comp.trim();
+      const r2 = options.loose ? re[t2.XRANGELOOSE] : re[t2.XRANGE];
+      return comp.replace(r2, (ret, gtlt, M, m2, p, pr) => {
+        debug("xRange", comp, ret, gtlt, M, m2, p, pr);
+        const xM = isX(M);
+        const xm = xM || isX(m2);
+        const xp = xm || isX(p);
+        const anyX = xp;
+        if (gtlt === "=" && anyX) {
+          gtlt = "";
+        }
+        pr = options.includePrerelease ? "-0" : "";
+        if (xM) {
+          if (gtlt === ">" || gtlt === "<") {
+            ret = "<0.0.0-0";
+          } else {
+            ret = "*";
+          }
+        } else if (gtlt && anyX) {
+          if (xm) {
+            m2 = 0;
+          }
+          p = 0;
+          if (gtlt === ">") {
+            gtlt = ">=";
+            if (xm) {
+              M = +M + 1;
+              m2 = 0;
+              p = 0;
+            } else {
+              m2 = +m2 + 1;
+              p = 0;
+            }
+          } else if (gtlt === "<=") {
+            gtlt = "<";
+            if (xm) {
+              M = +M + 1;
+            } else {
+              m2 = +m2 + 1;
+            }
+          }
+          if (gtlt === "<") {
+            pr = "-0";
+          }
+          ret = `${gtlt + M}.${m2}.${p}${pr}`;
+        } else if (xm) {
+          ret = `>=${M}.0.0${pr} <${+M + 1}.0.0-0`;
+        } else if (xp) {
+          ret = `>=${M}.${m2}.0${pr} <${M}.${+m2 + 1}.0-0`;
+        }
+        debug("xRange return", ret);
+        return ret;
+      });
+    };
+    var replaceStars = (comp, options) => {
+      debug("replaceStars", comp, options);
+      return comp.trim().replace(re[t2.STAR], "");
+    };
+    var replaceGTE0 = (comp, options) => {
+      debug("replaceGTE0", comp, options);
+      return comp.trim().replace(re[options.includePrerelease ? t2.GTE0PRE : t2.GTE0], "");
+    };
+    var hyphenReplace = (incPr) => ($0, from, fM, fm, fp, fpr, fb, to, tM, tm, tp, tpr) => {
+      if (isX(fM)) {
+        from = "";
+      } else if (isX(fm)) {
+        from = `>=${fM}.0.0${incPr ? "-0" : ""}`;
+      } else if (isX(fp)) {
+        from = `>=${fM}.${fm}.0${incPr ? "-0" : ""}`;
+      } else if (fpr) {
+        from = `>=${from}`;
+      } else {
+        from = `>=${from}${incPr ? "-0" : ""}`;
+      }
+      if (isX(tM)) {
+        to = "";
+      } else if (isX(tm)) {
+        to = `<${+tM + 1}.0.0-0`;
+      } else if (isX(tp)) {
+        to = `<${tM}.${+tm + 1}.0-0`;
+      } else if (tpr) {
+        to = `<=${tM}.${tm}.${tp}-${tpr}`;
+      } else if (incPr) {
+        to = `<${tM}.${tm}.${+tp + 1}-0`;
+      } else {
+        to = `<=${to}`;
+      }
+      return `${from} ${to}`.trim();
+    };
+    var testSet = (set, version3, options) => {
+      for (let i2 = 0; i2 < set.length; i2++) {
+        if (!set[i2].test(version3)) {
+          return false;
+        }
+      }
+      if (version3.prerelease.length && !options.includePrerelease) {
+        for (let i2 = 0; i2 < set.length; i2++) {
+          debug(set[i2].semver);
+          if (set[i2].semver === Comparator.ANY) {
+            continue;
+          }
+          if (set[i2].semver.prerelease.length > 0) {
+            const allowed = set[i2].semver;
+            if (allowed.major === version3.major && allowed.minor === version3.minor && allowed.patch === version3.patch) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      return true;
+    };
+  }
+});
+
+// node_modules/semver/functions/satisfies.js
+var require_satisfies = __commonJS({
+  "node_modules/semver/functions/satisfies.js"(exports2, module2) {
+    "use strict";
+    var Range = require_range();
+    var satisfies = (version3, range, options) => {
+      try {
+        range = new Range(range, options);
+      } catch (er) {
+        return false;
+      }
+      return range.test(version3);
+    };
+    module2.exports = satisfies;
+  }
+});
+
+// node_modules/sharp/package.json
+var require_package = __commonJS({
+  "node_modules/sharp/package.json"(exports2, module2) {
+    module2.exports = {
+      name: "sharp",
+      description: "High performance Node.js image processing, the fastest module to resize JPEG, PNG, WebP, GIF, AVIF and TIFF images",
+      version: "0.34.5",
+      author: "Lovell Fuller <npm@lovell.info>",
+      homepage: "https://sharp.pixelplumbing.com",
+      contributors: [
+        "Pierre Inglebert <pierre.inglebert@gmail.com>",
+        "Jonathan Ong <jonathanrichardong@gmail.com>",
+        "Chanon Sajjamanochai <chanon.s@gmail.com>",
+        "Juliano Julio <julianojulio@gmail.com>",
+        "Daniel Gasienica <daniel@gasienica.ch>",
+        "Julian Walker <julian@fiftythree.com>",
+        "Amit Pitaru <pitaru.amit@gmail.com>",
+        "Brandon Aaron <hello.brandon@aaron.sh>",
+        "Andreas Lind <andreas@one.com>",
+        "Maurus Cuelenaere <mcuelenaere@gmail.com>",
+        "Linus Unneb\xE4ck <linus@folkdatorn.se>",
+        "Victor Mateevitsi <mvictoras@gmail.com>",
+        "Alaric Holloway <alaric.holloway@gmail.com>",
+        "Bernhard K. Weisshuhn <bkw@codingforce.com>",
+        "Chris Riley <criley@primedia.com>",
+        "David Carley <dacarley@gmail.com>",
+        "John Tobin <john@limelightmobileinc.com>",
+        "Kenton Gray <kentongray@gmail.com>",
+        "Felix B\xFCnemann <Felix.Buenemann@gmail.com>",
+        "Samy Al Zahrani <samyalzahrany@gmail.com>",
+        "Chintan Thakkar <lemnisk8@gmail.com>",
+        "F. Orlando Galashan <frulo@gmx.de>",
+        "Kleis Auke Wolthuizen <info@kleisauke.nl>",
+        "Matt Hirsch <mhirsch@media.mit.edu>",
+        "Matthias Thoemmes <thoemmes@gmail.com>",
+        "Patrick Paskaris <patrick@paskaris.gr>",
+        "J\xE9r\xE9my Lal <kapouer@melix.org>",
+        "Rahul Nanwani <r.nanwani@gmail.com>",
+        "Alice Monday <alice0meta@gmail.com>",
+        "Kristo Jorgenson <kristo.jorgenson@gmail.com>",
+        "YvesBos <yves_bos@outlook.com>",
+        "Guy Maliar <guy@tailorbrands.com>",
+        "Nicolas Coden <nicolas@ncoden.fr>",
+        "Matt Parrish <matt.r.parrish@gmail.com>",
+        "Marcel Bretschneider <marcel.bretschneider@gmail.com>",
+        "Matthew McEachen <matthew+github@mceachen.org>",
+        "Jarda Kot\u011B\u0161ovec <jarda.kotesovec@gmail.com>",
+        "Kenric D'Souza <kenric.dsouza@gmail.com>",
+        "Oleh Aleinyk <oleg.aleynik@gmail.com>",
+        "Marcel Bretschneider <marcel.bretschneider@gmail.com>",
+        "Andrea Bianco <andrea.bianco@unibas.ch>",
+        "Rik Heywood <rik@rik.org>",
+        "Thomas Parisot <hi@oncletom.io>",
+        "Nathan Graves <nathanrgraves+github@gmail.com>",
+        "Tom Lokhorst <tom@lokhorst.eu>",
+        "Espen Hovlandsdal <espen@hovlandsdal.com>",
+        "Sylvain Dumont <sylvain.dumont35@gmail.com>",
+        "Alun Davies <alun.owain.davies@googlemail.com>",
+        "Aidan Hoolachan <ajhoolachan21@gmail.com>",
+        "Axel Eirola <axel.eirola@iki.fi>",
+        "Freezy <freezy@xbmc.org>",
+        "Daiz <taneli.vatanen@gmail.com>",
+        "Julian Aubourg <j@ubourg.net>",
+        "Keith Belovay <keith@picthrive.com>",
+        "Michael B. Klein <mbklein@gmail.com>",
+        "Jordan Prudhomme <jordan@raboland.fr>",
+        "Ilya Ovdin <iovdin@gmail.com>",
+        "Andargor <andargor@yahoo.com>",
+        "Paul Neave <paul.neave@gmail.com>",
+        "Brendan Kennedy <brenwken@gmail.com>",
+        "Brychan Bennett-Odlum <git@brychan.io>",
+        "Edward Silverton <e.silverton@gmail.com>",
+        "Roman Malieiev <aromaleev@gmail.com>",
+        "Tomas Szabo <tomas.szabo@deftomat.com>",
+        "Robert O'Rourke <robert@o-rourke.org>",
+        "Guillermo Alfonso Varela Chouci\xF1o <guillevch@gmail.com>",
+        "Christian Flintrup <chr@gigahost.dk>",
+        "Manan Jadhav <manan@motionden.com>",
+        "Leon Radley <leon@radley.se>",
+        "alza54 <alza54@thiocod.in>",
+        "Jacob Smith <jacob@frende.me>",
+        "Michael Nutt <michael@nutt.im>",
+        "Brad Parham <baparham@gmail.com>",
+        "Taneli Vatanen <taneli.vatanen@gmail.com>",
+        "Joris Dugu\xE9 <zaruike10@gmail.com>",
+        "Chris Banks <christopher.bradley.banks@gmail.com>",
+        "Ompal Singh <ompal.hitm09@gmail.com>",
+        "Brodan <christopher.hranj@gmail.com>",
+        "Ankur Parihar <ankur.github@gmail.com>",
+        "Brahim Ait elhaj <brahima@gmail.com>",
+        "Mart Jansink <m.jansink@gmail.com>",
+        "Lachlan Newman <lachnewman007@gmail.com>",
+        "Dennis Beatty <dennis@dcbeatty.com>",
+        "Ingvar Stepanyan <me@rreverser.com>",
+        "Don Denton <don@happycollision.com>"
+      ],
+      scripts: {
+        build: "node install/build.js",
+        install: "node install/check.js || npm run build",
+        clean: "rm -rf src/build/ .nyc_output/ coverage/ test/fixtures/output.*",
+        test: "npm run lint && npm run test-unit",
+        lint: "npm run lint-cpp && npm run lint-js && npm run lint-types",
+        "lint-cpp": "cpplint --quiet src/*.h src/*.cc",
+        "lint-js": "biome lint",
+        "lint-types": "tsd --files ./test/types/sharp.test-d.ts",
+        "test-leak": "./test/leak/leak.sh",
+        "test-unit": "node --experimental-test-coverage test/unit.mjs",
+        "package-from-local-build": "node npm/from-local-build.js",
+        "package-release-notes": "node npm/release-notes.js",
+        "docs-build": "node docs/build.mjs",
+        "docs-serve": "cd docs && npm start",
+        "docs-publish": "cd docs && npm run build && npx firebase-tools deploy --project pixelplumbing --only hosting:pixelplumbing-sharp"
+      },
+      type: "commonjs",
+      main: "lib/index.js",
+      types: "lib/index.d.ts",
+      files: [
+        "install",
+        "lib",
+        "src/*.{cc,h,gyp}"
+      ],
+      repository: {
+        type: "git",
+        url: "git://github.com/lovell/sharp.git"
+      },
+      keywords: [
+        "jpeg",
+        "png",
+        "webp",
+        "avif",
+        "tiff",
+        "gif",
+        "svg",
+        "jp2",
+        "dzi",
+        "image",
+        "resize",
+        "thumbnail",
+        "crop",
+        "embed",
+        "libvips",
+        "vips"
+      ],
+      dependencies: {
+        "@img/colour": "^1.0.0",
+        "detect-libc": "^2.1.2",
+        semver: "^7.7.3"
+      },
+      optionalDependencies: {
+        "@img/sharp-darwin-arm64": "0.34.5",
+        "@img/sharp-darwin-x64": "0.34.5",
+        "@img/sharp-libvips-darwin-arm64": "1.2.4",
+        "@img/sharp-libvips-darwin-x64": "1.2.4",
+        "@img/sharp-libvips-linux-arm": "1.2.4",
+        "@img/sharp-libvips-linux-arm64": "1.2.4",
+        "@img/sharp-libvips-linux-ppc64": "1.2.4",
+        "@img/sharp-libvips-linux-riscv64": "1.2.4",
+        "@img/sharp-libvips-linux-s390x": "1.2.4",
+        "@img/sharp-libvips-linux-x64": "1.2.4",
+        "@img/sharp-libvips-linuxmusl-arm64": "1.2.4",
+        "@img/sharp-libvips-linuxmusl-x64": "1.2.4",
+        "@img/sharp-linux-arm": "0.34.5",
+        "@img/sharp-linux-arm64": "0.34.5",
+        "@img/sharp-linux-ppc64": "0.34.5",
+        "@img/sharp-linux-riscv64": "0.34.5",
+        "@img/sharp-linux-s390x": "0.34.5",
+        "@img/sharp-linux-x64": "0.34.5",
+        "@img/sharp-linuxmusl-arm64": "0.34.5",
+        "@img/sharp-linuxmusl-x64": "0.34.5",
+        "@img/sharp-wasm32": "0.34.5",
+        "@img/sharp-win32-arm64": "0.34.5",
+        "@img/sharp-win32-ia32": "0.34.5",
+        "@img/sharp-win32-x64": "0.34.5"
+      },
+      devDependencies: {
+        "@biomejs/biome": "^2.3.4",
+        "@cpplint/cli": "^0.1.0",
+        "@emnapi/runtime": "^1.7.0",
+        "@img/sharp-libvips-dev": "1.2.4",
+        "@img/sharp-libvips-dev-wasm32": "1.2.4",
+        "@img/sharp-libvips-win32-arm64": "1.2.4",
+        "@img/sharp-libvips-win32-ia32": "1.2.4",
+        "@img/sharp-libvips-win32-x64": "1.2.4",
+        "@types/node": "*",
+        emnapi: "^1.7.0",
+        "exif-reader": "^2.0.2",
+        "extract-zip": "^2.0.1",
+        icc: "^3.0.0",
+        "jsdoc-to-markdown": "^9.1.3",
+        "node-addon-api": "^8.5.0",
+        "node-gyp": "^11.5.0",
+        "tar-fs": "^3.1.1",
+        tsd: "^0.33.0"
+      },
+      license: "Apache-2.0",
+      engines: {
+        node: "^18.17.0 || ^20.3.0 || >=21.0.0"
+      },
+      config: {
+        libvips: ">=8.17.3"
+      },
+      funding: {
+        url: "https://opencollective.com/libvips"
+      }
+    };
+  }
+});
+
+// node_modules/sharp/lib/libvips.js
+var require_libvips = __commonJS({
+  "node_modules/sharp/lib/libvips.js"(exports2, module2) {
+    var { spawnSync } = require("node:child_process");
+    var { createHash: createHash2 } = require("node:crypto");
+    var semverCoerce = require_coerce();
+    var semverGreaterThanOrEqualTo = require_gte();
+    var semverSatisfies = require_satisfies();
+    var detectLibc = require_detect_libc();
+    var { config: config2, engines, optionalDependencies } = require_package();
+    var minimumLibvipsVersionLabelled = process.env.npm_package_config_libvips || config2.libvips;
+    var minimumLibvipsVersion = semverCoerce(minimumLibvipsVersionLabelled).version;
+    var prebuiltPlatforms = [
+      "darwin-arm64",
+      "darwin-x64",
+      "linux-arm",
+      "linux-arm64",
+      "linux-ppc64",
+      "linux-riscv64",
+      "linux-s390x",
+      "linux-x64",
+      "linuxmusl-arm64",
+      "linuxmusl-x64",
+      "win32-arm64",
+      "win32-ia32",
+      "win32-x64"
+    ];
+    var spawnSyncOptions = {
+      encoding: "utf8",
+      shell: true
+    };
+    var log = (item) => {
+      if (item instanceof Error) {
+        console.error(`sharp: Installation error: ${item.message}`);
+      } else {
+        console.log(`sharp: ${item}`);
+      }
+    };
+    var runtimeLibc = () => detectLibc.isNonGlibcLinuxSync() ? detectLibc.familySync() : "";
+    var runtimePlatformArch = () => `${process.platform}${runtimeLibc()}-${process.arch}`;
+    var buildPlatformArch = () => {
+      if (isEmscripten()) {
+        return "wasm32";
+      }
+      const { npm_config_arch, npm_config_platform, npm_config_libc } = process.env;
+      const libc = typeof npm_config_libc === "string" ? npm_config_libc : runtimeLibc();
+      return `${npm_config_platform || process.platform}${libc}-${npm_config_arch || process.arch}`;
+    };
+    var buildSharpLibvipsIncludeDir = () => {
+      try {
+        return require(`@img/sharp-libvips-dev-${buildPlatformArch()}/include`);
+      } catch {
+        try {
+          return require("@img/sharp-libvips-dev/include");
+        } catch {
+        }
+      }
+      return "";
+    };
+    var buildSharpLibvipsCPlusPlusDir = () => {
+      try {
+        return require("@img/sharp-libvips-dev/cplusplus");
+      } catch {
+      }
+      return "";
+    };
+    var buildSharpLibvipsLibDir = () => {
+      try {
+        return require(`@img/sharp-libvips-dev-${buildPlatformArch()}/lib`);
+      } catch {
+        try {
+          return require(`@img/sharp-libvips-${buildPlatformArch()}/lib`);
+        } catch {
+        }
+      }
+      return "";
+    };
+    var isUnsupportedNodeRuntime = () => {
+      if (process.release?.name === "node" && process.versions) {
+        if (!semverSatisfies(process.versions.node, engines.node)) {
+          return { found: process.versions.node, expected: engines.node };
+        }
+      }
+    };
+    var isEmscripten = () => {
+      const { CC } = process.env;
+      return Boolean(CC?.endsWith("/emcc"));
+    };
+    var isRosetta = () => {
+      if (process.platform === "darwin" && process.arch === "x64") {
+        const translated = spawnSync("sysctl sysctl.proc_translated", spawnSyncOptions).stdout;
+        return (translated || "").trim() === "sysctl.proc_translated: 1";
+      }
+      return false;
+    };
+    var sha512 = (s2) => createHash2("sha512").update(s2).digest("hex");
+    var yarnLocator = () => {
+      try {
+        const identHash = sha512(`imgsharp-libvips-${buildPlatformArch()}`);
+        const npmVersion = semverCoerce(optionalDependencies[`@img/sharp-libvips-${buildPlatformArch()}`], {
+          includePrerelease: true
+        }).version;
+        return sha512(`${identHash}npm:${npmVersion}`).slice(0, 10);
+      } catch {
+      }
+      return "";
+    };
+    var spawnRebuild = () => spawnSync(`node-gyp rebuild --directory=src ${isEmscripten() ? "--nodedir=emscripten" : ""}`, {
+      ...spawnSyncOptions,
+      stdio: "inherit"
+    }).status;
+    var globalLibvipsVersion = () => {
+      if (process.platform !== "win32") {
+        const globalLibvipsVersion2 = spawnSync("pkg-config --modversion vips-cpp", {
+          ...spawnSyncOptions,
+          env: {
+            ...process.env,
+            PKG_CONFIG_PATH: pkgConfigPath()
+          }
+        }).stdout;
+        return (globalLibvipsVersion2 || "").trim();
+      } else {
+        return "";
+      }
+    };
+    var pkgConfigPath = () => {
+      if (process.platform !== "win32") {
+        const brewPkgConfigPath = spawnSync(
+          'which brew >/dev/null 2>&1 && brew environment --plain | grep PKG_CONFIG_LIBDIR | cut -d" " -f2',
+          spawnSyncOptions
+        ).stdout || "";
+        return [
+          brewPkgConfigPath.trim(),
+          process.env.PKG_CONFIG_PATH,
+          "/usr/local/lib/pkgconfig",
+          "/usr/lib/pkgconfig",
+          "/usr/local/libdata/pkgconfig",
+          "/usr/libdata/pkgconfig"
+        ].filter(Boolean).join(":");
+      } else {
+        return "";
+      }
+    };
+    var skipSearch = (status, reason, logger) => {
+      if (logger) {
+        logger(`Detected ${reason}, skipping search for globally-installed libvips`);
+      }
+      return status;
+    };
+    var useGlobalLibvips = (logger) => {
+      if (Boolean(process.env.SHARP_IGNORE_GLOBAL_LIBVIPS) === true) {
+        return skipSearch(false, "SHARP_IGNORE_GLOBAL_LIBVIPS", logger);
+      }
+      if (Boolean(process.env.SHARP_FORCE_GLOBAL_LIBVIPS) === true) {
+        return skipSearch(true, "SHARP_FORCE_GLOBAL_LIBVIPS", logger);
+      }
+      if (isRosetta()) {
+        return skipSearch(false, "Rosetta", logger);
+      }
+      const globalVipsVersion = globalLibvipsVersion();
+      return !!globalVipsVersion && semverGreaterThanOrEqualTo(globalVipsVersion, minimumLibvipsVersion);
+    };
+    module2.exports = {
+      minimumLibvipsVersion,
+      prebuiltPlatforms,
+      buildPlatformArch,
+      buildSharpLibvipsIncludeDir,
+      buildSharpLibvipsCPlusPlusDir,
+      buildSharpLibvipsLibDir,
+      isUnsupportedNodeRuntime,
+      runtimePlatformArch,
+      log,
+      yarnLocator,
+      spawnRebuild,
+      globalLibvipsVersion,
+      pkgConfigPath,
+      useGlobalLibvips
+    };
+  }
+});
+
+// node_modules/sharp/lib/sharp.js
+var require_sharp = __commonJS({
+  "node_modules/sharp/lib/sharp.js"(exports2, module2) {
+    var { familySync, versionSync } = require_detect_libc();
+    var { runtimePlatformArch, isUnsupportedNodeRuntime, prebuiltPlatforms, minimumLibvipsVersion } = require_libvips();
+    var runtimePlatform = runtimePlatformArch();
+    var paths = [
+      `../src/build/Release/sharp-${runtimePlatform}.node`,
+      "../src/build/Release/sharp-wasm32.node",
+      `@img/sharp-${runtimePlatform}/sharp.node`,
+      "@img/sharp-wasm32/sharp.node"
+    ];
+    var path11;
+    var sharp2;
+    var errors2 = [];
+    for (path11 of paths) {
+      try {
+        sharp2 = require(path11);
+        break;
+      } catch (err) {
+        errors2.push(err);
+      }
+    }
+    if (sharp2 && path11.startsWith("@img/sharp-linux-x64") && !sharp2._isUsingX64V2()) {
+      const err = new Error("Prebuilt binaries for linux-x64 require v2 microarchitecture");
+      err.code = "Unsupported CPU";
+      errors2.push(err);
+      sharp2 = null;
+    }
+    if (sharp2) {
+      module2.exports = sharp2;
+    } else {
+      const [isLinux, isMacOs, isWindows] = ["linux", "darwin", "win32"].map((os5) => runtimePlatform.startsWith(os5));
+      const help = [`Could not load the "sharp" module using the ${runtimePlatform} runtime`];
+      errors2.forEach((err) => {
+        if (err.code !== "MODULE_NOT_FOUND") {
+          help.push(`${err.code}: ${err.message}`);
+        }
+      });
+      const messages = errors2.map((err) => err.message).join(" ");
+      help.push("Possible solutions:");
+      if (isUnsupportedNodeRuntime()) {
+        const { found, expected } = isUnsupportedNodeRuntime();
+        help.push(
+          "- Please upgrade Node.js:",
+          `    Found ${found}`,
+          `    Requires ${expected}`
+        );
+      } else if (prebuiltPlatforms.includes(runtimePlatform)) {
+        const [os5, cpu] = runtimePlatform.split("-");
+        const libc = os5.endsWith("musl") ? " --libc=musl" : "";
+        help.push(
+          "- Ensure optional dependencies can be installed:",
+          "    npm install --include=optional sharp",
+          "- Ensure your package manager supports multi-platform installation:",
+          "    See https://sharp.pixelplumbing.com/install#cross-platform",
+          "- Add platform-specific dependencies:",
+          `    npm install --os=${os5.replace("musl", "")}${libc} --cpu=${cpu} sharp`
+        );
+      } else {
+        help.push(
+          `- Manually install libvips >= ${minimumLibvipsVersion}`,
+          "- Add experimental WebAssembly-based dependencies:",
+          "    npm install --cpu=wasm32 sharp",
+          "    npm install @img/sharp-wasm32"
+        );
+      }
+      if (isLinux && /(symbol not found|CXXABI_)/i.test(messages)) {
+        try {
+          const { config: config2 } = require(`@img/sharp-libvips-${runtimePlatform}/package`);
+          const libcFound = `${familySync()} ${versionSync()}`;
+          const libcRequires = `${config2.musl ? "musl" : "glibc"} ${config2.musl || config2.glibc}`;
+          help.push(
+            "- Update your OS:",
+            `    Found ${libcFound}`,
+            `    Requires ${libcRequires}`
+          );
+        } catch (_errEngines) {
+        }
+      }
+      if (isLinux && /\/snap\/core[0-9]{2}/.test(messages)) {
+        help.push(
+          "- Remove the Node.js Snap, which does not support native modules",
+          "    snap remove node"
+        );
+      }
+      if (isMacOs && /Incompatible library version/.test(messages)) {
+        help.push(
+          "- Update Homebrew:",
+          "    brew update && brew upgrade vips"
+        );
+      }
+      if (errors2.some((err) => err.code === "ERR_DLOPEN_DISABLED")) {
+        help.push("- Run Node.js without using the --no-addons flag");
+      }
+      if (isWindows && /The specified procedure could not be found/.test(messages)) {
+        help.push(
+          "- Using the canvas package on Windows?",
+          "    See https://sharp.pixelplumbing.com/install#canvas-and-windows",
+          "- Check for outdated versions of sharp in the dependency tree:",
+          "    npm ls sharp"
+        );
+      }
+      help.push(
+        "- Consult the installation documentation:",
+        "    See https://sharp.pixelplumbing.com/install"
+      );
+      throw new Error(help.join("\n"));
+    }
+  }
+});
+
+// node_modules/sharp/lib/constructor.js
+var require_constructor = __commonJS({
+  "node_modules/sharp/lib/constructor.js"(exports2, module2) {
+    var util = require("node:util");
+    var stream = require("node:stream");
+    var is4 = require_is();
+    require_sharp();
+    var debuglog = util.debuglog("sharp");
+    var queueListener = (queueLength) => {
+      Sharp.queue.emit("change", queueLength);
+    };
+    var Sharp = function(input, options) {
+      if (arguments.length === 1 && !is4.defined(input)) {
+        throw new Error("Invalid input");
+      }
+      if (!(this instanceof Sharp)) {
+        return new Sharp(input, options);
+      }
+      stream.Duplex.call(this);
+      this.options = {
+        // resize options
+        topOffsetPre: -1,
+        leftOffsetPre: -1,
+        widthPre: -1,
+        heightPre: -1,
+        topOffsetPost: -1,
+        leftOffsetPost: -1,
+        widthPost: -1,
+        heightPost: -1,
+        width: -1,
+        height: -1,
+        canvas: "crop",
+        position: 0,
+        resizeBackground: [0, 0, 0, 255],
+        angle: 0,
+        rotationAngle: 0,
+        rotationBackground: [0, 0, 0, 255],
+        rotateBefore: false,
+        orientBefore: false,
+        flip: false,
+        flop: false,
+        extendTop: 0,
+        extendBottom: 0,
+        extendLeft: 0,
+        extendRight: 0,
+        extendBackground: [0, 0, 0, 255],
+        extendWith: "background",
+        withoutEnlargement: false,
+        withoutReduction: false,
+        affineMatrix: [],
+        affineBackground: [0, 0, 0, 255],
+        affineIdx: 0,
+        affineIdy: 0,
+        affineOdx: 0,
+        affineOdy: 0,
+        affineInterpolator: this.constructor.interpolators.bilinear,
+        kernel: "lanczos3",
+        fastShrinkOnLoad: true,
+        // operations
+        tint: [-1, 0, 0, 0],
+        flatten: false,
+        flattenBackground: [0, 0, 0],
+        unflatten: false,
+        negate: false,
+        negateAlpha: true,
+        medianSize: 0,
+        blurSigma: 0,
+        precision: "integer",
+        minAmpl: 0.2,
+        sharpenSigma: 0,
+        sharpenM1: 1,
+        sharpenM2: 2,
+        sharpenX1: 2,
+        sharpenY2: 10,
+        sharpenY3: 20,
+        threshold: 0,
+        thresholdGrayscale: true,
+        trimBackground: [],
+        trimThreshold: -1,
+        trimLineArt: false,
+        dilateWidth: 0,
+        erodeWidth: 0,
+        gamma: 0,
+        gammaOut: 0,
+        greyscale: false,
+        normalise: false,
+        normaliseLower: 1,
+        normaliseUpper: 99,
+        claheWidth: 0,
+        claheHeight: 0,
+        claheMaxSlope: 3,
+        brightness: 1,
+        saturation: 1,
+        hue: 0,
+        lightness: 0,
+        booleanBufferIn: null,
+        booleanFileIn: "",
+        joinChannelIn: [],
+        extractChannel: -1,
+        removeAlpha: false,
+        ensureAlpha: -1,
+        colourspace: "srgb",
+        colourspacePipeline: "last",
+        composite: [],
+        // output
+        fileOut: "",
+        formatOut: "input",
+        streamOut: false,
+        keepMetadata: 0,
+        withMetadataOrientation: -1,
+        withMetadataDensity: 0,
+        withIccProfile: "",
+        withExif: {},
+        withExifMerge: true,
+        withXmp: "",
+        resolveWithObject: false,
+        loop: -1,
+        delay: [],
+        // output format
+        jpegQuality: 80,
+        jpegProgressive: false,
+        jpegChromaSubsampling: "4:2:0",
+        jpegTrellisQuantisation: false,
+        jpegOvershootDeringing: false,
+        jpegOptimiseScans: false,
+        jpegOptimiseCoding: true,
+        jpegQuantisationTable: 0,
+        pngProgressive: false,
+        pngCompressionLevel: 6,
+        pngAdaptiveFiltering: false,
+        pngPalette: false,
+        pngQuality: 100,
+        pngEffort: 7,
+        pngBitdepth: 8,
+        pngDither: 1,
+        jp2Quality: 80,
+        jp2TileHeight: 512,
+        jp2TileWidth: 512,
+        jp2Lossless: false,
+        jp2ChromaSubsampling: "4:4:4",
+        webpQuality: 80,
+        webpAlphaQuality: 100,
+        webpLossless: false,
+        webpNearLossless: false,
+        webpSmartSubsample: false,
+        webpSmartDeblock: false,
+        webpPreset: "default",
+        webpEffort: 4,
+        webpMinSize: false,
+        webpMixed: false,
+        gifBitdepth: 8,
+        gifEffort: 7,
+        gifDither: 1,
+        gifInterFrameMaxError: 0,
+        gifInterPaletteMaxError: 3,
+        gifKeepDuplicateFrames: false,
+        gifReuse: true,
+        gifProgressive: false,
+        tiffQuality: 80,
+        tiffCompression: "jpeg",
+        tiffBigtiff: false,
+        tiffPredictor: "horizontal",
+        tiffPyramid: false,
+        tiffMiniswhite: false,
+        tiffBitdepth: 8,
+        tiffTile: false,
+        tiffTileHeight: 256,
+        tiffTileWidth: 256,
+        tiffXres: 1,
+        tiffYres: 1,
+        tiffResolutionUnit: "inch",
+        heifQuality: 50,
+        heifLossless: false,
+        heifCompression: "av1",
+        heifEffort: 4,
+        heifChromaSubsampling: "4:4:4",
+        heifBitdepth: 8,
+        jxlDistance: 1,
+        jxlDecodingTier: 0,
+        jxlEffort: 7,
+        jxlLossless: false,
+        rawDepth: "uchar",
+        tileSize: 256,
+        tileOverlap: 0,
+        tileContainer: "fs",
+        tileLayout: "dz",
+        tileFormat: "last",
+        tileDepth: "last",
+        tileAngle: 0,
+        tileSkipBlanks: -1,
+        tileBackground: [255, 255, 255, 255],
+        tileCentre: false,
+        tileId: "https://example.com/iiif",
+        tileBasename: "",
+        timeoutSeconds: 0,
+        linearA: [],
+        linearB: [],
+        pdfBackground: [255, 255, 255, 255],
+        // Function to notify of libvips warnings
+        debuglog: (warning) => {
+          this.emit("warning", warning);
+          debuglog(warning);
+        },
+        // Function to notify of queue length changes
+        queueListener
+      };
+      this.options.input = this._createInputDescriptor(input, options, { allowStream: true });
+      return this;
+    };
+    Object.setPrototypeOf(Sharp.prototype, stream.Duplex.prototype);
+    Object.setPrototypeOf(Sharp, stream.Duplex);
+    function clone3() {
+      const clone4 = this.constructor.call();
+      const { debuglog: debuglog2, queueListener: queueListener2, ...options } = this.options;
+      clone4.options = structuredClone(options);
+      clone4.options.debuglog = debuglog2;
+      clone4.options.queueListener = queueListener2;
+      if (this._isStreamInput()) {
+        this.on("finish", () => {
+          this._flattenBufferIn();
+          clone4.options.input.buffer = this.options.input.buffer;
+          clone4.emit("finish");
+        });
+      }
+      return clone4;
+    }
+    Object.assign(Sharp.prototype, { clone: clone3 });
+    module2.exports = Sharp;
+  }
+});
+
+// node_modules/sharp/lib/input.js
+var require_input = __commonJS({
+  "node_modules/sharp/lib/input.js"(exports2, module2) {
+    var is4 = require_is();
+    var sharp2 = require_sharp();
+    var align = {
+      left: "low",
+      top: "low",
+      low: "low",
+      center: "centre",
+      centre: "centre",
+      right: "high",
+      bottom: "high",
+      high: "high"
+    };
+    var inputStreamParameters = [
+      // Limits and error handling
+      "failOn",
+      "limitInputPixels",
+      "unlimited",
+      // Format-generic
+      "animated",
+      "autoOrient",
+      "density",
+      "ignoreIcc",
+      "page",
+      "pages",
+      "sequentialRead",
+      // Format-specific
+      "jp2",
+      "openSlide",
+      "pdf",
+      "raw",
+      "svg",
+      "tiff",
+      // Deprecated
+      "failOnError",
+      "openSlideLevel",
+      "pdfBackground",
+      "tiffSubifd"
+    ];
+    function _inputOptionsFromObject(obj) {
+      const params = inputStreamParameters.filter((p) => is4.defined(obj[p])).map((p) => [p, obj[p]]);
+      return params.length ? Object.fromEntries(params) : void 0;
+    }
+    function _createInputDescriptor(input, inputOptions, containerOptions) {
+      const inputDescriptor = {
+        autoOrient: false,
+        failOn: "warning",
+        limitInputPixels: 16383 ** 2,
+        ignoreIcc: false,
+        unlimited: false,
+        sequentialRead: true
+      };
+      if (is4.string(input)) {
+        inputDescriptor.file = input;
+      } else if (is4.buffer(input)) {
+        if (input.length === 0) {
+          throw Error("Input Buffer is empty");
+        }
+        inputDescriptor.buffer = input;
+      } else if (is4.arrayBuffer(input)) {
+        if (input.byteLength === 0) {
+          throw Error("Input bit Array is empty");
+        }
+        inputDescriptor.buffer = Buffer.from(input, 0, input.byteLength);
+      } else if (is4.typedArray(input)) {
+        if (input.length === 0) {
+          throw Error("Input Bit Array is empty");
+        }
+        inputDescriptor.buffer = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+      } else if (is4.plainObject(input) && !is4.defined(inputOptions)) {
+        inputOptions = input;
+        if (_inputOptionsFromObject(inputOptions)) {
+          inputDescriptor.buffer = [];
+        }
+      } else if (!is4.defined(input) && !is4.defined(inputOptions) && is4.object(containerOptions) && containerOptions.allowStream) {
+        inputDescriptor.buffer = [];
+      } else if (Array.isArray(input)) {
+        if (input.length > 1) {
+          if (!this.options.joining) {
+            this.options.joining = true;
+            this.options.join = input.map((i2) => this._createInputDescriptor(i2));
+          } else {
+            throw new Error("Recursive join is unsupported");
+          }
+        } else {
+          throw new Error("Expected at least two images to join");
+        }
+      } else {
+        throw new Error(`Unsupported input '${input}' of type ${typeof input}${is4.defined(inputOptions) ? ` when also providing options of type ${typeof inputOptions}` : ""}`);
+      }
+      if (is4.object(inputOptions)) {
+        if (is4.defined(inputOptions.failOnError)) {
+          if (is4.bool(inputOptions.failOnError)) {
+            inputDescriptor.failOn = inputOptions.failOnError ? "warning" : "none";
+          } else {
+            throw is4.invalidParameterError("failOnError", "boolean", inputOptions.failOnError);
+          }
+        }
+        if (is4.defined(inputOptions.failOn)) {
+          if (is4.string(inputOptions.failOn) && is4.inArray(inputOptions.failOn, ["none", "truncated", "error", "warning"])) {
+            inputDescriptor.failOn = inputOptions.failOn;
+          } else {
+            throw is4.invalidParameterError("failOn", "one of: none, truncated, error, warning", inputOptions.failOn);
+          }
+        }
+        if (is4.defined(inputOptions.autoOrient)) {
+          if (is4.bool(inputOptions.autoOrient)) {
+            inputDescriptor.autoOrient = inputOptions.autoOrient;
+          } else {
+            throw is4.invalidParameterError("autoOrient", "boolean", inputOptions.autoOrient);
+          }
+        }
+        if (is4.defined(inputOptions.density)) {
+          if (is4.inRange(inputOptions.density, 1, 1e5)) {
+            inputDescriptor.density = inputOptions.density;
+          } else {
+            throw is4.invalidParameterError("density", "number between 1 and 100000", inputOptions.density);
+          }
+        }
+        if (is4.defined(inputOptions.ignoreIcc)) {
+          if (is4.bool(inputOptions.ignoreIcc)) {
+            inputDescriptor.ignoreIcc = inputOptions.ignoreIcc;
+          } else {
+            throw is4.invalidParameterError("ignoreIcc", "boolean", inputOptions.ignoreIcc);
+          }
+        }
+        if (is4.defined(inputOptions.limitInputPixels)) {
+          if (is4.bool(inputOptions.limitInputPixels)) {
+            inputDescriptor.limitInputPixels = inputOptions.limitInputPixels ? 16383 ** 2 : 0;
+          } else if (is4.integer(inputOptions.limitInputPixels) && is4.inRange(inputOptions.limitInputPixels, 0, Number.MAX_SAFE_INTEGER)) {
+            inputDescriptor.limitInputPixels = inputOptions.limitInputPixels;
+          } else {
+            throw is4.invalidParameterError("limitInputPixels", "positive integer", inputOptions.limitInputPixels);
+          }
+        }
+        if (is4.defined(inputOptions.unlimited)) {
+          if (is4.bool(inputOptions.unlimited)) {
+            inputDescriptor.unlimited = inputOptions.unlimited;
+          } else {
+            throw is4.invalidParameterError("unlimited", "boolean", inputOptions.unlimited);
+          }
+        }
+        if (is4.defined(inputOptions.sequentialRead)) {
+          if (is4.bool(inputOptions.sequentialRead)) {
+            inputDescriptor.sequentialRead = inputOptions.sequentialRead;
+          } else {
+            throw is4.invalidParameterError("sequentialRead", "boolean", inputOptions.sequentialRead);
+          }
+        }
+        if (is4.defined(inputOptions.raw)) {
+          if (is4.object(inputOptions.raw) && is4.integer(inputOptions.raw.width) && inputOptions.raw.width > 0 && is4.integer(inputOptions.raw.height) && inputOptions.raw.height > 0 && is4.integer(inputOptions.raw.channels) && is4.inRange(inputOptions.raw.channels, 1, 4)) {
+            inputDescriptor.rawWidth = inputOptions.raw.width;
+            inputDescriptor.rawHeight = inputOptions.raw.height;
+            inputDescriptor.rawChannels = inputOptions.raw.channels;
+            switch (input.constructor) {
+              case Uint8Array:
+              case Uint8ClampedArray:
+                inputDescriptor.rawDepth = "uchar";
+                break;
+              case Int8Array:
+                inputDescriptor.rawDepth = "char";
+                break;
+              case Uint16Array:
+                inputDescriptor.rawDepth = "ushort";
+                break;
+              case Int16Array:
+                inputDescriptor.rawDepth = "short";
+                break;
+              case Uint32Array:
+                inputDescriptor.rawDepth = "uint";
+                break;
+              case Int32Array:
+                inputDescriptor.rawDepth = "int";
+                break;
+              case Float32Array:
+                inputDescriptor.rawDepth = "float";
+                break;
+              case Float64Array:
+                inputDescriptor.rawDepth = "double";
+                break;
+              default:
+                inputDescriptor.rawDepth = "uchar";
+                break;
+            }
+          } else {
+            throw new Error("Expected width, height and channels for raw pixel input");
+          }
+          inputDescriptor.rawPremultiplied = false;
+          if (is4.defined(inputOptions.raw.premultiplied)) {
+            if (is4.bool(inputOptions.raw.premultiplied)) {
+              inputDescriptor.rawPremultiplied = inputOptions.raw.premultiplied;
+            } else {
+              throw is4.invalidParameterError("raw.premultiplied", "boolean", inputOptions.raw.premultiplied);
+            }
+          }
+          inputDescriptor.rawPageHeight = 0;
+          if (is4.defined(inputOptions.raw.pageHeight)) {
+            if (is4.integer(inputOptions.raw.pageHeight) && inputOptions.raw.pageHeight > 0 && inputOptions.raw.pageHeight <= inputOptions.raw.height) {
+              if (inputOptions.raw.height % inputOptions.raw.pageHeight !== 0) {
+                throw new Error(`Expected raw.height ${inputOptions.raw.height} to be a multiple of raw.pageHeight ${inputOptions.raw.pageHeight}`);
+              }
+              inputDescriptor.rawPageHeight = inputOptions.raw.pageHeight;
+            } else {
+              throw is4.invalidParameterError("raw.pageHeight", "positive integer", inputOptions.raw.pageHeight);
+            }
+          }
+        }
+        if (is4.defined(inputOptions.animated)) {
+          if (is4.bool(inputOptions.animated)) {
+            inputDescriptor.pages = inputOptions.animated ? -1 : 1;
+          } else {
+            throw is4.invalidParameterError("animated", "boolean", inputOptions.animated);
+          }
+        }
+        if (is4.defined(inputOptions.pages)) {
+          if (is4.integer(inputOptions.pages) && is4.inRange(inputOptions.pages, -1, 1e5)) {
+            inputDescriptor.pages = inputOptions.pages;
+          } else {
+            throw is4.invalidParameterError("pages", "integer between -1 and 100000", inputOptions.pages);
+          }
+        }
+        if (is4.defined(inputOptions.page)) {
+          if (is4.integer(inputOptions.page) && is4.inRange(inputOptions.page, 0, 1e5)) {
+            inputDescriptor.page = inputOptions.page;
+          } else {
+            throw is4.invalidParameterError("page", "integer between 0 and 100000", inputOptions.page);
+          }
+        }
+        if (is4.object(inputOptions.openSlide) && is4.defined(inputOptions.openSlide.level)) {
+          if (is4.integer(inputOptions.openSlide.level) && is4.inRange(inputOptions.openSlide.level, 0, 256)) {
+            inputDescriptor.openSlideLevel = inputOptions.openSlide.level;
+          } else {
+            throw is4.invalidParameterError("openSlide.level", "integer between 0 and 256", inputOptions.openSlide.level);
+          }
+        } else if (is4.defined(inputOptions.level)) {
+          if (is4.integer(inputOptions.level) && is4.inRange(inputOptions.level, 0, 256)) {
+            inputDescriptor.openSlideLevel = inputOptions.level;
+          } else {
+            throw is4.invalidParameterError("level", "integer between 0 and 256", inputOptions.level);
+          }
+        }
+        if (is4.object(inputOptions.tiff) && is4.defined(inputOptions.tiff.subifd)) {
+          if (is4.integer(inputOptions.tiff.subifd) && is4.inRange(inputOptions.tiff.subifd, -1, 1e5)) {
+            inputDescriptor.tiffSubifd = inputOptions.tiff.subifd;
+          } else {
+            throw is4.invalidParameterError("tiff.subifd", "integer between -1 and 100000", inputOptions.tiff.subifd);
+          }
+        } else if (is4.defined(inputOptions.subifd)) {
+          if (is4.integer(inputOptions.subifd) && is4.inRange(inputOptions.subifd, -1, 1e5)) {
+            inputDescriptor.tiffSubifd = inputOptions.subifd;
+          } else {
+            throw is4.invalidParameterError("subifd", "integer between -1 and 100000", inputOptions.subifd);
+          }
+        }
+        if (is4.object(inputOptions.svg)) {
+          if (is4.defined(inputOptions.svg.stylesheet)) {
+            if (is4.string(inputOptions.svg.stylesheet)) {
+              inputDescriptor.svgStylesheet = inputOptions.svg.stylesheet;
+            } else {
+              throw is4.invalidParameterError("svg.stylesheet", "string", inputOptions.svg.stylesheet);
+            }
+          }
+          if (is4.defined(inputOptions.svg.highBitdepth)) {
+            if (is4.bool(inputOptions.svg.highBitdepth)) {
+              inputDescriptor.svgHighBitdepth = inputOptions.svg.highBitdepth;
+            } else {
+              throw is4.invalidParameterError("svg.highBitdepth", "boolean", inputOptions.svg.highBitdepth);
+            }
+          }
+        }
+        if (is4.object(inputOptions.pdf) && is4.defined(inputOptions.pdf.background)) {
+          inputDescriptor.pdfBackground = this._getBackgroundColourOption(inputOptions.pdf.background);
+        } else if (is4.defined(inputOptions.pdfBackground)) {
+          inputDescriptor.pdfBackground = this._getBackgroundColourOption(inputOptions.pdfBackground);
+        }
+        if (is4.object(inputOptions.jp2) && is4.defined(inputOptions.jp2.oneshot)) {
+          if (is4.bool(inputOptions.jp2.oneshot)) {
+            inputDescriptor.jp2Oneshot = inputOptions.jp2.oneshot;
+          } else {
+            throw is4.invalidParameterError("jp2.oneshot", "boolean", inputOptions.jp2.oneshot);
+          }
+        }
+        if (is4.defined(inputOptions.create)) {
+          if (is4.object(inputOptions.create) && is4.integer(inputOptions.create.width) && inputOptions.create.width > 0 && is4.integer(inputOptions.create.height) && inputOptions.create.height > 0 && is4.integer(inputOptions.create.channels)) {
+            inputDescriptor.createWidth = inputOptions.create.width;
+            inputDescriptor.createHeight = inputOptions.create.height;
+            inputDescriptor.createChannels = inputOptions.create.channels;
+            inputDescriptor.createPageHeight = 0;
+            if (is4.defined(inputOptions.create.pageHeight)) {
+              if (is4.integer(inputOptions.create.pageHeight) && inputOptions.create.pageHeight > 0 && inputOptions.create.pageHeight <= inputOptions.create.height) {
+                if (inputOptions.create.height % inputOptions.create.pageHeight !== 0) {
+                  throw new Error(`Expected create.height ${inputOptions.create.height} to be a multiple of create.pageHeight ${inputOptions.create.pageHeight}`);
+                }
+                inputDescriptor.createPageHeight = inputOptions.create.pageHeight;
+              } else {
+                throw is4.invalidParameterError("create.pageHeight", "positive integer", inputOptions.create.pageHeight);
+              }
+            }
+            if (is4.defined(inputOptions.create.noise)) {
+              if (!is4.object(inputOptions.create.noise)) {
+                throw new Error("Expected noise to be an object");
+              }
+              if (inputOptions.create.noise.type !== "gaussian") {
+                throw new Error("Only gaussian noise is supported at the moment");
+              }
+              inputDescriptor.createNoiseType = inputOptions.create.noise.type;
+              if (!is4.inRange(inputOptions.create.channels, 1, 4)) {
+                throw is4.invalidParameterError("create.channels", "number between 1 and 4", inputOptions.create.channels);
+              }
+              inputDescriptor.createNoiseMean = 128;
+              if (is4.defined(inputOptions.create.noise.mean)) {
+                if (is4.number(inputOptions.create.noise.mean) && is4.inRange(inputOptions.create.noise.mean, 0, 1e4)) {
+                  inputDescriptor.createNoiseMean = inputOptions.create.noise.mean;
+                } else {
+                  throw is4.invalidParameterError("create.noise.mean", "number between 0 and 10000", inputOptions.create.noise.mean);
+                }
+              }
+              inputDescriptor.createNoiseSigma = 30;
+              if (is4.defined(inputOptions.create.noise.sigma)) {
+                if (is4.number(inputOptions.create.noise.sigma) && is4.inRange(inputOptions.create.noise.sigma, 0, 1e4)) {
+                  inputDescriptor.createNoiseSigma = inputOptions.create.noise.sigma;
+                } else {
+                  throw is4.invalidParameterError("create.noise.sigma", "number between 0 and 10000", inputOptions.create.noise.sigma);
+                }
+              }
+            } else if (is4.defined(inputOptions.create.background)) {
+              if (!is4.inRange(inputOptions.create.channels, 3, 4)) {
+                throw is4.invalidParameterError("create.channels", "number between 3 and 4", inputOptions.create.channels);
+              }
+              inputDescriptor.createBackground = this._getBackgroundColourOption(inputOptions.create.background);
+            } else {
+              throw new Error("Expected valid noise or background to create a new input image");
+            }
+            delete inputDescriptor.buffer;
+          } else {
+            throw new Error("Expected valid width, height and channels to create a new input image");
+          }
+        }
+        if (is4.defined(inputOptions.text)) {
+          if (is4.object(inputOptions.text) && is4.string(inputOptions.text.text)) {
+            inputDescriptor.textValue = inputOptions.text.text;
+            if (is4.defined(inputOptions.text.height) && is4.defined(inputOptions.text.dpi)) {
+              throw new Error("Expected only one of dpi or height");
+            }
+            if (is4.defined(inputOptions.text.font)) {
+              if (is4.string(inputOptions.text.font)) {
+                inputDescriptor.textFont = inputOptions.text.font;
+              } else {
+                throw is4.invalidParameterError("text.font", "string", inputOptions.text.font);
+              }
+            }
+            if (is4.defined(inputOptions.text.fontfile)) {
+              if (is4.string(inputOptions.text.fontfile)) {
+                inputDescriptor.textFontfile = inputOptions.text.fontfile;
+              } else {
+                throw is4.invalidParameterError("text.fontfile", "string", inputOptions.text.fontfile);
+              }
+            }
+            if (is4.defined(inputOptions.text.width)) {
+              if (is4.integer(inputOptions.text.width) && inputOptions.text.width > 0) {
+                inputDescriptor.textWidth = inputOptions.text.width;
+              } else {
+                throw is4.invalidParameterError("text.width", "positive integer", inputOptions.text.width);
+              }
+            }
+            if (is4.defined(inputOptions.text.height)) {
+              if (is4.integer(inputOptions.text.height) && inputOptions.text.height > 0) {
+                inputDescriptor.textHeight = inputOptions.text.height;
+              } else {
+                throw is4.invalidParameterError("text.height", "positive integer", inputOptions.text.height);
+              }
+            }
+            if (is4.defined(inputOptions.text.align)) {
+              if (is4.string(inputOptions.text.align) && is4.string(this.constructor.align[inputOptions.text.align])) {
+                inputDescriptor.textAlign = this.constructor.align[inputOptions.text.align];
+              } else {
+                throw is4.invalidParameterError("text.align", "valid alignment", inputOptions.text.align);
+              }
+            }
+            if (is4.defined(inputOptions.text.justify)) {
+              if (is4.bool(inputOptions.text.justify)) {
+                inputDescriptor.textJustify = inputOptions.text.justify;
+              } else {
+                throw is4.invalidParameterError("text.justify", "boolean", inputOptions.text.justify);
+              }
+            }
+            if (is4.defined(inputOptions.text.dpi)) {
+              if (is4.integer(inputOptions.text.dpi) && is4.inRange(inputOptions.text.dpi, 1, 1e6)) {
+                inputDescriptor.textDpi = inputOptions.text.dpi;
+              } else {
+                throw is4.invalidParameterError("text.dpi", "integer between 1 and 1000000", inputOptions.text.dpi);
+              }
+            }
+            if (is4.defined(inputOptions.text.rgba)) {
+              if (is4.bool(inputOptions.text.rgba)) {
+                inputDescriptor.textRgba = inputOptions.text.rgba;
+              } else {
+                throw is4.invalidParameterError("text.rgba", "bool", inputOptions.text.rgba);
+              }
+            }
+            if (is4.defined(inputOptions.text.spacing)) {
+              if (is4.integer(inputOptions.text.spacing) && is4.inRange(inputOptions.text.spacing, -1e6, 1e6)) {
+                inputDescriptor.textSpacing = inputOptions.text.spacing;
+              } else {
+                throw is4.invalidParameterError("text.spacing", "integer between -1000000 and 1000000", inputOptions.text.spacing);
+              }
+            }
+            if (is4.defined(inputOptions.text.wrap)) {
+              if (is4.string(inputOptions.text.wrap) && is4.inArray(inputOptions.text.wrap, ["word", "char", "word-char", "none"])) {
+                inputDescriptor.textWrap = inputOptions.text.wrap;
+              } else {
+                throw is4.invalidParameterError("text.wrap", "one of: word, char, word-char, none", inputOptions.text.wrap);
+              }
+            }
+            delete inputDescriptor.buffer;
+          } else {
+            throw new Error("Expected a valid string to create an image with text.");
+          }
+        }
+        if (is4.defined(inputOptions.join)) {
+          if (is4.defined(this.options.join)) {
+            if (is4.defined(inputOptions.join.animated)) {
+              if (is4.bool(inputOptions.join.animated)) {
+                inputDescriptor.joinAnimated = inputOptions.join.animated;
+              } else {
+                throw is4.invalidParameterError("join.animated", "boolean", inputOptions.join.animated);
+              }
+            }
+            if (is4.defined(inputOptions.join.across)) {
+              if (is4.integer(inputOptions.join.across) && is4.inRange(inputOptions.join.across, 1, 1e6)) {
+                inputDescriptor.joinAcross = inputOptions.join.across;
+              } else {
+                throw is4.invalidParameterError("join.across", "integer between 1 and 100000", inputOptions.join.across);
+              }
+            }
+            if (is4.defined(inputOptions.join.shim)) {
+              if (is4.integer(inputOptions.join.shim) && is4.inRange(inputOptions.join.shim, 0, 1e6)) {
+                inputDescriptor.joinShim = inputOptions.join.shim;
+              } else {
+                throw is4.invalidParameterError("join.shim", "integer between 0 and 100000", inputOptions.join.shim);
+              }
+            }
+            if (is4.defined(inputOptions.join.background)) {
+              inputDescriptor.joinBackground = this._getBackgroundColourOption(inputOptions.join.background);
+            }
+            if (is4.defined(inputOptions.join.halign)) {
+              if (is4.string(inputOptions.join.halign) && is4.string(this.constructor.align[inputOptions.join.halign])) {
+                inputDescriptor.joinHalign = this.constructor.align[inputOptions.join.halign];
+              } else {
+                throw is4.invalidParameterError("join.halign", "valid alignment", inputOptions.join.halign);
+              }
+            }
+            if (is4.defined(inputOptions.join.valign)) {
+              if (is4.string(inputOptions.join.valign) && is4.string(this.constructor.align[inputOptions.join.valign])) {
+                inputDescriptor.joinValign = this.constructor.align[inputOptions.join.valign];
+              } else {
+                throw is4.invalidParameterError("join.valign", "valid alignment", inputOptions.join.valign);
+              }
+            }
+          } else {
+            throw new Error("Expected input to be an array of images to join");
+          }
+        }
+      } else if (is4.defined(inputOptions)) {
+        throw new Error(`Invalid input options ${inputOptions}`);
+      }
+      return inputDescriptor;
+    }
+    function _write(chunk, _encoding, callback) {
+      if (Array.isArray(this.options.input.buffer)) {
+        if (is4.buffer(chunk)) {
+          if (this.options.input.buffer.length === 0) {
+            this.on("finish", () => {
+              this.streamInFinished = true;
+            });
+          }
+          this.options.input.buffer.push(chunk);
+          callback();
+        } else {
+          callback(new Error("Non-Buffer data on Writable Stream"));
+        }
+      } else {
+        callback(new Error("Unexpected data on Writable Stream"));
+      }
+    }
+    function _flattenBufferIn() {
+      if (this._isStreamInput()) {
+        this.options.input.buffer = Buffer.concat(this.options.input.buffer);
+      }
+    }
+    function _isStreamInput() {
+      return Array.isArray(this.options.input.buffer);
+    }
+    function metadata(callback) {
+      const stack = Error();
+      if (is4.fn(callback)) {
+        if (this._isStreamInput()) {
+          this.on("finish", () => {
+            this._flattenBufferIn();
+            sharp2.metadata(this.options, (err, metadata2) => {
+              if (err) {
+                callback(is4.nativeError(err, stack));
+              } else {
+                callback(null, metadata2);
+              }
+            });
+          });
+        } else {
+          sharp2.metadata(this.options, (err, metadata2) => {
+            if (err) {
+              callback(is4.nativeError(err, stack));
+            } else {
+              callback(null, metadata2);
+            }
+          });
+        }
+        return this;
+      } else {
+        if (this._isStreamInput()) {
+          return new Promise((resolve, reject) => {
+            const finished2 = () => {
+              this._flattenBufferIn();
+              sharp2.metadata(this.options, (err, metadata2) => {
+                if (err) {
+                  reject(is4.nativeError(err, stack));
+                } else {
+                  resolve(metadata2);
+                }
+              });
+            };
+            if (this.writableFinished) {
+              finished2();
+            } else {
+              this.once("finish", finished2);
+            }
+          });
+        } else {
+          return new Promise((resolve, reject) => {
+            sharp2.metadata(this.options, (err, metadata2) => {
+              if (err) {
+                reject(is4.nativeError(err, stack));
+              } else {
+                resolve(metadata2);
+              }
+            });
+          });
+        }
+      }
+    }
+    function stats(callback) {
+      const stack = Error();
+      if (is4.fn(callback)) {
+        if (this._isStreamInput()) {
+          this.on("finish", () => {
+            this._flattenBufferIn();
+            sharp2.stats(this.options, (err, stats2) => {
+              if (err) {
+                callback(is4.nativeError(err, stack));
+              } else {
+                callback(null, stats2);
+              }
+            });
+          });
+        } else {
+          sharp2.stats(this.options, (err, stats2) => {
+            if (err) {
+              callback(is4.nativeError(err, stack));
+            } else {
+              callback(null, stats2);
+            }
+          });
+        }
+        return this;
+      } else {
+        if (this._isStreamInput()) {
+          return new Promise((resolve, reject) => {
+            this.on("finish", function() {
+              this._flattenBufferIn();
+              sharp2.stats(this.options, (err, stats2) => {
+                if (err) {
+                  reject(is4.nativeError(err, stack));
+                } else {
+                  resolve(stats2);
+                }
+              });
+            });
+          });
+        } else {
+          return new Promise((resolve, reject) => {
+            sharp2.stats(this.options, (err, stats2) => {
+              if (err) {
+                reject(is4.nativeError(err, stack));
+              } else {
+                resolve(stats2);
+              }
+            });
+          });
+        }
+      }
+    }
+    module2.exports = (Sharp) => {
+      Object.assign(Sharp.prototype, {
+        // Private
+        _inputOptionsFromObject,
+        _createInputDescriptor,
+        _write,
+        _flattenBufferIn,
+        _isStreamInput,
+        // Public
+        metadata,
+        stats
+      });
+      Sharp.align = align;
+    };
+  }
+});
+
+// node_modules/sharp/lib/resize.js
+var require_resize = __commonJS({
+  "node_modules/sharp/lib/resize.js"(exports2, module2) {
+    var is4 = require_is();
+    var gravity = {
+      center: 0,
+      centre: 0,
+      north: 1,
+      east: 2,
+      south: 3,
+      west: 4,
+      northeast: 5,
+      southeast: 6,
+      southwest: 7,
+      northwest: 8
+    };
+    var position = {
+      top: 1,
+      right: 2,
+      bottom: 3,
+      left: 4,
+      "right top": 5,
+      "right bottom": 6,
+      "left bottom": 7,
+      "left top": 8
+    };
+    var extendWith = {
+      background: "background",
+      copy: "copy",
+      repeat: "repeat",
+      mirror: "mirror"
+    };
+    var strategy = {
+      entropy: 16,
+      attention: 17
+    };
+    var kernel = {
+      nearest: "nearest",
+      linear: "linear",
+      cubic: "cubic",
+      mitchell: "mitchell",
+      lanczos2: "lanczos2",
+      lanczos3: "lanczos3",
+      mks2013: "mks2013",
+      mks2021: "mks2021"
+    };
+    var fit = {
+      contain: "contain",
+      cover: "cover",
+      fill: "fill",
+      inside: "inside",
+      outside: "outside"
+    };
+    var mapFitToCanvas = {
+      contain: "embed",
+      cover: "crop",
+      fill: "ignore_aspect",
+      inside: "max",
+      outside: "min"
+    };
+    function isRotationExpected(options) {
+      return options.angle % 360 !== 0 || options.rotationAngle !== 0;
+    }
+    function isResizeExpected(options) {
+      return options.width !== -1 || options.height !== -1;
+    }
+    function resize(widthOrOptions, height, options) {
+      if (isResizeExpected(this.options)) {
+        this.options.debuglog("ignoring previous resize options");
+      }
+      if (this.options.widthPost !== -1) {
+        this.options.debuglog("operation order will be: extract, resize, extract");
+      }
+      if (is4.defined(widthOrOptions)) {
+        if (is4.object(widthOrOptions) && !is4.defined(options)) {
+          options = widthOrOptions;
+        } else if (is4.integer(widthOrOptions) && widthOrOptions > 0) {
+          this.options.width = widthOrOptions;
+        } else {
+          throw is4.invalidParameterError("width", "positive integer", widthOrOptions);
+        }
+      } else {
+        this.options.width = -1;
+      }
+      if (is4.defined(height)) {
+        if (is4.integer(height) && height > 0) {
+          this.options.height = height;
+        } else {
+          throw is4.invalidParameterError("height", "positive integer", height);
+        }
+      } else {
+        this.options.height = -1;
+      }
+      if (is4.object(options)) {
+        if (is4.defined(options.width)) {
+          if (is4.integer(options.width) && options.width > 0) {
+            this.options.width = options.width;
+          } else {
+            throw is4.invalidParameterError("width", "positive integer", options.width);
+          }
+        }
+        if (is4.defined(options.height)) {
+          if (is4.integer(options.height) && options.height > 0) {
+            this.options.height = options.height;
+          } else {
+            throw is4.invalidParameterError("height", "positive integer", options.height);
+          }
+        }
+        if (is4.defined(options.fit)) {
+          const canvas = mapFitToCanvas[options.fit];
+          if (is4.string(canvas)) {
+            this.options.canvas = canvas;
+          } else {
+            throw is4.invalidParameterError("fit", "valid fit", options.fit);
+          }
+        }
+        if (is4.defined(options.position)) {
+          const pos = is4.integer(options.position) ? options.position : strategy[options.position] || position[options.position] || gravity[options.position];
+          if (is4.integer(pos) && (is4.inRange(pos, 0, 8) || is4.inRange(pos, 16, 17))) {
+            this.options.position = pos;
+          } else {
+            throw is4.invalidParameterError("position", "valid position/gravity/strategy", options.position);
+          }
+        }
+        this._setBackgroundColourOption("resizeBackground", options.background);
+        if (is4.defined(options.kernel)) {
+          if (is4.string(kernel[options.kernel])) {
+            this.options.kernel = kernel[options.kernel];
+          } else {
+            throw is4.invalidParameterError("kernel", "valid kernel name", options.kernel);
+          }
+        }
+        if (is4.defined(options.withoutEnlargement)) {
+          this._setBooleanOption("withoutEnlargement", options.withoutEnlargement);
+        }
+        if (is4.defined(options.withoutReduction)) {
+          this._setBooleanOption("withoutReduction", options.withoutReduction);
+        }
+        if (is4.defined(options.fastShrinkOnLoad)) {
+          this._setBooleanOption("fastShrinkOnLoad", options.fastShrinkOnLoad);
+        }
+      }
+      if (isRotationExpected(this.options) && isResizeExpected(this.options)) {
+        this.options.rotateBefore = true;
+      }
+      return this;
+    }
+    function extend(extend2) {
+      if (is4.integer(extend2) && extend2 > 0) {
+        this.options.extendTop = extend2;
+        this.options.extendBottom = extend2;
+        this.options.extendLeft = extend2;
+        this.options.extendRight = extend2;
+      } else if (is4.object(extend2)) {
+        if (is4.defined(extend2.top)) {
+          if (is4.integer(extend2.top) && extend2.top >= 0) {
+            this.options.extendTop = extend2.top;
+          } else {
+            throw is4.invalidParameterError("top", "positive integer", extend2.top);
+          }
+        }
+        if (is4.defined(extend2.bottom)) {
+          if (is4.integer(extend2.bottom) && extend2.bottom >= 0) {
+            this.options.extendBottom = extend2.bottom;
+          } else {
+            throw is4.invalidParameterError("bottom", "positive integer", extend2.bottom);
+          }
+        }
+        if (is4.defined(extend2.left)) {
+          if (is4.integer(extend2.left) && extend2.left >= 0) {
+            this.options.extendLeft = extend2.left;
+          } else {
+            throw is4.invalidParameterError("left", "positive integer", extend2.left);
+          }
+        }
+        if (is4.defined(extend2.right)) {
+          if (is4.integer(extend2.right) && extend2.right >= 0) {
+            this.options.extendRight = extend2.right;
+          } else {
+            throw is4.invalidParameterError("right", "positive integer", extend2.right);
+          }
+        }
+        this._setBackgroundColourOption("extendBackground", extend2.background);
+        if (is4.defined(extend2.extendWith)) {
+          if (is4.string(extendWith[extend2.extendWith])) {
+            this.options.extendWith = extendWith[extend2.extendWith];
+          } else {
+            throw is4.invalidParameterError("extendWith", "one of: background, copy, repeat, mirror", extend2.extendWith);
+          }
+        }
+      } else {
+        throw is4.invalidParameterError("extend", "integer or object", extend2);
+      }
+      return this;
+    }
+    function extract3(options) {
+      const suffix = isResizeExpected(this.options) || this.options.widthPre !== -1 ? "Post" : "Pre";
+      if (this.options[`width${suffix}`] !== -1) {
+        this.options.debuglog("ignoring previous extract options");
+      }
+      ["left", "top", "width", "height"].forEach(function(name) {
+        const value = options[name];
+        if (is4.integer(value) && value >= 0) {
+          this.options[name + (name === "left" || name === "top" ? "Offset" : "") + suffix] = value;
+        } else {
+          throw is4.invalidParameterError(name, "integer", value);
+        }
+      }, this);
+      if (isRotationExpected(this.options) && !isResizeExpected(this.options)) {
+        if (this.options.widthPre === -1 || this.options.widthPost === -1) {
+          this.options.rotateBefore = true;
+        }
+      }
+      if (this.options.input.autoOrient) {
+        this.options.orientBefore = true;
+      }
+      return this;
+    }
+    function trim(options) {
+      this.options.trimThreshold = 10;
+      if (is4.defined(options)) {
+        if (is4.object(options)) {
+          if (is4.defined(options.background)) {
+            this._setBackgroundColourOption("trimBackground", options.background);
+          }
+          if (is4.defined(options.threshold)) {
+            if (is4.number(options.threshold) && options.threshold >= 0) {
+              this.options.trimThreshold = options.threshold;
+            } else {
+              throw is4.invalidParameterError("threshold", "positive number", options.threshold);
+            }
+          }
+          if (is4.defined(options.lineArt)) {
+            this._setBooleanOption("trimLineArt", options.lineArt);
+          }
+        } else {
+          throw is4.invalidParameterError("trim", "object", options);
+        }
+      }
+      if (isRotationExpected(this.options)) {
+        this.options.rotateBefore = true;
+      }
+      return this;
+    }
+    module2.exports = (Sharp) => {
+      Object.assign(Sharp.prototype, {
+        resize,
+        extend,
+        extract: extract3,
+        trim
+      });
+      Sharp.gravity = gravity;
+      Sharp.strategy = strategy;
+      Sharp.kernel = kernel;
+      Sharp.fit = fit;
+      Sharp.position = position;
+    };
+  }
+});
+
+// node_modules/sharp/lib/composite.js
+var require_composite = __commonJS({
+  "node_modules/sharp/lib/composite.js"(exports2, module2) {
+    var is4 = require_is();
+    var blend = {
+      clear: "clear",
+      source: "source",
+      over: "over",
+      in: "in",
+      out: "out",
+      atop: "atop",
+      dest: "dest",
+      "dest-over": "dest-over",
+      "dest-in": "dest-in",
+      "dest-out": "dest-out",
+      "dest-atop": "dest-atop",
+      xor: "xor",
+      add: "add",
+      saturate: "saturate",
+      multiply: "multiply",
+      screen: "screen",
+      overlay: "overlay",
+      darken: "darken",
+      lighten: "lighten",
+      "colour-dodge": "colour-dodge",
+      "color-dodge": "colour-dodge",
+      "colour-burn": "colour-burn",
+      "color-burn": "colour-burn",
+      "hard-light": "hard-light",
+      "soft-light": "soft-light",
+      difference: "difference",
+      exclusion: "exclusion"
+    };
+    function composite(images) {
+      if (!Array.isArray(images)) {
+        throw is4.invalidParameterError("images to composite", "array", images);
+      }
+      this.options.composite = images.map((image) => {
+        if (!is4.object(image)) {
+          throw is4.invalidParameterError("image to composite", "object", image);
+        }
+        const inputOptions = this._inputOptionsFromObject(image);
+        const composite2 = {
+          input: this._createInputDescriptor(image.input, inputOptions, { allowStream: false }),
+          blend: "over",
+          tile: false,
+          left: 0,
+          top: 0,
+          hasOffset: false,
+          gravity: 0,
+          premultiplied: false
+        };
+        if (is4.defined(image.blend)) {
+          if (is4.string(blend[image.blend])) {
+            composite2.blend = blend[image.blend];
+          } else {
+            throw is4.invalidParameterError("blend", "valid blend name", image.blend);
+          }
+        }
+        if (is4.defined(image.tile)) {
+          if (is4.bool(image.tile)) {
+            composite2.tile = image.tile;
+          } else {
+            throw is4.invalidParameterError("tile", "boolean", image.tile);
+          }
+        }
+        if (is4.defined(image.left)) {
+          if (is4.integer(image.left)) {
+            composite2.left = image.left;
+          } else {
+            throw is4.invalidParameterError("left", "integer", image.left);
+          }
+        }
+        if (is4.defined(image.top)) {
+          if (is4.integer(image.top)) {
+            composite2.top = image.top;
+          } else {
+            throw is4.invalidParameterError("top", "integer", image.top);
+          }
+        }
+        if (is4.defined(image.top) !== is4.defined(image.left)) {
+          throw new Error("Expected both left and top to be set");
+        } else {
+          composite2.hasOffset = is4.integer(image.top) && is4.integer(image.left);
+        }
+        if (is4.defined(image.gravity)) {
+          if (is4.integer(image.gravity) && is4.inRange(image.gravity, 0, 8)) {
+            composite2.gravity = image.gravity;
+          } else if (is4.string(image.gravity) && is4.integer(this.constructor.gravity[image.gravity])) {
+            composite2.gravity = this.constructor.gravity[image.gravity];
+          } else {
+            throw is4.invalidParameterError("gravity", "valid gravity", image.gravity);
+          }
+        }
+        if (is4.defined(image.premultiplied)) {
+          if (is4.bool(image.premultiplied)) {
+            composite2.premultiplied = image.premultiplied;
+          } else {
+            throw is4.invalidParameterError("premultiplied", "boolean", image.premultiplied);
+          }
+        }
+        return composite2;
+      });
+      return this;
+    }
+    module2.exports = (Sharp) => {
+      Sharp.prototype.composite = composite;
+      Sharp.blend = blend;
+    };
+  }
+});
+
+// node_modules/sharp/lib/operation.js
+var require_operation = __commonJS({
+  "node_modules/sharp/lib/operation.js"(exports2, module2) {
+    var is4 = require_is();
+    var vipsPrecision = {
+      integer: "integer",
+      float: "float",
+      approximate: "approximate"
+    };
+    function rotate(angle, options) {
+      if (!is4.defined(angle)) {
+        return this.autoOrient();
+      }
+      if (this.options.angle || this.options.rotationAngle) {
+        this.options.debuglog("ignoring previous rotate options");
+        this.options.angle = 0;
+        this.options.rotationAngle = 0;
+      }
+      if (is4.integer(angle) && !(angle % 90)) {
+        this.options.angle = angle;
+      } else if (is4.number(angle)) {
+        this.options.rotationAngle = angle;
+        if (is4.object(options) && options.background) {
+          this._setBackgroundColourOption("rotationBackground", options.background);
+        }
+      } else {
+        throw is4.invalidParameterError("angle", "numeric", angle);
+      }
+      return this;
+    }
+    function autoOrient() {
+      this.options.input.autoOrient = true;
+      return this;
+    }
+    function flip(flip2) {
+      this.options.flip = is4.bool(flip2) ? flip2 : true;
+      return this;
+    }
+    function flop(flop2) {
+      this.options.flop = is4.bool(flop2) ? flop2 : true;
+      return this;
+    }
+    function affine(matrix, options) {
+      const flatMatrix = [].concat(...matrix);
+      if (flatMatrix.length === 4 && flatMatrix.every(is4.number)) {
+        this.options.affineMatrix = flatMatrix;
+      } else {
+        throw is4.invalidParameterError("matrix", "1x4 or 2x2 array", matrix);
+      }
+      if (is4.defined(options)) {
+        if (is4.object(options)) {
+          this._setBackgroundColourOption("affineBackground", options.background);
+          if (is4.defined(options.idx)) {
+            if (is4.number(options.idx)) {
+              this.options.affineIdx = options.idx;
+            } else {
+              throw is4.invalidParameterError("options.idx", "number", options.idx);
+            }
+          }
+          if (is4.defined(options.idy)) {
+            if (is4.number(options.idy)) {
+              this.options.affineIdy = options.idy;
+            } else {
+              throw is4.invalidParameterError("options.idy", "number", options.idy);
+            }
+          }
+          if (is4.defined(options.odx)) {
+            if (is4.number(options.odx)) {
+              this.options.affineOdx = options.odx;
+            } else {
+              throw is4.invalidParameterError("options.odx", "number", options.odx);
+            }
+          }
+          if (is4.defined(options.ody)) {
+            if (is4.number(options.ody)) {
+              this.options.affineOdy = options.ody;
+            } else {
+              throw is4.invalidParameterError("options.ody", "number", options.ody);
+            }
+          }
+          if (is4.defined(options.interpolator)) {
+            if (is4.inArray(options.interpolator, Object.values(this.constructor.interpolators))) {
+              this.options.affineInterpolator = options.interpolator;
+            } else {
+              throw is4.invalidParameterError("options.interpolator", "valid interpolator name", options.interpolator);
+            }
+          }
+        } else {
+          throw is4.invalidParameterError("options", "object", options);
+        }
+      }
+      return this;
+    }
+    function sharpen(options, flat, jagged) {
+      if (!is4.defined(options)) {
+        this.options.sharpenSigma = -1;
+      } else if (is4.bool(options)) {
+        this.options.sharpenSigma = options ? -1 : 0;
+      } else if (is4.number(options) && is4.inRange(options, 0.01, 1e4)) {
+        this.options.sharpenSigma = options;
+        if (is4.defined(flat)) {
+          if (is4.number(flat) && is4.inRange(flat, 0, 1e4)) {
+            this.options.sharpenM1 = flat;
+          } else {
+            throw is4.invalidParameterError("flat", "number between 0 and 10000", flat);
+          }
+        }
+        if (is4.defined(jagged)) {
+          if (is4.number(jagged) && is4.inRange(jagged, 0, 1e4)) {
+            this.options.sharpenM2 = jagged;
+          } else {
+            throw is4.invalidParameterError("jagged", "number between 0 and 10000", jagged);
+          }
+        }
+      } else if (is4.plainObject(options)) {
+        if (is4.number(options.sigma) && is4.inRange(options.sigma, 1e-6, 10)) {
+          this.options.sharpenSigma = options.sigma;
+        } else {
+          throw is4.invalidParameterError("options.sigma", "number between 0.000001 and 10", options.sigma);
+        }
+        if (is4.defined(options.m1)) {
+          if (is4.number(options.m1) && is4.inRange(options.m1, 0, 1e6)) {
+            this.options.sharpenM1 = options.m1;
+          } else {
+            throw is4.invalidParameterError("options.m1", "number between 0 and 1000000", options.m1);
+          }
+        }
+        if (is4.defined(options.m2)) {
+          if (is4.number(options.m2) && is4.inRange(options.m2, 0, 1e6)) {
+            this.options.sharpenM2 = options.m2;
+          } else {
+            throw is4.invalidParameterError("options.m2", "number between 0 and 1000000", options.m2);
+          }
+        }
+        if (is4.defined(options.x1)) {
+          if (is4.number(options.x1) && is4.inRange(options.x1, 0, 1e6)) {
+            this.options.sharpenX1 = options.x1;
+          } else {
+            throw is4.invalidParameterError("options.x1", "number between 0 and 1000000", options.x1);
+          }
+        }
+        if (is4.defined(options.y2)) {
+          if (is4.number(options.y2) && is4.inRange(options.y2, 0, 1e6)) {
+            this.options.sharpenY2 = options.y2;
+          } else {
+            throw is4.invalidParameterError("options.y2", "number between 0 and 1000000", options.y2);
+          }
+        }
+        if (is4.defined(options.y3)) {
+          if (is4.number(options.y3) && is4.inRange(options.y3, 0, 1e6)) {
+            this.options.sharpenY3 = options.y3;
+          } else {
+            throw is4.invalidParameterError("options.y3", "number between 0 and 1000000", options.y3);
+          }
+        }
+      } else {
+        throw is4.invalidParameterError("sigma", "number between 0.01 and 10000", options);
+      }
+      return this;
+    }
+    function median(size) {
+      if (!is4.defined(size)) {
+        this.options.medianSize = 3;
+      } else if (is4.integer(size) && is4.inRange(size, 1, 1e3)) {
+        this.options.medianSize = size;
+      } else {
+        throw is4.invalidParameterError("size", "integer between 1 and 1000", size);
+      }
+      return this;
+    }
+    function blur(options) {
+      let sigma;
+      if (is4.number(options)) {
+        sigma = options;
+      } else if (is4.plainObject(options)) {
+        if (!is4.number(options.sigma)) {
+          throw is4.invalidParameterError("options.sigma", "number between 0.3 and 1000", sigma);
+        }
+        sigma = options.sigma;
+        if ("precision" in options) {
+          if (is4.string(vipsPrecision[options.precision])) {
+            this.options.precision = vipsPrecision[options.precision];
+          } else {
+            throw is4.invalidParameterError("precision", "one of: integer, float, approximate", options.precision);
+          }
+        }
+        if ("minAmplitude" in options) {
+          if (is4.number(options.minAmplitude) && is4.inRange(options.minAmplitude, 1e-3, 1)) {
+            this.options.minAmpl = options.minAmplitude;
+          } else {
+            throw is4.invalidParameterError("minAmplitude", "number between 0.001 and 1", options.minAmplitude);
+          }
+        }
+      }
+      if (!is4.defined(options)) {
+        this.options.blurSigma = -1;
+      } else if (is4.bool(options)) {
+        this.options.blurSigma = options ? -1 : 0;
+      } else if (is4.number(sigma) && is4.inRange(sigma, 0.3, 1e3)) {
+        this.options.blurSigma = sigma;
+      } else {
+        throw is4.invalidParameterError("sigma", "number between 0.3 and 1000", sigma);
+      }
+      return this;
+    }
+    function dilate(width) {
+      if (!is4.defined(width)) {
+        this.options.dilateWidth = 1;
+      } else if (is4.integer(width) && width > 0) {
+        this.options.dilateWidth = width;
+      } else {
+        throw is4.invalidParameterError("dilate", "positive integer", dilate);
+      }
+      return this;
+    }
+    function erode(width) {
+      if (!is4.defined(width)) {
+        this.options.erodeWidth = 1;
+      } else if (is4.integer(width) && width > 0) {
+        this.options.erodeWidth = width;
+      } else {
+        throw is4.invalidParameterError("erode", "positive integer", erode);
+      }
+      return this;
+    }
+    function flatten(options) {
+      this.options.flatten = is4.bool(options) ? options : true;
+      if (is4.object(options)) {
+        this._setBackgroundColourOption("flattenBackground", options.background);
+      }
+      return this;
+    }
+    function unflatten() {
+      this.options.unflatten = true;
+      return this;
+    }
+    function gamma(gamma2, gammaOut) {
+      if (!is4.defined(gamma2)) {
+        this.options.gamma = 2.2;
+      } else if (is4.number(gamma2) && is4.inRange(gamma2, 1, 3)) {
+        this.options.gamma = gamma2;
+      } else {
+        throw is4.invalidParameterError("gamma", "number between 1.0 and 3.0", gamma2);
+      }
+      if (!is4.defined(gammaOut)) {
+        this.options.gammaOut = this.options.gamma;
+      } else if (is4.number(gammaOut) && is4.inRange(gammaOut, 1, 3)) {
+        this.options.gammaOut = gammaOut;
+      } else {
+        throw is4.invalidParameterError("gammaOut", "number between 1.0 and 3.0", gammaOut);
+      }
+      return this;
+    }
+    function negate(options) {
+      this.options.negate = is4.bool(options) ? options : true;
+      if (is4.plainObject(options) && "alpha" in options) {
+        if (!is4.bool(options.alpha)) {
+          throw is4.invalidParameterError("alpha", "should be boolean value", options.alpha);
+        } else {
+          this.options.negateAlpha = options.alpha;
+        }
+      }
+      return this;
+    }
+    function normalise(options) {
+      if (is4.plainObject(options)) {
+        if (is4.defined(options.lower)) {
+          if (is4.number(options.lower) && is4.inRange(options.lower, 0, 99)) {
+            this.options.normaliseLower = options.lower;
+          } else {
+            throw is4.invalidParameterError("lower", "number between 0 and 99", options.lower);
+          }
+        }
+        if (is4.defined(options.upper)) {
+          if (is4.number(options.upper) && is4.inRange(options.upper, 1, 100)) {
+            this.options.normaliseUpper = options.upper;
+          } else {
+            throw is4.invalidParameterError("upper", "number between 1 and 100", options.upper);
+          }
+        }
+      }
+      if (this.options.normaliseLower >= this.options.normaliseUpper) {
+        throw is4.invalidParameterError(
+          "range",
+          "lower to be less than upper",
+          `${this.options.normaliseLower} >= ${this.options.normaliseUpper}`
+        );
+      }
+      this.options.normalise = true;
+      return this;
+    }
+    function normalize(options) {
+      return this.normalise(options);
+    }
+    function clahe(options) {
+      if (is4.plainObject(options)) {
+        if (is4.integer(options.width) && options.width > 0) {
+          this.options.claheWidth = options.width;
+        } else {
+          throw is4.invalidParameterError("width", "integer greater than zero", options.width);
+        }
+        if (is4.integer(options.height) && options.height > 0) {
+          this.options.claheHeight = options.height;
+        } else {
+          throw is4.invalidParameterError("height", "integer greater than zero", options.height);
+        }
+        if (is4.defined(options.maxSlope)) {
+          if (is4.integer(options.maxSlope) && is4.inRange(options.maxSlope, 0, 100)) {
+            this.options.claheMaxSlope = options.maxSlope;
+          } else {
+            throw is4.invalidParameterError("maxSlope", "integer between 0 and 100", options.maxSlope);
+          }
+        }
+      } else {
+        throw is4.invalidParameterError("options", "plain object", options);
+      }
+      return this;
+    }
+    function convolve(kernel) {
+      if (!is4.object(kernel) || !Array.isArray(kernel.kernel) || !is4.integer(kernel.width) || !is4.integer(kernel.height) || !is4.inRange(kernel.width, 3, 1001) || !is4.inRange(kernel.height, 3, 1001) || kernel.height * kernel.width !== kernel.kernel.length) {
+        throw new Error("Invalid convolution kernel");
+      }
+      if (!is4.integer(kernel.scale)) {
+        kernel.scale = kernel.kernel.reduce((a, b) => a + b, 0);
+      }
+      if (kernel.scale < 1) {
+        kernel.scale = 1;
+      }
+      if (!is4.integer(kernel.offset)) {
+        kernel.offset = 0;
+      }
+      this.options.convKernel = kernel;
+      return this;
+    }
+    function threshold(threshold2, options) {
+      if (!is4.defined(threshold2)) {
+        this.options.threshold = 128;
+      } else if (is4.bool(threshold2)) {
+        this.options.threshold = threshold2 ? 128 : 0;
+      } else if (is4.integer(threshold2) && is4.inRange(threshold2, 0, 255)) {
+        this.options.threshold = threshold2;
+      } else {
+        throw is4.invalidParameterError("threshold", "integer between 0 and 255", threshold2);
+      }
+      if (!is4.object(options) || options.greyscale === true || options.grayscale === true) {
+        this.options.thresholdGrayscale = true;
+      } else {
+        this.options.thresholdGrayscale = false;
+      }
+      return this;
+    }
+    function boolean(operand, operator, options) {
+      this.options.boolean = this._createInputDescriptor(operand, options);
+      if (is4.string(operator) && is4.inArray(operator, ["and", "or", "eor"])) {
+        this.options.booleanOp = operator;
+      } else {
+        throw is4.invalidParameterError("operator", "one of: and, or, eor", operator);
+      }
+      return this;
+    }
+    function linear(a, b) {
+      if (!is4.defined(a) && is4.number(b)) {
+        a = 1;
+      } else if (is4.number(a) && !is4.defined(b)) {
+        b = 0;
+      }
+      if (!is4.defined(a)) {
+        this.options.linearA = [];
+      } else if (is4.number(a)) {
+        this.options.linearA = [a];
+      } else if (Array.isArray(a) && a.length && a.every(is4.number)) {
+        this.options.linearA = a;
+      } else {
+        throw is4.invalidParameterError("a", "number or array of numbers", a);
+      }
+      if (!is4.defined(b)) {
+        this.options.linearB = [];
+      } else if (is4.number(b)) {
+        this.options.linearB = [b];
+      } else if (Array.isArray(b) && b.length && b.every(is4.number)) {
+        this.options.linearB = b;
+      } else {
+        throw is4.invalidParameterError("b", "number or array of numbers", b);
+      }
+      if (this.options.linearA.length !== this.options.linearB.length) {
+        throw new Error("Expected a and b to be arrays of the same length");
+      }
+      return this;
+    }
+    function recomb(inputMatrix) {
+      if (!Array.isArray(inputMatrix)) {
+        throw is4.invalidParameterError("inputMatrix", "array", inputMatrix);
+      }
+      if (inputMatrix.length !== 3 && inputMatrix.length !== 4) {
+        throw is4.invalidParameterError("inputMatrix", "3x3 or 4x4 array", inputMatrix.length);
+      }
+      const recombMatrix = inputMatrix.flat().map(Number);
+      if (recombMatrix.length !== 9 && recombMatrix.length !== 16) {
+        throw is4.invalidParameterError("inputMatrix", "cardinality of 9 or 16", recombMatrix.length);
+      }
+      this.options.recombMatrix = recombMatrix;
+      return this;
+    }
+    function modulate(options) {
+      if (!is4.plainObject(options)) {
+        throw is4.invalidParameterError("options", "plain object", options);
+      }
+      if ("brightness" in options) {
+        if (is4.number(options.brightness) && options.brightness >= 0) {
+          this.options.brightness = options.brightness;
+        } else {
+          throw is4.invalidParameterError("brightness", "number above zero", options.brightness);
+        }
+      }
+      if ("saturation" in options) {
+        if (is4.number(options.saturation) && options.saturation >= 0) {
+          this.options.saturation = options.saturation;
+        } else {
+          throw is4.invalidParameterError("saturation", "number above zero", options.saturation);
+        }
+      }
+      if ("hue" in options) {
+        if (is4.integer(options.hue)) {
+          this.options.hue = options.hue % 360;
+        } else {
+          throw is4.invalidParameterError("hue", "number", options.hue);
+        }
+      }
+      if ("lightness" in options) {
+        if (is4.number(options.lightness)) {
+          this.options.lightness = options.lightness;
+        } else {
+          throw is4.invalidParameterError("lightness", "number", options.lightness);
+        }
+      }
+      return this;
+    }
+    module2.exports = (Sharp) => {
+      Object.assign(Sharp.prototype, {
+        autoOrient,
+        rotate,
+        flip,
+        flop,
+        affine,
+        sharpen,
+        erode,
+        dilate,
+        median,
+        blur,
+        flatten,
+        unflatten,
+        gamma,
+        negate,
+        normalise,
+        normalize,
+        clahe,
+        convolve,
+        threshold,
+        boolean,
+        linear,
+        recomb,
+        modulate
+      });
+    };
+  }
+});
+
+// node_modules/@img/colour/color.cjs
+var require_color = __commonJS({
+  "node_modules/@img/colour/color.cjs"(exports2, module2) {
+    var __defProp2 = Object.defineProperty;
+    var __getOwnPropDesc2 = Object.getOwnPropertyDescriptor;
+    var __getOwnPropNames2 = Object.getOwnPropertyNames;
+    var __hasOwnProp2 = Object.prototype.hasOwnProperty;
+    var __export2 = (target, all) => {
+      for (var name in all)
+        __defProp2(target, name, { get: all[name], enumerable: true });
+    };
+    var __copyProps2 = (to, from, except, desc) => {
+      if (from && typeof from === "object" || typeof from === "function") {
+        for (let key of __getOwnPropNames2(from))
+          if (!__hasOwnProp2.call(to, key) && key !== except)
+            __defProp2(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc2(from, key)) || desc.enumerable });
+      }
+      return to;
+    };
+    var __toCommonJS2 = (mod) => __copyProps2(__defProp2({}, "__esModule", { value: true }), mod);
+    var index_exports = {};
+    __export2(index_exports, {
+      default: () => index_default
+    });
+    module2.exports = __toCommonJS2(index_exports);
+    var colors = {
+      aliceblue: [240, 248, 255],
+      antiquewhite: [250, 235, 215],
+      aqua: [0, 255, 255],
+      aquamarine: [127, 255, 212],
+      azure: [240, 255, 255],
+      beige: [245, 245, 220],
+      bisque: [255, 228, 196],
+      black: [0, 0, 0],
+      blanchedalmond: [255, 235, 205],
+      blue: [0, 0, 255],
+      blueviolet: [138, 43, 226],
+      brown: [165, 42, 42],
+      burlywood: [222, 184, 135],
+      cadetblue: [95, 158, 160],
+      chartreuse: [127, 255, 0],
+      chocolate: [210, 105, 30],
+      coral: [255, 127, 80],
+      cornflowerblue: [100, 149, 237],
+      cornsilk: [255, 248, 220],
+      crimson: [220, 20, 60],
+      cyan: [0, 255, 255],
+      darkblue: [0, 0, 139],
+      darkcyan: [0, 139, 139],
+      darkgoldenrod: [184, 134, 11],
+      darkgray: [169, 169, 169],
+      darkgreen: [0, 100, 0],
+      darkgrey: [169, 169, 169],
+      darkkhaki: [189, 183, 107],
+      darkmagenta: [139, 0, 139],
+      darkolivegreen: [85, 107, 47],
+      darkorange: [255, 140, 0],
+      darkorchid: [153, 50, 204],
+      darkred: [139, 0, 0],
+      darksalmon: [233, 150, 122],
+      darkseagreen: [143, 188, 143],
+      darkslateblue: [72, 61, 139],
+      darkslategray: [47, 79, 79],
+      darkslategrey: [47, 79, 79],
+      darkturquoise: [0, 206, 209],
+      darkviolet: [148, 0, 211],
+      deeppink: [255, 20, 147],
+      deepskyblue: [0, 191, 255],
+      dimgray: [105, 105, 105],
+      dimgrey: [105, 105, 105],
+      dodgerblue: [30, 144, 255],
+      firebrick: [178, 34, 34],
+      floralwhite: [255, 250, 240],
+      forestgreen: [34, 139, 34],
+      fuchsia: [255, 0, 255],
+      gainsboro: [220, 220, 220],
+      ghostwhite: [248, 248, 255],
+      gold: [255, 215, 0],
+      goldenrod: [218, 165, 32],
+      gray: [128, 128, 128],
+      green: [0, 128, 0],
+      greenyellow: [173, 255, 47],
+      grey: [128, 128, 128],
+      honeydew: [240, 255, 240],
+      hotpink: [255, 105, 180],
+      indianred: [205, 92, 92],
+      indigo: [75, 0, 130],
+      ivory: [255, 255, 240],
+      khaki: [240, 230, 140],
+      lavender: [230, 230, 250],
+      lavenderblush: [255, 240, 245],
+      lawngreen: [124, 252, 0],
+      lemonchiffon: [255, 250, 205],
+      lightblue: [173, 216, 230],
+      lightcoral: [240, 128, 128],
+      lightcyan: [224, 255, 255],
+      lightgoldenrodyellow: [250, 250, 210],
+      lightgray: [211, 211, 211],
+      lightgreen: [144, 238, 144],
+      lightgrey: [211, 211, 211],
+      lightpink: [255, 182, 193],
+      lightsalmon: [255, 160, 122],
+      lightseagreen: [32, 178, 170],
+      lightskyblue: [135, 206, 250],
+      lightslategray: [119, 136, 153],
+      lightslategrey: [119, 136, 153],
+      lightsteelblue: [176, 196, 222],
+      lightyellow: [255, 255, 224],
+      lime: [0, 255, 0],
+      limegreen: [50, 205, 50],
+      linen: [250, 240, 230],
+      magenta: [255, 0, 255],
+      maroon: [128, 0, 0],
+      mediumaquamarine: [102, 205, 170],
+      mediumblue: [0, 0, 205],
+      mediumorchid: [186, 85, 211],
+      mediumpurple: [147, 112, 219],
+      mediumseagreen: [60, 179, 113],
+      mediumslateblue: [123, 104, 238],
+      mediumspringgreen: [0, 250, 154],
+      mediumturquoise: [72, 209, 204],
+      mediumvioletred: [199, 21, 133],
+      midnightblue: [25, 25, 112],
+      mintcream: [245, 255, 250],
+      mistyrose: [255, 228, 225],
+      moccasin: [255, 228, 181],
+      navajowhite: [255, 222, 173],
+      navy: [0, 0, 128],
+      oldlace: [253, 245, 230],
+      olive: [128, 128, 0],
+      olivedrab: [107, 142, 35],
+      orange: [255, 165, 0],
+      orangered: [255, 69, 0],
+      orchid: [218, 112, 214],
+      palegoldenrod: [238, 232, 170],
+      palegreen: [152, 251, 152],
+      paleturquoise: [175, 238, 238],
+      palevioletred: [219, 112, 147],
+      papayawhip: [255, 239, 213],
+      peachpuff: [255, 218, 185],
+      peru: [205, 133, 63],
+      pink: [255, 192, 203],
+      plum: [221, 160, 221],
+      powderblue: [176, 224, 230],
+      purple: [128, 0, 128],
+      rebeccapurple: [102, 51, 153],
+      red: [255, 0, 0],
+      rosybrown: [188, 143, 143],
+      royalblue: [65, 105, 225],
+      saddlebrown: [139, 69, 19],
+      salmon: [250, 128, 114],
+      sandybrown: [244, 164, 96],
+      seagreen: [46, 139, 87],
+      seashell: [255, 245, 238],
+      sienna: [160, 82, 45],
+      silver: [192, 192, 192],
+      skyblue: [135, 206, 235],
+      slateblue: [106, 90, 205],
+      slategray: [112, 128, 144],
+      slategrey: [112, 128, 144],
+      snow: [255, 250, 250],
+      springgreen: [0, 255, 127],
+      steelblue: [70, 130, 180],
+      tan: [210, 180, 140],
+      teal: [0, 128, 128],
+      thistle: [216, 191, 216],
+      tomato: [255, 99, 71],
+      turquoise: [64, 224, 208],
+      violet: [238, 130, 238],
+      wheat: [245, 222, 179],
+      white: [255, 255, 255],
+      whitesmoke: [245, 245, 245],
+      yellow: [255, 255, 0],
+      yellowgreen: [154, 205, 50]
+    };
+    for (const key in colors) Object.freeze(colors[key]);
+    var color_name_default = Object.freeze(colors);
+    var reverseNames = /* @__PURE__ */ Object.create(null);
+    for (const name in color_name_default) {
+      if (Object.hasOwn(color_name_default, name)) {
+        reverseNames[color_name_default[name]] = name;
+      }
+    }
+    var cs = {
+      to: {},
+      get: {}
+    };
+    cs.get = function(string) {
+      const prefix = string.slice(0, 3).toLowerCase();
+      let value;
+      let model;
+      switch (prefix) {
+        case "hsl": {
+          value = cs.get.hsl(string);
+          model = "hsl";
+          break;
+        }
+        case "hwb": {
+          value = cs.get.hwb(string);
+          model = "hwb";
+          break;
+        }
+        default: {
+          value = cs.get.rgb(string);
+          model = "rgb";
+          break;
+        }
+      }
+      if (!value) {
+        return null;
+      }
+      return { model, value };
+    };
+    cs.get.rgb = function(string) {
+      if (!string) {
+        return null;
+      }
+      const abbr = /^#([a-f\d]{3,4})$/i;
+      const hex = /^#([a-f\d]{6})([a-f\d]{2})?$/i;
+      const rgba = /^rgba?\(\s*([+-]?(?:\d*\.)?\d+(?:e\d+)?)(?=[\s,])\s*(?:,\s*)?([+-]?(?:\d*\.)?\d+(?:e\d+)?)(?=[\s,])\s*(?:,\s*)?([+-]?(?:\d*\.)?\d+(?:e\d+)?)\s*(?:[\s,|/]\s*([+-]?(?:\d*\.)?\d+(?:e\d+)?)(%?)\s*)?\)$/i;
+      const per = /^rgba?\(\s*([+-]?[\d.]+)%\s*,?\s*([+-]?[\d.]+)%\s*,?\s*([+-]?[\d.]+)%\s*(?:[\s,|/]\s*([+-]?[\d.]+)(%?)\s*)?\)$/i;
+      const keyword = /^(\w+)$/;
+      let rgb = [0, 0, 0, 1];
+      let match;
+      let i2;
+      let hexAlpha;
+      if (match = string.match(hex)) {
+        hexAlpha = match[2];
+        match = match[1];
+        for (i2 = 0; i2 < 3; i2++) {
+          const i22 = i2 * 2;
+          rgb[i2] = Number.parseInt(match.slice(i22, i22 + 2), 16);
+        }
+        if (hexAlpha) {
+          rgb[3] = Number.parseInt(hexAlpha, 16) / 255;
+        }
+      } else if (match = string.match(abbr)) {
+        match = match[1];
+        hexAlpha = match[3];
+        for (i2 = 0; i2 < 3; i2++) {
+          rgb[i2] = Number.parseInt(match[i2] + match[i2], 16);
+        }
+        if (hexAlpha) {
+          rgb[3] = Number.parseInt(hexAlpha + hexAlpha, 16) / 255;
+        }
+      } else if (match = string.match(rgba)) {
+        for (i2 = 0; i2 < 3; i2++) {
+          rgb[i2] = Number.parseFloat(match[i2 + 1]);
+        }
+        if (match[4]) {
+          rgb[3] = match[5] ? Number.parseFloat(match[4]) * 0.01 : Number.parseFloat(match[4]);
+        }
+      } else if (match = string.match(per)) {
+        for (i2 = 0; i2 < 3; i2++) {
+          rgb[i2] = Math.round(Number.parseFloat(match[i2 + 1]) * 2.55);
+        }
+        if (match[4]) {
+          rgb[3] = match[5] ? Number.parseFloat(match[4]) * 0.01 : Number.parseFloat(match[4]);
+        }
+      } else if (match = string.toLowerCase().match(keyword)) {
+        if (match[1] === "transparent") {
+          return [0, 0, 0, 0];
+        }
+        if (!Object.hasOwn(color_name_default, match[1])) {
+          return null;
+        }
+        rgb = color_name_default[match[1]].slice();
+        rgb[3] = 1;
+        return rgb;
+      } else {
+        return null;
+      }
+      for (i2 = 0; i2 < 3; i2++) {
+        rgb[i2] = clamp(rgb[i2], 0, 255);
+      }
+      rgb[3] = clamp(rgb[3], 0, 1);
+      return rgb;
+    };
+    cs.get.hsl = function(string) {
+      if (!string) {
+        return null;
+      }
+      const hsl = /^hsla?\(\s*([+-]?(?:\d{0,3}\.)?\d+)(?:deg)?\s*,?\s*([+-]?[\d.]+)%\s*,?\s*([+-]?[\d.]+)%\s*(?:[,|/]\s*([+-]?(?=\.\d|\d)(?:0|[1-9]\d*)?(?:\.\d*)?(?:e[+-]?\d+)?)\s*)?\)$/i;
+      const match = string.match(hsl);
+      if (match) {
+        const alpha = Number.parseFloat(match[4]);
+        const h2 = (Number.parseFloat(match[1]) % 360 + 360) % 360;
+        const s2 = clamp(Number.parseFloat(match[2]), 0, 100);
+        const l = clamp(Number.parseFloat(match[3]), 0, 100);
+        const a = clamp(Number.isNaN(alpha) ? 1 : alpha, 0, 1);
+        return [h2, s2, l, a];
+      }
+      return null;
+    };
+    cs.get.hwb = function(string) {
+      if (!string) {
+        return null;
+      }
+      const hwb = /^hwb\(\s*([+-]?\d{0,3}(?:\.\d+)?)(?:deg)?\s*[\s,]\s*([+-]?[\d.]+)%\s*[\s,]\s*([+-]?[\d.]+)%\s*(?:[\s,]\s*([+-]?(?=\.\d|\d)(?:0|[1-9]\d*)?(?:\.\d*)?(?:e[+-]?\d+)?)\s*)?\)$/i;
+      const match = string.match(hwb);
+      if (match) {
+        const alpha = Number.parseFloat(match[4]);
+        const h2 = (Number.parseFloat(match[1]) % 360 + 360) % 360;
+        const w = clamp(Number.parseFloat(match[2]), 0, 100);
+        const b = clamp(Number.parseFloat(match[3]), 0, 100);
+        const a = clamp(Number.isNaN(alpha) ? 1 : alpha, 0, 1);
+        return [h2, w, b, a];
+      }
+      return null;
+    };
+    cs.to.hex = function(...rgba) {
+      return "#" + hexDouble(rgba[0]) + hexDouble(rgba[1]) + hexDouble(rgba[2]) + (rgba[3] < 1 ? hexDouble(Math.round(rgba[3] * 255)) : "");
+    };
+    cs.to.rgb = function(...rgba) {
+      return rgba.length < 4 || rgba[3] === 1 ? "rgb(" + Math.round(rgba[0]) + ", " + Math.round(rgba[1]) + ", " + Math.round(rgba[2]) + ")" : "rgba(" + Math.round(rgba[0]) + ", " + Math.round(rgba[1]) + ", " + Math.round(rgba[2]) + ", " + rgba[3] + ")";
+    };
+    cs.to.rgb.percent = function(...rgba) {
+      const r2 = Math.round(rgba[0] / 255 * 100);
+      const g = Math.round(rgba[1] / 255 * 100);
+      const b = Math.round(rgba[2] / 255 * 100);
+      return rgba.length < 4 || rgba[3] === 1 ? "rgb(" + r2 + "%, " + g + "%, " + b + "%)" : "rgba(" + r2 + "%, " + g + "%, " + b + "%, " + rgba[3] + ")";
+    };
+    cs.to.hsl = function(...hsla) {
+      return hsla.length < 4 || hsla[3] === 1 ? "hsl(" + hsla[0] + ", " + hsla[1] + "%, " + hsla[2] + "%)" : "hsla(" + hsla[0] + ", " + hsla[1] + "%, " + hsla[2] + "%, " + hsla[3] + ")";
+    };
+    cs.to.hwb = function(...hwba) {
+      let a = "";
+      if (hwba.length >= 4 && hwba[3] !== 1) {
+        a = ", " + hwba[3];
+      }
+      return "hwb(" + hwba[0] + ", " + hwba[1] + "%, " + hwba[2] + "%" + a + ")";
+    };
+    cs.to.keyword = function(...rgb) {
+      return reverseNames[rgb.slice(0, 3)];
+    };
+    function clamp(number_, min, max) {
+      return Math.min(Math.max(min, number_), max);
+    }
+    function hexDouble(number_) {
+      const string_ = Math.round(number_).toString(16).toUpperCase();
+      return string_.length < 2 ? "0" + string_ : string_;
+    }
+    var color_string_default = cs;
+    var reverseKeywords = {};
+    for (const key of Object.keys(color_name_default)) {
+      reverseKeywords[color_name_default[key]] = key;
+    }
+    var convert = {
+      rgb: { channels: 3, labels: "rgb" },
+      hsl: { channels: 3, labels: "hsl" },
+      hsv: { channels: 3, labels: "hsv" },
+      hwb: { channels: 3, labels: "hwb" },
+      cmyk: { channels: 4, labels: "cmyk" },
+      xyz: { channels: 3, labels: "xyz" },
+      lab: { channels: 3, labels: "lab" },
+      oklab: { channels: 3, labels: ["okl", "oka", "okb"] },
+      lch: { channels: 3, labels: "lch" },
+      oklch: { channels: 3, labels: ["okl", "okc", "okh"] },
+      hex: { channels: 1, labels: ["hex"] },
+      keyword: { channels: 1, labels: ["keyword"] },
+      ansi16: { channels: 1, labels: ["ansi16"] },
+      ansi256: { channels: 1, labels: ["ansi256"] },
+      hcg: { channels: 3, labels: ["h", "c", "g"] },
+      apple: { channels: 3, labels: ["r16", "g16", "b16"] },
+      gray: { channels: 1, labels: ["gray"] }
+    };
+    var conversions_default = convert;
+    var LAB_FT = (6 / 29) ** 3;
+    function srgbNonlinearTransform(c) {
+      const cc = c > 31308e-7 ? 1.055 * c ** (1 / 2.4) - 0.055 : c * 12.92;
+      return Math.min(Math.max(0, cc), 1);
+    }
+    function srgbNonlinearTransformInv(c) {
+      return c > 0.04045 ? ((c + 0.055) / 1.055) ** 2.4 : c / 12.92;
+    }
+    for (const model of Object.keys(convert)) {
+      if (!("channels" in convert[model])) {
+        throw new Error("missing channels property: " + model);
+      }
+      if (!("labels" in convert[model])) {
+        throw new Error("missing channel labels property: " + model);
+      }
+      if (convert[model].labels.length !== convert[model].channels) {
+        throw new Error("channel and label counts mismatch: " + model);
+      }
+      const { channels, labels } = convert[model];
+      delete convert[model].channels;
+      delete convert[model].labels;
+      Object.defineProperty(convert[model], "channels", { value: channels });
+      Object.defineProperty(convert[model], "labels", { value: labels });
+    }
+    convert.rgb.hsl = function(rgb) {
+      const r2 = rgb[0] / 255;
+      const g = rgb[1] / 255;
+      const b = rgb[2] / 255;
+      const min = Math.min(r2, g, b);
+      const max = Math.max(r2, g, b);
+      const delta = max - min;
+      let h2;
+      let s2;
+      switch (max) {
+        case min: {
+          h2 = 0;
+          break;
+        }
+        case r2: {
+          h2 = (g - b) / delta;
+          break;
+        }
+        case g: {
+          h2 = 2 + (b - r2) / delta;
+          break;
+        }
+        case b: {
+          h2 = 4 + (r2 - g) / delta;
+          break;
+        }
+      }
+      h2 = Math.min(h2 * 60, 360);
+      if (h2 < 0) {
+        h2 += 360;
+      }
+      const l = (min + max) / 2;
+      if (max === min) {
+        s2 = 0;
+      } else if (l <= 0.5) {
+        s2 = delta / (max + min);
+      } else {
+        s2 = delta / (2 - max - min);
+      }
+      return [h2, s2 * 100, l * 100];
+    };
+    convert.rgb.hsv = function(rgb) {
+      let rdif;
+      let gdif;
+      let bdif;
+      let h2;
+      let s2;
+      const r2 = rgb[0] / 255;
+      const g = rgb[1] / 255;
+      const b = rgb[2] / 255;
+      const v = Math.max(r2, g, b);
+      const diff = v - Math.min(r2, g, b);
+      const diffc = function(c) {
+        return (v - c) / 6 / diff + 1 / 2;
+      };
+      if (diff === 0) {
+        h2 = 0;
+        s2 = 0;
+      } else {
+        s2 = diff / v;
+        rdif = diffc(r2);
+        gdif = diffc(g);
+        bdif = diffc(b);
+        switch (v) {
+          case r2: {
+            h2 = bdif - gdif;
+            break;
+          }
+          case g: {
+            h2 = 1 / 3 + rdif - bdif;
+            break;
+          }
+          case b: {
+            h2 = 2 / 3 + gdif - rdif;
+            break;
+          }
+        }
+        if (h2 < 0) {
+          h2 += 1;
+        } else if (h2 > 1) {
+          h2 -= 1;
+        }
+      }
+      return [
+        h2 * 360,
+        s2 * 100,
+        v * 100
+      ];
+    };
+    convert.rgb.hwb = function(rgb) {
+      const r2 = rgb[0];
+      const g = rgb[1];
+      let b = rgb[2];
+      const h2 = convert.rgb.hsl(rgb)[0];
+      const w = 1 / 255 * Math.min(r2, Math.min(g, b));
+      b = 1 - 1 / 255 * Math.max(r2, Math.max(g, b));
+      return [h2, w * 100, b * 100];
+    };
+    convert.rgb.oklab = function(rgb) {
+      const r2 = srgbNonlinearTransformInv(rgb[0] / 255);
+      const g = srgbNonlinearTransformInv(rgb[1] / 255);
+      const b = srgbNonlinearTransformInv(rgb[2] / 255);
+      const lp = Math.cbrt(0.4122214708 * r2 + 0.5363325363 * g + 0.0514459929 * b);
+      const mp = Math.cbrt(0.2119034982 * r2 + 0.6806995451 * g + 0.1073969566 * b);
+      const sp = Math.cbrt(0.0883024619 * r2 + 0.2817188376 * g + 0.6299787005 * b);
+      const l = 0.2104542553 * lp + 0.793617785 * mp - 0.0040720468 * sp;
+      const aa = 1.9779984951 * lp - 2.428592205 * mp + 0.4505937099 * sp;
+      const bb = 0.0259040371 * lp + 0.7827717662 * mp - 0.808675766 * sp;
+      return [l * 100, aa * 100, bb * 100];
+    };
+    convert.rgb.cmyk = function(rgb) {
+      const r2 = rgb[0] / 255;
+      const g = rgb[1] / 255;
+      const b = rgb[2] / 255;
+      const k = Math.min(1 - r2, 1 - g, 1 - b);
+      const c = (1 - r2 - k) / (1 - k) || 0;
+      const m2 = (1 - g - k) / (1 - k) || 0;
+      const y = (1 - b - k) / (1 - k) || 0;
+      return [c * 100, m2 * 100, y * 100, k * 100];
+    };
+    function comparativeDistance(x2, y) {
+      return (x2[0] - y[0]) ** 2 + (x2[1] - y[1]) ** 2 + (x2[2] - y[2]) ** 2;
+    }
+    convert.rgb.keyword = function(rgb) {
+      const reversed = reverseKeywords[rgb];
+      if (reversed) {
+        return reversed;
+      }
+      let currentClosestDistance = Number.POSITIVE_INFINITY;
+      let currentClosestKeyword;
+      for (const keyword of Object.keys(color_name_default)) {
+        const value = color_name_default[keyword];
+        const distance = comparativeDistance(rgb, value);
+        if (distance < currentClosestDistance) {
+          currentClosestDistance = distance;
+          currentClosestKeyword = keyword;
+        }
+      }
+      return currentClosestKeyword;
+    };
+    convert.keyword.rgb = function(keyword) {
+      return [...color_name_default[keyword]];
+    };
+    convert.rgb.xyz = function(rgb) {
+      const r2 = srgbNonlinearTransformInv(rgb[0] / 255);
+      const g = srgbNonlinearTransformInv(rgb[1] / 255);
+      const b = srgbNonlinearTransformInv(rgb[2] / 255);
+      const x2 = r2 * 0.4124564 + g * 0.3575761 + b * 0.1804375;
+      const y = r2 * 0.2126729 + g * 0.7151522 + b * 0.072175;
+      const z = r2 * 0.0193339 + g * 0.119192 + b * 0.9503041;
+      return [x2 * 100, y * 100, z * 100];
+    };
+    convert.rgb.lab = function(rgb) {
+      const xyz = convert.rgb.xyz(rgb);
+      let x2 = xyz[0];
+      let y = xyz[1];
+      let z = xyz[2];
+      x2 /= 95.047;
+      y /= 100;
+      z /= 108.883;
+      x2 = x2 > LAB_FT ? x2 ** (1 / 3) : 7.787 * x2 + 16 / 116;
+      y = y > LAB_FT ? y ** (1 / 3) : 7.787 * y + 16 / 116;
+      z = z > LAB_FT ? z ** (1 / 3) : 7.787 * z + 16 / 116;
+      const l = 116 * y - 16;
+      const a = 500 * (x2 - y);
+      const b = 200 * (y - z);
+      return [l, a, b];
+    };
+    convert.hsl.rgb = function(hsl) {
+      const h2 = hsl[0] / 360;
+      const s2 = hsl[1] / 100;
+      const l = hsl[2] / 100;
+      let t3;
+      let value;
+      if (s2 === 0) {
+        value = l * 255;
+        return [value, value, value];
+      }
+      const t2 = l < 0.5 ? l * (1 + s2) : l + s2 - l * s2;
+      const t1 = 2 * l - t2;
+      const rgb = [0, 0, 0];
+      for (let i2 = 0; i2 < 3; i2++) {
+        t3 = h2 + 1 / 3 * -(i2 - 1);
+        if (t3 < 0) {
+          t3++;
+        }
+        if (t3 > 1) {
+          t3--;
+        }
+        if (6 * t3 < 1) {
+          value = t1 + (t2 - t1) * 6 * t3;
+        } else if (2 * t3 < 1) {
+          value = t2;
+        } else if (3 * t3 < 2) {
+          value = t1 + (t2 - t1) * (2 / 3 - t3) * 6;
+        } else {
+          value = t1;
+        }
+        rgb[i2] = value * 255;
+      }
+      return rgb;
+    };
+    convert.hsl.hsv = function(hsl) {
+      const h2 = hsl[0];
+      let s2 = hsl[1] / 100;
+      let l = hsl[2] / 100;
+      let smin = s2;
+      const lmin = Math.max(l, 0.01);
+      l *= 2;
+      s2 *= l <= 1 ? l : 2 - l;
+      smin *= lmin <= 1 ? lmin : 2 - lmin;
+      const v = (l + s2) / 2;
+      const sv = l === 0 ? 2 * smin / (lmin + smin) : 2 * s2 / (l + s2);
+      return [h2, sv * 100, v * 100];
+    };
+    convert.hsv.rgb = function(hsv) {
+      const h2 = hsv[0] / 60;
+      const s2 = hsv[1] / 100;
+      let v = hsv[2] / 100;
+      const hi = Math.floor(h2) % 6;
+      const f3 = h2 - Math.floor(h2);
+      const p = 255 * v * (1 - s2);
+      const q = 255 * v * (1 - s2 * f3);
+      const t2 = 255 * v * (1 - s2 * (1 - f3));
+      v *= 255;
+      switch (hi) {
+        case 0: {
+          return [v, t2, p];
+        }
+        case 1: {
+          return [q, v, p];
+        }
+        case 2: {
+          return [p, v, t2];
+        }
+        case 3: {
+          return [p, q, v];
+        }
+        case 4: {
+          return [t2, p, v];
+        }
+        case 5: {
+          return [v, p, q];
+        }
+      }
+    };
+    convert.hsv.hsl = function(hsv) {
+      const h2 = hsv[0];
+      const s2 = hsv[1] / 100;
+      const v = hsv[2] / 100;
+      const vmin = Math.max(v, 0.01);
+      let sl;
+      let l;
+      l = (2 - s2) * v;
+      const lmin = (2 - s2) * vmin;
+      sl = s2 * vmin;
+      sl /= lmin <= 1 ? lmin : 2 - lmin;
+      sl = sl || 0;
+      l /= 2;
+      return [h2, sl * 100, l * 100];
+    };
+    convert.hwb.rgb = function(hwb) {
+      const h2 = hwb[0] / 360;
+      let wh = hwb[1] / 100;
+      let bl = hwb[2] / 100;
+      const ratio = wh + bl;
+      let f3;
+      if (ratio > 1) {
+        wh /= ratio;
+        bl /= ratio;
+      }
+      const i2 = Math.floor(6 * h2);
+      const v = 1 - bl;
+      f3 = 6 * h2 - i2;
+      if ((i2 & 1) !== 0) {
+        f3 = 1 - f3;
+      }
+      const n = wh + f3 * (v - wh);
+      let r2;
+      let g;
+      let b;
+      switch (i2) {
+        default:
+        case 6:
+        case 0: {
+          r2 = v;
+          g = n;
+          b = wh;
+          break;
+        }
+        case 1: {
+          r2 = n;
+          g = v;
+          b = wh;
+          break;
+        }
+        case 2: {
+          r2 = wh;
+          g = v;
+          b = n;
+          break;
+        }
+        case 3: {
+          r2 = wh;
+          g = n;
+          b = v;
+          break;
+        }
+        case 4: {
+          r2 = n;
+          g = wh;
+          b = v;
+          break;
+        }
+        case 5: {
+          r2 = v;
+          g = wh;
+          b = n;
+          break;
+        }
+      }
+      return [r2 * 255, g * 255, b * 255];
+    };
+    convert.cmyk.rgb = function(cmyk) {
+      const c = cmyk[0] / 100;
+      const m2 = cmyk[1] / 100;
+      const y = cmyk[2] / 100;
+      const k = cmyk[3] / 100;
+      const r2 = 1 - Math.min(1, c * (1 - k) + k);
+      const g = 1 - Math.min(1, m2 * (1 - k) + k);
+      const b = 1 - Math.min(1, y * (1 - k) + k);
+      return [r2 * 255, g * 255, b * 255];
+    };
+    convert.xyz.rgb = function(xyz) {
+      const x2 = xyz[0] / 100;
+      const y = xyz[1] / 100;
+      const z = xyz[2] / 100;
+      let r2;
+      let g;
+      let b;
+      r2 = x2 * 3.2404542 + y * -1.5371385 + z * -0.4985314;
+      g = x2 * -0.969266 + y * 1.8760108 + z * 0.041556;
+      b = x2 * 0.0556434 + y * -0.2040259 + z * 1.0572252;
+      r2 = srgbNonlinearTransform(r2);
+      g = srgbNonlinearTransform(g);
+      b = srgbNonlinearTransform(b);
+      return [r2 * 255, g * 255, b * 255];
+    };
+    convert.xyz.lab = function(xyz) {
+      let x2 = xyz[0];
+      let y = xyz[1];
+      let z = xyz[2];
+      x2 /= 95.047;
+      y /= 100;
+      z /= 108.883;
+      x2 = x2 > LAB_FT ? x2 ** (1 / 3) : 7.787 * x2 + 16 / 116;
+      y = y > LAB_FT ? y ** (1 / 3) : 7.787 * y + 16 / 116;
+      z = z > LAB_FT ? z ** (1 / 3) : 7.787 * z + 16 / 116;
+      const l = 116 * y - 16;
+      const a = 500 * (x2 - y);
+      const b = 200 * (y - z);
+      return [l, a, b];
+    };
+    convert.xyz.oklab = function(xyz) {
+      const x2 = xyz[0] / 100;
+      const y = xyz[1] / 100;
+      const z = xyz[2] / 100;
+      const lp = Math.cbrt(0.8189330101 * x2 + 0.3618667424 * y - 0.1288597137 * z);
+      const mp = Math.cbrt(0.0329845436 * x2 + 0.9293118715 * y + 0.0361456387 * z);
+      const sp = Math.cbrt(0.0482003018 * x2 + 0.2643662691 * y + 0.633851707 * z);
+      const l = 0.2104542553 * lp + 0.793617785 * mp - 0.0040720468 * sp;
+      const a = 1.9779984951 * lp - 2.428592205 * mp + 0.4505937099 * sp;
+      const b = 0.0259040371 * lp + 0.7827717662 * mp - 0.808675766 * sp;
+      return [l * 100, a * 100, b * 100];
+    };
+    convert.oklab.oklch = function(oklab) {
+      return convert.lab.lch(oklab);
+    };
+    convert.oklab.xyz = function(oklab) {
+      const ll = oklab[0] / 100;
+      const a = oklab[1] / 100;
+      const b = oklab[2] / 100;
+      const l = (0.999999998 * ll + 0.396337792 * a + 0.215803758 * b) ** 3;
+      const m2 = (1.000000008 * ll - 0.105561342 * a - 0.063854175 * b) ** 3;
+      const s2 = (1.000000055 * ll - 0.089484182 * a - 1.291485538 * b) ** 3;
+      const x2 = 1.227013851 * l - 0.55779998 * m2 + 0.281256149 * s2;
+      const y = -0.040580178 * l + 1.11225687 * m2 - 0.071676679 * s2;
+      const z = -0.076381285 * l - 0.421481978 * m2 + 1.58616322 * s2;
+      return [x2 * 100, y * 100, z * 100];
+    };
+    convert.oklab.rgb = function(oklab) {
+      const ll = oklab[0] / 100;
+      const aa = oklab[1] / 100;
+      const bb = oklab[2] / 100;
+      const l = (ll + 0.3963377774 * aa + 0.2158037573 * bb) ** 3;
+      const m2 = (ll - 0.1055613458 * aa - 0.0638541728 * bb) ** 3;
+      const s2 = (ll - 0.0894841775 * aa - 1.291485548 * bb) ** 3;
+      const r2 = srgbNonlinearTransform(4.0767416621 * l - 3.3077115913 * m2 + 0.2309699292 * s2);
+      const g = srgbNonlinearTransform(-1.2684380046 * l + 2.6097574011 * m2 - 0.3413193965 * s2);
+      const b = srgbNonlinearTransform(-0.0041960863 * l - 0.7034186147 * m2 + 1.707614701 * s2);
+      return [r2 * 255, g * 255, b * 255];
+    };
+    convert.oklch.oklab = function(oklch) {
+      return convert.lch.lab(oklch);
+    };
+    convert.lab.xyz = function(lab) {
+      const l = lab[0];
+      const a = lab[1];
+      const b = lab[2];
+      let x2;
+      let y;
+      let z;
+      y = (l + 16) / 116;
+      x2 = a / 500 + y;
+      z = y - b / 200;
+      const y2 = y ** 3;
+      const x22 = x2 ** 3;
+      const z2 = z ** 3;
+      y = y2 > LAB_FT ? y2 : (y - 16 / 116) / 7.787;
+      x2 = x22 > LAB_FT ? x22 : (x2 - 16 / 116) / 7.787;
+      z = z2 > LAB_FT ? z2 : (z - 16 / 116) / 7.787;
+      x2 *= 95.047;
+      y *= 100;
+      z *= 108.883;
+      return [x2, y, z];
+    };
+    convert.lab.lch = function(lab) {
+      const l = lab[0];
+      const a = lab[1];
+      const b = lab[2];
+      let h2;
+      const hr = Math.atan2(b, a);
+      h2 = hr * 360 / 2 / Math.PI;
+      if (h2 < 0) {
+        h2 += 360;
+      }
+      const c = Math.sqrt(a * a + b * b);
+      return [l, c, h2];
+    };
+    convert.lch.lab = function(lch) {
+      const l = lch[0];
+      const c = lch[1];
+      const h2 = lch[2];
+      const hr = h2 / 360 * 2 * Math.PI;
+      const a = c * Math.cos(hr);
+      const b = c * Math.sin(hr);
+      return [l, a, b];
+    };
+    convert.rgb.ansi16 = function(args, saturation = null) {
+      const [r2, g, b] = args;
+      let value = saturation === null ? convert.rgb.hsv(args)[2] : saturation;
+      value = Math.round(value / 50);
+      if (value === 0) {
+        return 30;
+      }
+      let ansi = 30 + (Math.round(b / 255) << 2 | Math.round(g / 255) << 1 | Math.round(r2 / 255));
+      if (value === 2) {
+        ansi += 60;
+      }
+      return ansi;
+    };
+    convert.hsv.ansi16 = function(args) {
+      return convert.rgb.ansi16(convert.hsv.rgb(args), args[2]);
+    };
+    convert.rgb.ansi256 = function(args) {
+      const r2 = args[0];
+      const g = args[1];
+      const b = args[2];
+      if (r2 >> 4 === g >> 4 && g >> 4 === b >> 4) {
+        if (r2 < 8) {
+          return 16;
+        }
+        if (r2 > 248) {
+          return 231;
+        }
+        return Math.round((r2 - 8) / 247 * 24) + 232;
+      }
+      const ansi = 16 + 36 * Math.round(r2 / 255 * 5) + 6 * Math.round(g / 255 * 5) + Math.round(b / 255 * 5);
+      return ansi;
+    };
+    convert.ansi16.rgb = function(args) {
+      args = args[0];
+      let color = args % 10;
+      if (color === 0 || color === 7) {
+        if (args > 50) {
+          color += 3.5;
+        }
+        color = color / 10.5 * 255;
+        return [color, color, color];
+      }
+      const mult = (Math.trunc(args > 50) + 1) * 0.5;
+      const r2 = (color & 1) * mult * 255;
+      const g = (color >> 1 & 1) * mult * 255;
+      const b = (color >> 2 & 1) * mult * 255;
+      return [r2, g, b];
+    };
+    convert.ansi256.rgb = function(args) {
+      args = args[0];
+      if (args >= 232) {
+        const c = (args - 232) * 10 + 8;
+        return [c, c, c];
+      }
+      args -= 16;
+      let rem;
+      const r2 = Math.floor(args / 36) / 5 * 255;
+      const g = Math.floor((rem = args % 36) / 6) / 5 * 255;
+      const b = rem % 6 / 5 * 255;
+      return [r2, g, b];
+    };
+    convert.rgb.hex = function(args) {
+      const integer = ((Math.round(args[0]) & 255) << 16) + ((Math.round(args[1]) & 255) << 8) + (Math.round(args[2]) & 255);
+      const string = integer.toString(16).toUpperCase();
+      return "000000".slice(string.length) + string;
+    };
+    convert.hex.rgb = function(args) {
+      const match = args.toString(16).match(/[a-f\d]{6}|[a-f\d]{3}/i);
+      if (!match) {
+        return [0, 0, 0];
+      }
+      let colorString = match[0];
+      if (match[0].length === 3) {
+        colorString = [...colorString].map((char) => char + char).join("");
+      }
+      const integer = Number.parseInt(colorString, 16);
+      const r2 = integer >> 16 & 255;
+      const g = integer >> 8 & 255;
+      const b = integer & 255;
+      return [r2, g, b];
+    };
+    convert.rgb.hcg = function(rgb) {
+      const r2 = rgb[0] / 255;
+      const g = rgb[1] / 255;
+      const b = rgb[2] / 255;
+      const max = Math.max(Math.max(r2, g), b);
+      const min = Math.min(Math.min(r2, g), b);
+      const chroma = max - min;
+      let hue;
+      const grayscale = chroma < 1 ? min / (1 - chroma) : 0;
+      if (chroma <= 0) {
+        hue = 0;
+      } else if (max === r2) {
+        hue = (g - b) / chroma % 6;
+      } else if (max === g) {
+        hue = 2 + (b - r2) / chroma;
+      } else {
+        hue = 4 + (r2 - g) / chroma;
+      }
+      hue /= 6;
+      hue %= 1;
+      return [hue * 360, chroma * 100, grayscale * 100];
+    };
+    convert.hsl.hcg = function(hsl) {
+      const s2 = hsl[1] / 100;
+      const l = hsl[2] / 100;
+      const c = l < 0.5 ? 2 * s2 * l : 2 * s2 * (1 - l);
+      let f3 = 0;
+      if (c < 1) {
+        f3 = (l - 0.5 * c) / (1 - c);
+      }
+      return [hsl[0], c * 100, f3 * 100];
+    };
+    convert.hsv.hcg = function(hsv) {
+      const s2 = hsv[1] / 100;
+      const v = hsv[2] / 100;
+      const c = s2 * v;
+      let f3 = 0;
+      if (c < 1) {
+        f3 = (v - c) / (1 - c);
+      }
+      return [hsv[0], c * 100, f3 * 100];
+    };
+    convert.hcg.rgb = function(hcg) {
+      const h2 = hcg[0] / 360;
+      const c = hcg[1] / 100;
+      const g = hcg[2] / 100;
+      if (c === 0) {
+        return [g * 255, g * 255, g * 255];
+      }
+      const pure = [0, 0, 0];
+      const hi = h2 % 1 * 6;
+      const v = hi % 1;
+      const w = 1 - v;
+      let mg = 0;
+      switch (Math.floor(hi)) {
+        case 0: {
+          pure[0] = 1;
+          pure[1] = v;
+          pure[2] = 0;
+          break;
+        }
+        case 1: {
+          pure[0] = w;
+          pure[1] = 1;
+          pure[2] = 0;
+          break;
+        }
+        case 2: {
+          pure[0] = 0;
+          pure[1] = 1;
+          pure[2] = v;
+          break;
+        }
+        case 3: {
+          pure[0] = 0;
+          pure[1] = w;
+          pure[2] = 1;
+          break;
+        }
+        case 4: {
+          pure[0] = v;
+          pure[1] = 0;
+          pure[2] = 1;
+          break;
+        }
+        default: {
+          pure[0] = 1;
+          pure[1] = 0;
+          pure[2] = w;
+        }
+      }
+      mg = (1 - c) * g;
+      return [
+        (c * pure[0] + mg) * 255,
+        (c * pure[1] + mg) * 255,
+        (c * pure[2] + mg) * 255
+      ];
+    };
+    convert.hcg.hsv = function(hcg) {
+      const c = hcg[1] / 100;
+      const g = hcg[2] / 100;
+      const v = c + g * (1 - c);
+      let f3 = 0;
+      if (v > 0) {
+        f3 = c / v;
+      }
+      return [hcg[0], f3 * 100, v * 100];
+    };
+    convert.hcg.hsl = function(hcg) {
+      const c = hcg[1] / 100;
+      const g = hcg[2] / 100;
+      const l = g * (1 - c) + 0.5 * c;
+      let s2 = 0;
+      if (l > 0 && l < 0.5) {
+        s2 = c / (2 * l);
+      } else if (l >= 0.5 && l < 1) {
+        s2 = c / (2 * (1 - l));
+      }
+      return [hcg[0], s2 * 100, l * 100];
+    };
+    convert.hcg.hwb = function(hcg) {
+      const c = hcg[1] / 100;
+      const g = hcg[2] / 100;
+      const v = c + g * (1 - c);
+      return [hcg[0], (v - c) * 100, (1 - v) * 100];
+    };
+    convert.hwb.hcg = function(hwb) {
+      const w = hwb[1] / 100;
+      const b = hwb[2] / 100;
+      const v = 1 - b;
+      const c = v - w;
+      let g = 0;
+      if (c < 1) {
+        g = (v - c) / (1 - c);
+      }
+      return [hwb[0], c * 100, g * 100];
+    };
+    convert.apple.rgb = function(apple) {
+      return [apple[0] / 65535 * 255, apple[1] / 65535 * 255, apple[2] / 65535 * 255];
+    };
+    convert.rgb.apple = function(rgb) {
+      return [rgb[0] / 255 * 65535, rgb[1] / 255 * 65535, rgb[2] / 255 * 65535];
+    };
+    convert.gray.rgb = function(args) {
+      return [args[0] / 100 * 255, args[0] / 100 * 255, args[0] / 100 * 255];
+    };
+    convert.gray.hsl = function(args) {
+      return [0, 0, args[0]];
+    };
+    convert.gray.hsv = convert.gray.hsl;
+    convert.gray.hwb = function(gray) {
+      return [0, 100, gray[0]];
+    };
+    convert.gray.cmyk = function(gray) {
+      return [0, 0, 0, gray[0]];
+    };
+    convert.gray.lab = function(gray) {
+      return [gray[0], 0, 0];
+    };
+    convert.gray.hex = function(gray) {
+      const value = Math.round(gray[0] / 100 * 255) & 255;
+      const integer = (value << 16) + (value << 8) + value;
+      const string = integer.toString(16).toUpperCase();
+      return "000000".slice(string.length) + string;
+    };
+    convert.rgb.gray = function(rgb) {
+      const value = (rgb[0] + rgb[1] + rgb[2]) / 3;
+      return [value / 255 * 100];
+    };
+    function buildGraph() {
+      const graph = {};
+      const models2 = Object.keys(conversions_default);
+      for (let { length } = models2, i2 = 0; i2 < length; i2++) {
+        graph[models2[i2]] = {
+          // http://jsperf.com/1-vs-infinity
+          // micro-opt, but this is simple.
+          distance: -1,
+          parent: null
+        };
+      }
+      return graph;
+    }
+    function deriveBFS(fromModel) {
+      const graph = buildGraph();
+      const queue2 = [fromModel];
+      graph[fromModel].distance = 0;
+      while (queue2.length > 0) {
+        const current = queue2.pop();
+        const adjacents = Object.keys(conversions_default[current]);
+        for (let { length } = adjacents, i2 = 0; i2 < length; i2++) {
+          const adjacent = adjacents[i2];
+          const node = graph[adjacent];
+          if (node.distance === -1) {
+            node.distance = graph[current].distance + 1;
+            node.parent = current;
+            queue2.unshift(adjacent);
+          }
+        }
+      }
+      return graph;
+    }
+    function link(from, to) {
+      return function(args) {
+        return to(from(args));
+      };
+    }
+    function wrapConversion(toModel, graph) {
+      const path11 = [graph[toModel].parent, toModel];
+      let fn = conversions_default[graph[toModel].parent][toModel];
+      let cur = graph[toModel].parent;
+      while (graph[cur].parent) {
+        path11.unshift(graph[cur].parent);
+        fn = link(conversions_default[graph[cur].parent][cur], fn);
+        cur = graph[cur].parent;
+      }
+      fn.conversion = path11;
+      return fn;
+    }
+    function route(fromModel) {
+      const graph = deriveBFS(fromModel);
+      const conversion = {};
+      const models2 = Object.keys(graph);
+      for (let { length } = models2, i2 = 0; i2 < length; i2++) {
+        const toModel = models2[i2];
+        const node = graph[toModel];
+        if (node.parent === null) {
+          continue;
+        }
+        conversion[toModel] = wrapConversion(toModel, graph);
+      }
+      return conversion;
+    }
+    var route_default = route;
+    var convert2 = {};
+    var models = Object.keys(conversions_default);
+    function wrapRaw(fn) {
+      const wrappedFn = function(...args) {
+        const arg0 = args[0];
+        if (arg0 === void 0 || arg0 === null) {
+          return arg0;
+        }
+        if (arg0.length > 1) {
+          args = arg0;
+        }
+        return fn(args);
+      };
+      if ("conversion" in fn) {
+        wrappedFn.conversion = fn.conversion;
+      }
+      return wrappedFn;
+    }
+    function wrapRounded(fn) {
+      const wrappedFn = function(...args) {
+        const arg0 = args[0];
+        if (arg0 === void 0 || arg0 === null) {
+          return arg0;
+        }
+        if (arg0.length > 1) {
+          args = arg0;
+        }
+        const result = fn(args);
+        if (typeof result === "object") {
+          for (let { length } = result, i2 = 0; i2 < length; i2++) {
+            result[i2] = Math.round(result[i2]);
+          }
+        }
+        return result;
+      };
+      if ("conversion" in fn) {
+        wrappedFn.conversion = fn.conversion;
+      }
+      return wrappedFn;
+    }
+    for (const fromModel of models) {
+      convert2[fromModel] = {};
+      Object.defineProperty(convert2[fromModel], "channels", { value: conversions_default[fromModel].channels });
+      Object.defineProperty(convert2[fromModel], "labels", { value: conversions_default[fromModel].labels });
+      const routes = route_default(fromModel);
+      const routeModels = Object.keys(routes);
+      for (const toModel of routeModels) {
+        const fn = routes[toModel];
+        convert2[fromModel][toModel] = wrapRounded(fn);
+        convert2[fromModel][toModel].raw = wrapRaw(fn);
+      }
+    }
+    var color_convert_default = convert2;
+    var skippedModels = [
+      // To be honest, I don't really feel like keyword belongs in color convert, but eh.
+      "keyword",
+      // Gray conflicts with some method names, and has its own method defined.
+      "gray",
+      // Shouldn't really be in color-convert either...
+      "hex"
+    ];
+    var hashedModelKeys = {};
+    for (const model of Object.keys(color_convert_default)) {
+      hashedModelKeys[[...color_convert_default[model].labels].sort().join("")] = model;
+    }
+    var limiters = {};
+    function Color(object, model) {
+      if (!(this instanceof Color)) {
+        return new Color(object, model);
+      }
+      if (model && model in skippedModels) {
+        model = null;
+      }
+      if (model && !(model in color_convert_default)) {
+        throw new Error("Unknown model: " + model);
+      }
+      let i2;
+      let channels;
+      if (object == null) {
+        this.model = "rgb";
+        this.color = [0, 0, 0];
+        this.valpha = 1;
+      } else if (object instanceof Color) {
+        this.model = object.model;
+        this.color = [...object.color];
+        this.valpha = object.valpha;
+      } else if (typeof object === "string") {
+        const result = color_string_default.get(object);
+        if (result === null) {
+          throw new Error("Unable to parse color from string: " + object);
+        }
+        this.model = result.model;
+        channels = color_convert_default[this.model].channels;
+        this.color = result.value.slice(0, channels);
+        this.valpha = typeof result.value[channels] === "number" ? result.value[channels] : 1;
+      } else if (object.length > 0) {
+        this.model = model || "rgb";
+        channels = color_convert_default[this.model].channels;
+        const newArray = Array.prototype.slice.call(object, 0, channels);
+        this.color = zeroArray(newArray, channels);
+        this.valpha = typeof object[channels] === "number" ? object[channels] : 1;
+      } else if (typeof object === "number") {
+        this.model = "rgb";
+        this.color = [
+          object >> 16 & 255,
+          object >> 8 & 255,
+          object & 255
+        ];
+        this.valpha = 1;
+      } else {
+        this.valpha = 1;
+        const keys = Object.keys(object);
+        if ("alpha" in object) {
+          keys.splice(keys.indexOf("alpha"), 1);
+          this.valpha = typeof object.alpha === "number" ? object.alpha : 0;
+        }
+        const hashedKeys = keys.sort().join("");
+        if (!(hashedKeys in hashedModelKeys)) {
+          throw new Error("Unable to parse color from object: " + JSON.stringify(object));
+        }
+        this.model = hashedModelKeys[hashedKeys];
+        const { labels } = color_convert_default[this.model];
+        const color = [];
+        for (i2 = 0; i2 < labels.length; i2++) {
+          color.push(object[labels[i2]]);
+        }
+        this.color = zeroArray(color);
+      }
+      if (limiters[this.model]) {
+        channels = color_convert_default[this.model].channels;
+        for (i2 = 0; i2 < channels; i2++) {
+          const limit = limiters[this.model][i2];
+          if (limit) {
+            this.color[i2] = limit(this.color[i2]);
+          }
+        }
+      }
+      this.valpha = Math.max(0, Math.min(1, this.valpha));
+      if (Object.freeze) {
+        Object.freeze(this);
+      }
+    }
+    Color.prototype = {
+      toString() {
+        return this.string();
+      },
+      toJSON() {
+        return this[this.model]();
+      },
+      string(places) {
+        let self2 = this.model in color_string_default.to ? this : this.rgb();
+        self2 = self2.round(typeof places === "number" ? places : 1);
+        const arguments_ = self2.valpha === 1 ? self2.color : [...self2.color, this.valpha];
+        return color_string_default.to[self2.model](...arguments_);
+      },
+      percentString(places) {
+        const self2 = this.rgb().round(typeof places === "number" ? places : 1);
+        const arguments_ = self2.valpha === 1 ? self2.color : [...self2.color, this.valpha];
+        return color_string_default.to.rgb.percent(...arguments_);
+      },
+      array() {
+        return this.valpha === 1 ? [...this.color] : [...this.color, this.valpha];
+      },
+      object() {
+        const result = {};
+        const { channels } = color_convert_default[this.model];
+        const { labels } = color_convert_default[this.model];
+        for (let i2 = 0; i2 < channels; i2++) {
+          result[labels[i2]] = this.color[i2];
+        }
+        if (this.valpha !== 1) {
+          result.alpha = this.valpha;
+        }
+        return result;
+      },
+      unitArray() {
+        const rgb = this.rgb().color;
+        rgb[0] /= 255;
+        rgb[1] /= 255;
+        rgb[2] /= 255;
+        if (this.valpha !== 1) {
+          rgb.push(this.valpha);
+        }
+        return rgb;
+      },
+      unitObject() {
+        const rgb = this.rgb().object();
+        rgb.r /= 255;
+        rgb.g /= 255;
+        rgb.b /= 255;
+        if (this.valpha !== 1) {
+          rgb.alpha = this.valpha;
+        }
+        return rgb;
+      },
+      round(places) {
+        places = Math.max(places || 0, 0);
+        return new Color([...this.color.map(roundToPlace(places)), this.valpha], this.model);
+      },
+      alpha(value) {
+        if (value !== void 0) {
+          return new Color([...this.color, Math.max(0, Math.min(1, value))], this.model);
+        }
+        return this.valpha;
+      },
+      // Rgb
+      red: getset("rgb", 0, maxfn(255)),
+      green: getset("rgb", 1, maxfn(255)),
+      blue: getset("rgb", 2, maxfn(255)),
+      hue: getset(["hsl", "hsv", "hsl", "hwb", "hcg"], 0, (value) => (value % 360 + 360) % 360),
+      saturationl: getset("hsl", 1, maxfn(100)),
+      lightness: getset("hsl", 2, maxfn(100)),
+      saturationv: getset("hsv", 1, maxfn(100)),
+      value: getset("hsv", 2, maxfn(100)),
+      chroma: getset("hcg", 1, maxfn(100)),
+      gray: getset("hcg", 2, maxfn(100)),
+      white: getset("hwb", 1, maxfn(100)),
+      wblack: getset("hwb", 2, maxfn(100)),
+      cyan: getset("cmyk", 0, maxfn(100)),
+      magenta: getset("cmyk", 1, maxfn(100)),
+      yellow: getset("cmyk", 2, maxfn(100)),
+      black: getset("cmyk", 3, maxfn(100)),
+      x: getset("xyz", 0, maxfn(95.047)),
+      y: getset("xyz", 1, maxfn(100)),
+      z: getset("xyz", 2, maxfn(108.833)),
+      l: getset("lab", 0, maxfn(100)),
+      a: getset("lab", 1),
+      b: getset("lab", 2),
+      keyword(value) {
+        if (value !== void 0) {
+          return new Color(value);
+        }
+        return color_convert_default[this.model].keyword(this.color);
+      },
+      hex(value) {
+        if (value !== void 0) {
+          return new Color(value);
+        }
+        return color_string_default.to.hex(...this.rgb().round().color);
+      },
+      hexa(value) {
+        if (value !== void 0) {
+          return new Color(value);
+        }
+        const rgbArray = this.rgb().round().color;
+        let alphaHex = Math.round(this.valpha * 255).toString(16).toUpperCase();
+        if (alphaHex.length === 1) {
+          alphaHex = "0" + alphaHex;
+        }
+        return color_string_default.to.hex(...rgbArray) + alphaHex;
+      },
+      rgbNumber() {
+        const rgb = this.rgb().color;
+        return (rgb[0] & 255) << 16 | (rgb[1] & 255) << 8 | rgb[2] & 255;
+      },
+      luminosity() {
+        const rgb = this.rgb().color;
+        const lum = [];
+        for (const [i2, element] of rgb.entries()) {
+          const chan = element / 255;
+          lum[i2] = chan <= 0.04045 ? chan / 12.92 : ((chan + 0.055) / 1.055) ** 2.4;
+        }
+        return 0.2126 * lum[0] + 0.7152 * lum[1] + 0.0722 * lum[2];
+      },
+      contrast(color2) {
+        const lum1 = this.luminosity();
+        const lum2 = color2.luminosity();
+        if (lum1 > lum2) {
+          return (lum1 + 0.05) / (lum2 + 0.05);
+        }
+        return (lum2 + 0.05) / (lum1 + 0.05);
+      },
+      level(color2) {
+        const contrastRatio = this.contrast(color2);
+        if (contrastRatio >= 7) {
+          return "AAA";
+        }
+        return contrastRatio >= 4.5 ? "AA" : "";
+      },
+      isDark() {
+        const rgb = this.rgb().color;
+        const yiq = (rgb[0] * 2126 + rgb[1] * 7152 + rgb[2] * 722) / 1e4;
+        return yiq < 128;
+      },
+      isLight() {
+        return !this.isDark();
+      },
+      negate() {
+        const rgb = this.rgb();
+        for (let i2 = 0; i2 < 3; i2++) {
+          rgb.color[i2] = 255 - rgb.color[i2];
+        }
+        return rgb;
+      },
+      lighten(ratio) {
+        const hsl = this.hsl();
+        hsl.color[2] += hsl.color[2] * ratio;
+        return hsl;
+      },
+      darken(ratio) {
+        const hsl = this.hsl();
+        hsl.color[2] -= hsl.color[2] * ratio;
+        return hsl;
+      },
+      saturate(ratio) {
+        const hsl = this.hsl();
+        hsl.color[1] += hsl.color[1] * ratio;
+        return hsl;
+      },
+      desaturate(ratio) {
+        const hsl = this.hsl();
+        hsl.color[1] -= hsl.color[1] * ratio;
+        return hsl;
+      },
+      whiten(ratio) {
+        const hwb = this.hwb();
+        hwb.color[1] += hwb.color[1] * ratio;
+        return hwb;
+      },
+      blacken(ratio) {
+        const hwb = this.hwb();
+        hwb.color[2] += hwb.color[2] * ratio;
+        return hwb;
+      },
+      grayscale() {
+        const rgb = this.rgb().color;
+        const value = rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11;
+        return Color.rgb(value, value, value);
+      },
+      fade(ratio) {
+        return this.alpha(this.valpha - this.valpha * ratio);
+      },
+      opaquer(ratio) {
+        return this.alpha(this.valpha + this.valpha * ratio);
+      },
+      rotate(degrees) {
+        const hsl = this.hsl();
+        let hue = hsl.color[0];
+        hue = (hue + degrees) % 360;
+        hue = hue < 0 ? 360 + hue : hue;
+        hsl.color[0] = hue;
+        return hsl;
+      },
+      mix(mixinColor, weight) {
+        if (!mixinColor || !mixinColor.rgb) {
+          throw new Error('Argument to "mix" was not a Color instance, but rather an instance of ' + typeof mixinColor);
+        }
+        const color1 = mixinColor.rgb();
+        const color2 = this.rgb();
+        const p = weight === void 0 ? 0.5 : weight;
+        const w = 2 * p - 1;
+        const a = color1.alpha() - color2.alpha();
+        const w1 = ((w * a === -1 ? w : (w + a) / (1 + w * a)) + 1) / 2;
+        const w2 = 1 - w1;
+        return Color.rgb(
+          w1 * color1.red() + w2 * color2.red(),
+          w1 * color1.green() + w2 * color2.green(),
+          w1 * color1.blue() + w2 * color2.blue(),
+          color1.alpha() * p + color2.alpha() * (1 - p)
+        );
+      }
+    };
+    for (const model of Object.keys(color_convert_default)) {
+      if (skippedModels.includes(model)) {
+        continue;
+      }
+      const { channels } = color_convert_default[model];
+      Color.prototype[model] = function(...arguments_) {
+        if (this.model === model) {
+          return new Color(this);
+        }
+        if (arguments_.length > 0) {
+          return new Color(arguments_, model);
+        }
+        return new Color([...assertArray(color_convert_default[this.model][model].raw(this.color)), this.valpha], model);
+      };
+      Color[model] = function(...arguments_) {
+        let color = arguments_[0];
+        if (typeof color === "number") {
+          color = zeroArray(arguments_, channels);
+        }
+        return new Color(color, model);
+      };
+    }
+    function roundTo(number, places) {
+      return Number(number.toFixed(places));
+    }
+    function roundToPlace(places) {
+      return function(number) {
+        return roundTo(number, places);
+      };
+    }
+    function getset(model, channel, modifier) {
+      model = Array.isArray(model) ? model : [model];
+      for (const m2 of model) {
+        (limiters[m2] ||= [])[channel] = modifier;
+      }
+      model = model[0];
+      return function(value) {
+        let result;
+        if (value !== void 0) {
+          if (modifier) {
+            value = modifier(value);
+          }
+          result = this[model]();
+          result.color[channel] = value;
+          return result;
+        }
+        result = this[model]().color[channel];
+        if (modifier) {
+          result = modifier(result);
+        }
+        return result;
+      };
+    }
+    function maxfn(max) {
+      return function(v) {
+        return Math.max(0, Math.min(max, v));
+      };
+    }
+    function assertArray(value) {
+      return Array.isArray(value) ? value : [value];
+    }
+    function zeroArray(array, length) {
+      for (let i2 = 0; i2 < length; i2++) {
+        if (typeof array[i2] !== "number") {
+          array[i2] = 0;
+        }
+      }
+      return array;
+    }
+    var index_default = Color;
+  }
+});
+
+// node_modules/@img/colour/index.cjs
+var require_colour = __commonJS({
+  "node_modules/@img/colour/index.cjs"(exports2, module2) {
+    module2.exports = require_color().default;
+  }
+});
+
+// node_modules/sharp/lib/colour.js
+var require_colour2 = __commonJS({
+  "node_modules/sharp/lib/colour.js"(exports2, module2) {
+    var color = require_colour();
+    var is4 = require_is();
+    var colourspace = {
+      multiband: "multiband",
+      "b-w": "b-w",
+      bw: "b-w",
+      cmyk: "cmyk",
+      srgb: "srgb"
+    };
+    function tint(tint2) {
+      this._setBackgroundColourOption("tint", tint2);
+      return this;
+    }
+    function greyscale(greyscale2) {
+      this.options.greyscale = is4.bool(greyscale2) ? greyscale2 : true;
+      return this;
+    }
+    function grayscale(grayscale2) {
+      return this.greyscale(grayscale2);
+    }
+    function pipelineColourspace(colourspace2) {
+      if (!is4.string(colourspace2)) {
+        throw is4.invalidParameterError("colourspace", "string", colourspace2);
+      }
+      this.options.colourspacePipeline = colourspace2;
+      return this;
+    }
+    function pipelineColorspace(colorspace) {
+      return this.pipelineColourspace(colorspace);
+    }
+    function toColourspace(colourspace2) {
+      if (!is4.string(colourspace2)) {
+        throw is4.invalidParameterError("colourspace", "string", colourspace2);
+      }
+      this.options.colourspace = colourspace2;
+      return this;
+    }
+    function toColorspace(colorspace) {
+      return this.toColourspace(colorspace);
+    }
+    function _getBackgroundColourOption(value) {
+      if (is4.object(value) || is4.string(value) && value.length >= 3 && value.length <= 200) {
+        const colour = color(value);
+        return [
+          colour.red(),
+          colour.green(),
+          colour.blue(),
+          Math.round(colour.alpha() * 255)
+        ];
+      } else {
+        throw is4.invalidParameterError("background", "object or string", value);
+      }
+    }
+    function _setBackgroundColourOption(key, value) {
+      if (is4.defined(value)) {
+        this.options[key] = _getBackgroundColourOption(value);
+      }
+    }
+    module2.exports = (Sharp) => {
+      Object.assign(Sharp.prototype, {
+        // Public
+        tint,
+        greyscale,
+        grayscale,
+        pipelineColourspace,
+        pipelineColorspace,
+        toColourspace,
+        toColorspace,
+        // Private
+        _getBackgroundColourOption,
+        _setBackgroundColourOption
+      });
+      Sharp.colourspace = colourspace;
+      Sharp.colorspace = colourspace;
+    };
+  }
+});
+
+// node_modules/sharp/lib/channel.js
+var require_channel = __commonJS({
+  "node_modules/sharp/lib/channel.js"(exports2, module2) {
+    var is4 = require_is();
+    var bool = {
+      and: "and",
+      or: "or",
+      eor: "eor"
+    };
+    function removeAlpha() {
+      this.options.removeAlpha = true;
+      return this;
+    }
+    function ensureAlpha(alpha) {
+      if (is4.defined(alpha)) {
+        if (is4.number(alpha) && is4.inRange(alpha, 0, 1)) {
+          this.options.ensureAlpha = alpha;
+        } else {
+          throw is4.invalidParameterError("alpha", "number between 0 and 1", alpha);
+        }
+      } else {
+        this.options.ensureAlpha = 1;
+      }
+      return this;
+    }
+    function extractChannel(channel) {
+      const channelMap = { red: 0, green: 1, blue: 2, alpha: 3 };
+      if (Object.keys(channelMap).includes(channel)) {
+        channel = channelMap[channel];
+      }
+      if (is4.integer(channel) && is4.inRange(channel, 0, 4)) {
+        this.options.extractChannel = channel;
+      } else {
+        throw is4.invalidParameterError("channel", "integer or one of: red, green, blue, alpha", channel);
+      }
+      return this;
+    }
+    function joinChannel(images, options) {
+      if (Array.isArray(images)) {
+        images.forEach(function(image) {
+          this.options.joinChannelIn.push(this._createInputDescriptor(image, options));
+        }, this);
+      } else {
+        this.options.joinChannelIn.push(this._createInputDescriptor(images, options));
+      }
+      return this;
+    }
+    function bandbool(boolOp) {
+      if (is4.string(boolOp) && is4.inArray(boolOp, ["and", "or", "eor"])) {
+        this.options.bandBoolOp = boolOp;
+      } else {
+        throw is4.invalidParameterError("boolOp", "one of: and, or, eor", boolOp);
+      }
+      return this;
+    }
+    module2.exports = (Sharp) => {
+      Object.assign(Sharp.prototype, {
+        // Public instance functions
+        removeAlpha,
+        ensureAlpha,
+        extractChannel,
+        joinChannel,
+        bandbool
+      });
+      Sharp.bool = bool;
+    };
+  }
+});
+
+// node_modules/sharp/lib/output.js
+var require_output = __commonJS({
+  "node_modules/sharp/lib/output.js"(exports2, module2) {
+    var path11 = require("node:path");
+    var is4 = require_is();
+    var sharp2 = require_sharp();
+    var formats = /* @__PURE__ */ new Map([
+      ["heic", "heif"],
+      ["heif", "heif"],
+      ["avif", "avif"],
+      ["jpeg", "jpeg"],
+      ["jpg", "jpeg"],
+      ["jpe", "jpeg"],
+      ["tile", "tile"],
+      ["dz", "tile"],
+      ["png", "png"],
+      ["raw", "raw"],
+      ["tiff", "tiff"],
+      ["tif", "tiff"],
+      ["webp", "webp"],
+      ["gif", "gif"],
+      ["jp2", "jp2"],
+      ["jpx", "jp2"],
+      ["j2k", "jp2"],
+      ["j2c", "jp2"],
+      ["jxl", "jxl"]
+    ]);
+    var jp2Regex = /\.(jp[2x]|j2[kc])$/i;
+    var errJp2Save = () => new Error("JP2 output requires libvips with support for OpenJPEG");
+    var bitdepthFromColourCount = (colours) => 1 << 31 - Math.clz32(Math.ceil(Math.log2(colours)));
+    function toFile2(fileOut, callback) {
+      let err;
+      if (!is4.string(fileOut)) {
+        err = new Error("Missing output file path");
+      } else if (is4.string(this.options.input.file) && path11.resolve(this.options.input.file) === path11.resolve(fileOut)) {
+        err = new Error("Cannot use same file for input and output");
+      } else if (jp2Regex.test(path11.extname(fileOut)) && !this.constructor.format.jp2k.output.file) {
+        err = errJp2Save();
+      }
+      if (err) {
+        if (is4.fn(callback)) {
+          callback(err);
+        } else {
+          return Promise.reject(err);
+        }
+      } else {
+        this.options.fileOut = fileOut;
+        const stack = Error();
+        return this._pipeline(callback, stack);
+      }
+      return this;
+    }
+    function toBuffer(options, callback) {
+      if (is4.object(options)) {
+        this._setBooleanOption("resolveWithObject", options.resolveWithObject);
+      } else if (this.options.resolveWithObject) {
+        this.options.resolveWithObject = false;
+      }
+      this.options.fileOut = "";
+      const stack = Error();
+      return this._pipeline(is4.fn(options) ? options : callback, stack);
+    }
+    function keepExif() {
+      this.options.keepMetadata |= 1;
+      return this;
+    }
+    function withExif(exif) {
+      if (is4.object(exif)) {
+        for (const [ifd, entries] of Object.entries(exif)) {
+          if (is4.object(entries)) {
+            for (const [k, v] of Object.entries(entries)) {
+              if (is4.string(v)) {
+                this.options.withExif[`exif-${ifd.toLowerCase()}-${k}`] = v;
+              } else {
+                throw is4.invalidParameterError(`${ifd}.${k}`, "string", v);
+              }
+            }
+          } else {
+            throw is4.invalidParameterError(ifd, "object", entries);
+          }
+        }
+      } else {
+        throw is4.invalidParameterError("exif", "object", exif);
+      }
+      this.options.withExifMerge = false;
+      return this.keepExif();
+    }
+    function withExifMerge(exif) {
+      this.withExif(exif);
+      this.options.withExifMerge = true;
+      return this;
+    }
+    function keepIccProfile() {
+      this.options.keepMetadata |= 8;
+      return this;
+    }
+    function withIccProfile(icc, options) {
+      if (is4.string(icc)) {
+        this.options.withIccProfile = icc;
+      } else {
+        throw is4.invalidParameterError("icc", "string", icc);
+      }
+      this.keepIccProfile();
+      if (is4.object(options)) {
+        if (is4.defined(options.attach)) {
+          if (is4.bool(options.attach)) {
+            if (!options.attach) {
+              this.options.keepMetadata &= ~8;
+            }
+          } else {
+            throw is4.invalidParameterError("attach", "boolean", options.attach);
+          }
+        }
+      }
+      return this;
+    }
+    function keepXmp() {
+      this.options.keepMetadata |= 2;
+      return this;
+    }
+    function withXmp(xmp) {
+      if (is4.string(xmp) && xmp.length > 0) {
+        this.options.withXmp = xmp;
+        this.options.keepMetadata |= 2;
+      } else {
+        throw is4.invalidParameterError("xmp", "non-empty string", xmp);
+      }
+      return this;
+    }
+    function keepMetadata() {
+      this.options.keepMetadata = 31;
+      return this;
+    }
+    function withMetadata(options) {
+      this.keepMetadata();
+      this.withIccProfile("srgb");
+      if (is4.object(options)) {
+        if (is4.defined(options.orientation)) {
+          if (is4.integer(options.orientation) && is4.inRange(options.orientation, 1, 8)) {
+            this.options.withMetadataOrientation = options.orientation;
+          } else {
+            throw is4.invalidParameterError("orientation", "integer between 1 and 8", options.orientation);
+          }
+        }
+        if (is4.defined(options.density)) {
+          if (is4.number(options.density) && options.density > 0) {
+            this.options.withMetadataDensity = options.density;
+          } else {
+            throw is4.invalidParameterError("density", "positive number", options.density);
+          }
+        }
+        if (is4.defined(options.icc)) {
+          this.withIccProfile(options.icc);
+        }
+        if (is4.defined(options.exif)) {
+          this.withExifMerge(options.exif);
+        }
+      }
+      return this;
+    }
+    function toFormat(format, options) {
+      const actualFormat = formats.get((is4.object(format) && is4.string(format.id) ? format.id : format).toLowerCase());
+      if (!actualFormat) {
+        throw is4.invalidParameterError("format", `one of: ${[...formats.keys()].join(", ")}`, format);
+      }
+      return this[actualFormat](options);
+    }
+    function jpeg(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.quality)) {
+          if (is4.integer(options.quality) && is4.inRange(options.quality, 1, 100)) {
+            this.options.jpegQuality = options.quality;
+          } else {
+            throw is4.invalidParameterError("quality", "integer between 1 and 100", options.quality);
+          }
+        }
+        if (is4.defined(options.progressive)) {
+          this._setBooleanOption("jpegProgressive", options.progressive);
+        }
+        if (is4.defined(options.chromaSubsampling)) {
+          if (is4.string(options.chromaSubsampling) && is4.inArray(options.chromaSubsampling, ["4:2:0", "4:4:4"])) {
+            this.options.jpegChromaSubsampling = options.chromaSubsampling;
+          } else {
+            throw is4.invalidParameterError("chromaSubsampling", "one of: 4:2:0, 4:4:4", options.chromaSubsampling);
+          }
+        }
+        const optimiseCoding = is4.bool(options.optimizeCoding) ? options.optimizeCoding : options.optimiseCoding;
+        if (is4.defined(optimiseCoding)) {
+          this._setBooleanOption("jpegOptimiseCoding", optimiseCoding);
+        }
+        if (is4.defined(options.mozjpeg)) {
+          if (is4.bool(options.mozjpeg)) {
+            if (options.mozjpeg) {
+              this.options.jpegTrellisQuantisation = true;
+              this.options.jpegOvershootDeringing = true;
+              this.options.jpegOptimiseScans = true;
+              this.options.jpegProgressive = true;
+              this.options.jpegQuantisationTable = 3;
+            }
+          } else {
+            throw is4.invalidParameterError("mozjpeg", "boolean", options.mozjpeg);
+          }
+        }
+        const trellisQuantisation = is4.bool(options.trellisQuantization) ? options.trellisQuantization : options.trellisQuantisation;
+        if (is4.defined(trellisQuantisation)) {
+          this._setBooleanOption("jpegTrellisQuantisation", trellisQuantisation);
+        }
+        if (is4.defined(options.overshootDeringing)) {
+          this._setBooleanOption("jpegOvershootDeringing", options.overshootDeringing);
+        }
+        const optimiseScans = is4.bool(options.optimizeScans) ? options.optimizeScans : options.optimiseScans;
+        if (is4.defined(optimiseScans)) {
+          this._setBooleanOption("jpegOptimiseScans", optimiseScans);
+          if (optimiseScans) {
+            this.options.jpegProgressive = true;
+          }
+        }
+        const quantisationTable = is4.number(options.quantizationTable) ? options.quantizationTable : options.quantisationTable;
+        if (is4.defined(quantisationTable)) {
+          if (is4.integer(quantisationTable) && is4.inRange(quantisationTable, 0, 8)) {
+            this.options.jpegQuantisationTable = quantisationTable;
+          } else {
+            throw is4.invalidParameterError("quantisationTable", "integer between 0 and 8", quantisationTable);
+          }
+        }
+      }
+      return this._updateFormatOut("jpeg", options);
+    }
+    function png(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.progressive)) {
+          this._setBooleanOption("pngProgressive", options.progressive);
+        }
+        if (is4.defined(options.compressionLevel)) {
+          if (is4.integer(options.compressionLevel) && is4.inRange(options.compressionLevel, 0, 9)) {
+            this.options.pngCompressionLevel = options.compressionLevel;
+          } else {
+            throw is4.invalidParameterError("compressionLevel", "integer between 0 and 9", options.compressionLevel);
+          }
+        }
+        if (is4.defined(options.adaptiveFiltering)) {
+          this._setBooleanOption("pngAdaptiveFiltering", options.adaptiveFiltering);
+        }
+        const colours = options.colours || options.colors;
+        if (is4.defined(colours)) {
+          if (is4.integer(colours) && is4.inRange(colours, 2, 256)) {
+            this.options.pngBitdepth = bitdepthFromColourCount(colours);
+          } else {
+            throw is4.invalidParameterError("colours", "integer between 2 and 256", colours);
+          }
+        }
+        if (is4.defined(options.palette)) {
+          this._setBooleanOption("pngPalette", options.palette);
+        } else if ([options.quality, options.effort, options.colours, options.colors, options.dither].some(is4.defined)) {
+          this._setBooleanOption("pngPalette", true);
+        }
+        if (this.options.pngPalette) {
+          if (is4.defined(options.quality)) {
+            if (is4.integer(options.quality) && is4.inRange(options.quality, 0, 100)) {
+              this.options.pngQuality = options.quality;
+            } else {
+              throw is4.invalidParameterError("quality", "integer between 0 and 100", options.quality);
+            }
+          }
+          if (is4.defined(options.effort)) {
+            if (is4.integer(options.effort) && is4.inRange(options.effort, 1, 10)) {
+              this.options.pngEffort = options.effort;
+            } else {
+              throw is4.invalidParameterError("effort", "integer between 1 and 10", options.effort);
+            }
+          }
+          if (is4.defined(options.dither)) {
+            if (is4.number(options.dither) && is4.inRange(options.dither, 0, 1)) {
+              this.options.pngDither = options.dither;
+            } else {
+              throw is4.invalidParameterError("dither", "number between 0.0 and 1.0", options.dither);
+            }
+          }
+        }
+      }
+      return this._updateFormatOut("png", options);
+    }
+    function webp(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.quality)) {
+          if (is4.integer(options.quality) && is4.inRange(options.quality, 1, 100)) {
+            this.options.webpQuality = options.quality;
+          } else {
+            throw is4.invalidParameterError("quality", "integer between 1 and 100", options.quality);
+          }
+        }
+        if (is4.defined(options.alphaQuality)) {
+          if (is4.integer(options.alphaQuality) && is4.inRange(options.alphaQuality, 0, 100)) {
+            this.options.webpAlphaQuality = options.alphaQuality;
+          } else {
+            throw is4.invalidParameterError("alphaQuality", "integer between 0 and 100", options.alphaQuality);
+          }
+        }
+        if (is4.defined(options.lossless)) {
+          this._setBooleanOption("webpLossless", options.lossless);
+        }
+        if (is4.defined(options.nearLossless)) {
+          this._setBooleanOption("webpNearLossless", options.nearLossless);
+        }
+        if (is4.defined(options.smartSubsample)) {
+          this._setBooleanOption("webpSmartSubsample", options.smartSubsample);
+        }
+        if (is4.defined(options.smartDeblock)) {
+          this._setBooleanOption("webpSmartDeblock", options.smartDeblock);
+        }
+        if (is4.defined(options.preset)) {
+          if (is4.string(options.preset) && is4.inArray(options.preset, ["default", "photo", "picture", "drawing", "icon", "text"])) {
+            this.options.webpPreset = options.preset;
+          } else {
+            throw is4.invalidParameterError("preset", "one of: default, photo, picture, drawing, icon, text", options.preset);
+          }
+        }
+        if (is4.defined(options.effort)) {
+          if (is4.integer(options.effort) && is4.inRange(options.effort, 0, 6)) {
+            this.options.webpEffort = options.effort;
+          } else {
+            throw is4.invalidParameterError("effort", "integer between 0 and 6", options.effort);
+          }
+        }
+        if (is4.defined(options.minSize)) {
+          this._setBooleanOption("webpMinSize", options.minSize);
+        }
+        if (is4.defined(options.mixed)) {
+          this._setBooleanOption("webpMixed", options.mixed);
+        }
+      }
+      trySetAnimationOptions(options, this.options);
+      return this._updateFormatOut("webp", options);
+    }
+    function gif(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.reuse)) {
+          this._setBooleanOption("gifReuse", options.reuse);
+        }
+        if (is4.defined(options.progressive)) {
+          this._setBooleanOption("gifProgressive", options.progressive);
+        }
+        const colours = options.colours || options.colors;
+        if (is4.defined(colours)) {
+          if (is4.integer(colours) && is4.inRange(colours, 2, 256)) {
+            this.options.gifBitdepth = bitdepthFromColourCount(colours);
+          } else {
+            throw is4.invalidParameterError("colours", "integer between 2 and 256", colours);
+          }
+        }
+        if (is4.defined(options.effort)) {
+          if (is4.number(options.effort) && is4.inRange(options.effort, 1, 10)) {
+            this.options.gifEffort = options.effort;
+          } else {
+            throw is4.invalidParameterError("effort", "integer between 1 and 10", options.effort);
+          }
+        }
+        if (is4.defined(options.dither)) {
+          if (is4.number(options.dither) && is4.inRange(options.dither, 0, 1)) {
+            this.options.gifDither = options.dither;
+          } else {
+            throw is4.invalidParameterError("dither", "number between 0.0 and 1.0", options.dither);
+          }
+        }
+        if (is4.defined(options.interFrameMaxError)) {
+          if (is4.number(options.interFrameMaxError) && is4.inRange(options.interFrameMaxError, 0, 32)) {
+            this.options.gifInterFrameMaxError = options.interFrameMaxError;
+          } else {
+            throw is4.invalidParameterError("interFrameMaxError", "number between 0.0 and 32.0", options.interFrameMaxError);
+          }
+        }
+        if (is4.defined(options.interPaletteMaxError)) {
+          if (is4.number(options.interPaletteMaxError) && is4.inRange(options.interPaletteMaxError, 0, 256)) {
+            this.options.gifInterPaletteMaxError = options.interPaletteMaxError;
+          } else {
+            throw is4.invalidParameterError("interPaletteMaxError", "number between 0.0 and 256.0", options.interPaletteMaxError);
+          }
+        }
+        if (is4.defined(options.keepDuplicateFrames)) {
+          if (is4.bool(options.keepDuplicateFrames)) {
+            this._setBooleanOption("gifKeepDuplicateFrames", options.keepDuplicateFrames);
+          } else {
+            throw is4.invalidParameterError("keepDuplicateFrames", "boolean", options.keepDuplicateFrames);
+          }
+        }
+      }
+      trySetAnimationOptions(options, this.options);
+      return this._updateFormatOut("gif", options);
+    }
+    function jp2(options) {
+      if (!this.constructor.format.jp2k.output.buffer) {
+        throw errJp2Save();
+      }
+      if (is4.object(options)) {
+        if (is4.defined(options.quality)) {
+          if (is4.integer(options.quality) && is4.inRange(options.quality, 1, 100)) {
+            this.options.jp2Quality = options.quality;
+          } else {
+            throw is4.invalidParameterError("quality", "integer between 1 and 100", options.quality);
+          }
+        }
+        if (is4.defined(options.lossless)) {
+          if (is4.bool(options.lossless)) {
+            this.options.jp2Lossless = options.lossless;
+          } else {
+            throw is4.invalidParameterError("lossless", "boolean", options.lossless);
+          }
+        }
+        if (is4.defined(options.tileWidth)) {
+          if (is4.integer(options.tileWidth) && is4.inRange(options.tileWidth, 1, 32768)) {
+            this.options.jp2TileWidth = options.tileWidth;
+          } else {
+            throw is4.invalidParameterError("tileWidth", "integer between 1 and 32768", options.tileWidth);
+          }
+        }
+        if (is4.defined(options.tileHeight)) {
+          if (is4.integer(options.tileHeight) && is4.inRange(options.tileHeight, 1, 32768)) {
+            this.options.jp2TileHeight = options.tileHeight;
+          } else {
+            throw is4.invalidParameterError("tileHeight", "integer between 1 and 32768", options.tileHeight);
+          }
+        }
+        if (is4.defined(options.chromaSubsampling)) {
+          if (is4.string(options.chromaSubsampling) && is4.inArray(options.chromaSubsampling, ["4:2:0", "4:4:4"])) {
+            this.options.jp2ChromaSubsampling = options.chromaSubsampling;
+          } else {
+            throw is4.invalidParameterError("chromaSubsampling", "one of: 4:2:0, 4:4:4", options.chromaSubsampling);
+          }
+        }
+      }
+      return this._updateFormatOut("jp2", options);
+    }
+    function trySetAnimationOptions(source, target) {
+      if (is4.object(source) && is4.defined(source.loop)) {
+        if (is4.integer(source.loop) && is4.inRange(source.loop, 0, 65535)) {
+          target.loop = source.loop;
+        } else {
+          throw is4.invalidParameterError("loop", "integer between 0 and 65535", source.loop);
+        }
+      }
+      if (is4.object(source) && is4.defined(source.delay)) {
+        if (is4.integer(source.delay) && is4.inRange(source.delay, 0, 65535)) {
+          target.delay = [source.delay];
+        } else if (Array.isArray(source.delay) && source.delay.every(is4.integer) && source.delay.every((v) => is4.inRange(v, 0, 65535))) {
+          target.delay = source.delay;
+        } else {
+          throw is4.invalidParameterError("delay", "integer or an array of integers between 0 and 65535", source.delay);
+        }
+      }
+    }
+    function tiff(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.quality)) {
+          if (is4.integer(options.quality) && is4.inRange(options.quality, 1, 100)) {
+            this.options.tiffQuality = options.quality;
+          } else {
+            throw is4.invalidParameterError("quality", "integer between 1 and 100", options.quality);
+          }
+        }
+        if (is4.defined(options.bitdepth)) {
+          if (is4.integer(options.bitdepth) && is4.inArray(options.bitdepth, [1, 2, 4, 8])) {
+            this.options.tiffBitdepth = options.bitdepth;
+          } else {
+            throw is4.invalidParameterError("bitdepth", "1, 2, 4 or 8", options.bitdepth);
+          }
+        }
+        if (is4.defined(options.tile)) {
+          this._setBooleanOption("tiffTile", options.tile);
+        }
+        if (is4.defined(options.tileWidth)) {
+          if (is4.integer(options.tileWidth) && options.tileWidth > 0) {
+            this.options.tiffTileWidth = options.tileWidth;
+          } else {
+            throw is4.invalidParameterError("tileWidth", "integer greater than zero", options.tileWidth);
+          }
+        }
+        if (is4.defined(options.tileHeight)) {
+          if (is4.integer(options.tileHeight) && options.tileHeight > 0) {
+            this.options.tiffTileHeight = options.tileHeight;
+          } else {
+            throw is4.invalidParameterError("tileHeight", "integer greater than zero", options.tileHeight);
+          }
+        }
+        if (is4.defined(options.miniswhite)) {
+          this._setBooleanOption("tiffMiniswhite", options.miniswhite);
+        }
+        if (is4.defined(options.pyramid)) {
+          this._setBooleanOption("tiffPyramid", options.pyramid);
+        }
+        if (is4.defined(options.xres)) {
+          if (is4.number(options.xres) && options.xres > 0) {
+            this.options.tiffXres = options.xres;
+          } else {
+            throw is4.invalidParameterError("xres", "number greater than zero", options.xres);
+          }
+        }
+        if (is4.defined(options.yres)) {
+          if (is4.number(options.yres) && options.yres > 0) {
+            this.options.tiffYres = options.yres;
+          } else {
+            throw is4.invalidParameterError("yres", "number greater than zero", options.yres);
+          }
+        }
+        if (is4.defined(options.compression)) {
+          if (is4.string(options.compression) && is4.inArray(options.compression, ["none", "jpeg", "deflate", "packbits", "ccittfax4", "lzw", "webp", "zstd", "jp2k"])) {
+            this.options.tiffCompression = options.compression;
+          } else {
+            throw is4.invalidParameterError("compression", "one of: none, jpeg, deflate, packbits, ccittfax4, lzw, webp, zstd, jp2k", options.compression);
+          }
+        }
+        if (is4.defined(options.bigtiff)) {
+          this._setBooleanOption("tiffBigtiff", options.bigtiff);
+        }
+        if (is4.defined(options.predictor)) {
+          if (is4.string(options.predictor) && is4.inArray(options.predictor, ["none", "horizontal", "float"])) {
+            this.options.tiffPredictor = options.predictor;
+          } else {
+            throw is4.invalidParameterError("predictor", "one of: none, horizontal, float", options.predictor);
+          }
+        }
+        if (is4.defined(options.resolutionUnit)) {
+          if (is4.string(options.resolutionUnit) && is4.inArray(options.resolutionUnit, ["inch", "cm"])) {
+            this.options.tiffResolutionUnit = options.resolutionUnit;
+          } else {
+            throw is4.invalidParameterError("resolutionUnit", "one of: inch, cm", options.resolutionUnit);
+          }
+        }
+      }
+      return this._updateFormatOut("tiff", options);
+    }
+    function avif(options) {
+      return this.heif({ ...options, compression: "av1" });
+    }
+    function heif(options) {
+      if (is4.object(options)) {
+        if (is4.string(options.compression) && is4.inArray(options.compression, ["av1", "hevc"])) {
+          this.options.heifCompression = options.compression;
+        } else {
+          throw is4.invalidParameterError("compression", "one of: av1, hevc", options.compression);
+        }
+        if (is4.defined(options.quality)) {
+          if (is4.integer(options.quality) && is4.inRange(options.quality, 1, 100)) {
+            this.options.heifQuality = options.quality;
+          } else {
+            throw is4.invalidParameterError("quality", "integer between 1 and 100", options.quality);
+          }
+        }
+        if (is4.defined(options.lossless)) {
+          if (is4.bool(options.lossless)) {
+            this.options.heifLossless = options.lossless;
+          } else {
+            throw is4.invalidParameterError("lossless", "boolean", options.lossless);
+          }
+        }
+        if (is4.defined(options.effort)) {
+          if (is4.integer(options.effort) && is4.inRange(options.effort, 0, 9)) {
+            this.options.heifEffort = options.effort;
+          } else {
+            throw is4.invalidParameterError("effort", "integer between 0 and 9", options.effort);
+          }
+        }
+        if (is4.defined(options.chromaSubsampling)) {
+          if (is4.string(options.chromaSubsampling) && is4.inArray(options.chromaSubsampling, ["4:2:0", "4:4:4"])) {
+            this.options.heifChromaSubsampling = options.chromaSubsampling;
+          } else {
+            throw is4.invalidParameterError("chromaSubsampling", "one of: 4:2:0, 4:4:4", options.chromaSubsampling);
+          }
+        }
+        if (is4.defined(options.bitdepth)) {
+          if (is4.integer(options.bitdepth) && is4.inArray(options.bitdepth, [8, 10, 12])) {
+            if (options.bitdepth !== 8 && this.constructor.versions.heif) {
+              throw is4.invalidParameterError("bitdepth when using prebuilt binaries", 8, options.bitdepth);
+            }
+            this.options.heifBitdepth = options.bitdepth;
+          } else {
+            throw is4.invalidParameterError("bitdepth", "8, 10 or 12", options.bitdepth);
+          }
+        }
+      } else {
+        throw is4.invalidParameterError("options", "Object", options);
+      }
+      return this._updateFormatOut("heif", options);
+    }
+    function jxl(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.quality)) {
+          if (is4.integer(options.quality) && is4.inRange(options.quality, 1, 100)) {
+            this.options.jxlDistance = options.quality >= 30 ? 0.1 + (100 - options.quality) * 0.09 : 53 / 3e3 * options.quality * options.quality - 23 / 20 * options.quality + 25;
+          } else {
+            throw is4.invalidParameterError("quality", "integer between 1 and 100", options.quality);
+          }
+        } else if (is4.defined(options.distance)) {
+          if (is4.number(options.distance) && is4.inRange(options.distance, 0, 15)) {
+            this.options.jxlDistance = options.distance;
+          } else {
+            throw is4.invalidParameterError("distance", "number between 0.0 and 15.0", options.distance);
+          }
+        }
+        if (is4.defined(options.decodingTier)) {
+          if (is4.integer(options.decodingTier) && is4.inRange(options.decodingTier, 0, 4)) {
+            this.options.jxlDecodingTier = options.decodingTier;
+          } else {
+            throw is4.invalidParameterError("decodingTier", "integer between 0 and 4", options.decodingTier);
+          }
+        }
+        if (is4.defined(options.lossless)) {
+          if (is4.bool(options.lossless)) {
+            this.options.jxlLossless = options.lossless;
+          } else {
+            throw is4.invalidParameterError("lossless", "boolean", options.lossless);
+          }
+        }
+        if (is4.defined(options.effort)) {
+          if (is4.integer(options.effort) && is4.inRange(options.effort, 1, 9)) {
+            this.options.jxlEffort = options.effort;
+          } else {
+            throw is4.invalidParameterError("effort", "integer between 1 and 9", options.effort);
+          }
+        }
+      }
+      trySetAnimationOptions(options, this.options);
+      return this._updateFormatOut("jxl", options);
+    }
+    function raw(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.depth)) {
+          if (is4.string(options.depth) && is4.inArray(
+            options.depth,
+            ["char", "uchar", "short", "ushort", "int", "uint", "float", "complex", "double", "dpcomplex"]
+          )) {
+            this.options.rawDepth = options.depth;
+          } else {
+            throw is4.invalidParameterError("depth", "one of: char, uchar, short, ushort, int, uint, float, complex, double, dpcomplex", options.depth);
+          }
+        }
+      }
+      return this._updateFormatOut("raw");
+    }
+    function tile(options) {
+      if (is4.object(options)) {
+        if (is4.defined(options.size)) {
+          if (is4.integer(options.size) && is4.inRange(options.size, 1, 8192)) {
+            this.options.tileSize = options.size;
+          } else {
+            throw is4.invalidParameterError("size", "integer between 1 and 8192", options.size);
+          }
+        }
+        if (is4.defined(options.overlap)) {
+          if (is4.integer(options.overlap) && is4.inRange(options.overlap, 0, 8192)) {
+            if (options.overlap > this.options.tileSize) {
+              throw is4.invalidParameterError("overlap", `<= size (${this.options.tileSize})`, options.overlap);
+            }
+            this.options.tileOverlap = options.overlap;
+          } else {
+            throw is4.invalidParameterError("overlap", "integer between 0 and 8192", options.overlap);
+          }
+        }
+        if (is4.defined(options.container)) {
+          if (is4.string(options.container) && is4.inArray(options.container, ["fs", "zip"])) {
+            this.options.tileContainer = options.container;
+          } else {
+            throw is4.invalidParameterError("container", "one of: fs, zip", options.container);
+          }
+        }
+        if (is4.defined(options.layout)) {
+          if (is4.string(options.layout) && is4.inArray(options.layout, ["dz", "google", "iiif", "iiif3", "zoomify"])) {
+            this.options.tileLayout = options.layout;
+          } else {
+            throw is4.invalidParameterError("layout", "one of: dz, google, iiif, iiif3, zoomify", options.layout);
+          }
+        }
+        if (is4.defined(options.angle)) {
+          if (is4.integer(options.angle) && !(options.angle % 90)) {
+            this.options.tileAngle = options.angle;
+          } else {
+            throw is4.invalidParameterError("angle", "positive/negative multiple of 90", options.angle);
+          }
+        }
+        this._setBackgroundColourOption("tileBackground", options.background);
+        if (is4.defined(options.depth)) {
+          if (is4.string(options.depth) && is4.inArray(options.depth, ["onepixel", "onetile", "one"])) {
+            this.options.tileDepth = options.depth;
+          } else {
+            throw is4.invalidParameterError("depth", "one of: onepixel, onetile, one", options.depth);
+          }
+        }
+        if (is4.defined(options.skipBlanks)) {
+          if (is4.integer(options.skipBlanks) && is4.inRange(options.skipBlanks, -1, 65535)) {
+            this.options.tileSkipBlanks = options.skipBlanks;
+          } else {
+            throw is4.invalidParameterError("skipBlanks", "integer between -1 and 255/65535", options.skipBlanks);
+          }
+        } else if (is4.defined(options.layout) && options.layout === "google") {
+          this.options.tileSkipBlanks = 5;
+        }
+        const centre = is4.bool(options.center) ? options.center : options.centre;
+        if (is4.defined(centre)) {
+          this._setBooleanOption("tileCentre", centre);
+        }
+        if (is4.defined(options.id)) {
+          if (is4.string(options.id)) {
+            this.options.tileId = options.id;
+          } else {
+            throw is4.invalidParameterError("id", "string", options.id);
+          }
+        }
+        if (is4.defined(options.basename)) {
+          if (is4.string(options.basename)) {
+            this.options.tileBasename = options.basename;
+          } else {
+            throw is4.invalidParameterError("basename", "string", options.basename);
+          }
+        }
+      }
+      if (is4.inArray(this.options.formatOut, ["jpeg", "png", "webp"])) {
+        this.options.tileFormat = this.options.formatOut;
+      } else if (this.options.formatOut !== "input") {
+        throw is4.invalidParameterError("format", "one of: jpeg, png, webp", this.options.formatOut);
+      }
+      return this._updateFormatOut("dz");
+    }
+    function timeout(options) {
+      if (!is4.plainObject(options)) {
+        throw is4.invalidParameterError("options", "object", options);
+      }
+      if (is4.integer(options.seconds) && is4.inRange(options.seconds, 0, 3600)) {
+        this.options.timeoutSeconds = options.seconds;
+      } else {
+        throw is4.invalidParameterError("seconds", "integer between 0 and 3600", options.seconds);
+      }
+      return this;
+    }
+    function _updateFormatOut(formatOut, options) {
+      if (!(is4.object(options) && options.force === false)) {
+        this.options.formatOut = formatOut;
+      }
+      return this;
+    }
+    function _setBooleanOption(key, val2) {
+      if (is4.bool(val2)) {
+        this.options[key] = val2;
+      } else {
+        throw is4.invalidParameterError(key, "boolean", val2);
+      }
+    }
+    function _read() {
+      if (!this.options.streamOut) {
+        this.options.streamOut = true;
+        const stack = Error();
+        this._pipeline(void 0, stack);
+      }
+    }
+    function _pipeline(callback, stack) {
+      if (typeof callback === "function") {
+        if (this._isStreamInput()) {
+          this.on("finish", () => {
+            this._flattenBufferIn();
+            sharp2.pipeline(this.options, (err, data2, info) => {
+              if (err) {
+                callback(is4.nativeError(err, stack));
+              } else {
+                callback(null, data2, info);
+              }
+            });
+          });
+        } else {
+          sharp2.pipeline(this.options, (err, data2, info) => {
+            if (err) {
+              callback(is4.nativeError(err, stack));
+            } else {
+              callback(null, data2, info);
+            }
+          });
+        }
+        return this;
+      } else if (this.options.streamOut) {
+        if (this._isStreamInput()) {
+          this.once("finish", () => {
+            this._flattenBufferIn();
+            sharp2.pipeline(this.options, (err, data2, info) => {
+              if (err) {
+                this.emit("error", is4.nativeError(err, stack));
+              } else {
+                this.emit("info", info);
+                this.push(data2);
+              }
+              this.push(null);
+              this.on("end", () => this.emit("close"));
+            });
+          });
+          if (this.streamInFinished) {
+            this.emit("finish");
+          }
+        } else {
+          sharp2.pipeline(this.options, (err, data2, info) => {
+            if (err) {
+              this.emit("error", is4.nativeError(err, stack));
+            } else {
+              this.emit("info", info);
+              this.push(data2);
+            }
+            this.push(null);
+            this.on("end", () => this.emit("close"));
+          });
+        }
+        return this;
+      } else {
+        if (this._isStreamInput()) {
+          return new Promise((resolve, reject) => {
+            this.once("finish", () => {
+              this._flattenBufferIn();
+              sharp2.pipeline(this.options, (err, data2, info) => {
+                if (err) {
+                  reject(is4.nativeError(err, stack));
+                } else {
+                  if (this.options.resolveWithObject) {
+                    resolve({ data: data2, info });
+                  } else {
+                    resolve(data2);
+                  }
+                }
+              });
+            });
+          });
+        } else {
+          return new Promise((resolve, reject) => {
+            sharp2.pipeline(this.options, (err, data2, info) => {
+              if (err) {
+                reject(is4.nativeError(err, stack));
+              } else {
+                if (this.options.resolveWithObject) {
+                  resolve({ data: data2, info });
+                } else {
+                  resolve(data2);
+                }
+              }
+            });
+          });
+        }
+      }
+    }
+    module2.exports = (Sharp) => {
+      Object.assign(Sharp.prototype, {
+        // Public
+        toFile: toFile2,
+        toBuffer,
+        keepExif,
+        withExif,
+        withExifMerge,
+        keepIccProfile,
+        withIccProfile,
+        keepXmp,
+        withXmp,
+        keepMetadata,
+        withMetadata,
+        toFormat,
+        jpeg,
+        jp2,
+        png,
+        webp,
+        tiff,
+        avif,
+        heif,
+        jxl,
+        gif,
+        raw,
+        tile,
+        timeout,
+        // Private
+        _updateFormatOut,
+        _setBooleanOption,
+        _read,
+        _pipeline
+      });
+    };
+  }
+});
+
+// node_modules/sharp/lib/utility.js
+var require_utility = __commonJS({
+  "node_modules/sharp/lib/utility.js"(exports2, module2) {
+    var events = require("node:events");
+    var detectLibc = require_detect_libc();
+    var is4 = require_is();
+    var { runtimePlatformArch } = require_libvips();
+    var sharp2 = require_sharp();
+    var runtimePlatform = runtimePlatformArch();
+    var libvipsVersion = sharp2.libvipsVersion();
+    var format = sharp2.format();
+    format.heif.output.alias = ["avif", "heic"];
+    format.jpeg.output.alias = ["jpe", "jpg"];
+    format.tiff.output.alias = ["tif"];
+    format.jp2k.output.alias = ["j2c", "j2k", "jp2", "jpx"];
+    var interpolators = {
+      /** [Nearest neighbour interpolation](http://en.wikipedia.org/wiki/Nearest-neighbor_interpolation). Suitable for image enlargement only. */
+      nearest: "nearest",
+      /** [Bilinear interpolation](http://en.wikipedia.org/wiki/Bilinear_interpolation). Faster than bicubic but with less smooth results. */
+      bilinear: "bilinear",
+      /** [Bicubic interpolation](http://en.wikipedia.org/wiki/Bicubic_interpolation) (the default). */
+      bicubic: "bicubic",
+      /** [LBB interpolation](https://github.com/libvips/libvips/blob/master/libvips/resample/lbb.cpp#L100). Prevents some "[acutance](http://en.wikipedia.org/wiki/Acutance)" but typically reduces performance by a factor of 2. */
+      locallyBoundedBicubic: "lbb",
+      /** [Nohalo interpolation](http://eprints.soton.ac.uk/268086/). Prevents acutance but typically reduces performance by a factor of 3. */
+      nohalo: "nohalo",
+      /** [VSQBS interpolation](https://github.com/libvips/libvips/blob/master/libvips/resample/vsqbs.cpp#L48). Prevents "staircasing" when enlarging. */
+      vertexSplitQuadraticBasisSpline: "vsqbs"
+    };
+    var versions = {
+      vips: libvipsVersion.semver
+    };
+    if (!libvipsVersion.isGlobal) {
+      if (!libvipsVersion.isWasm) {
+        try {
+          versions = require(`@img/sharp-${runtimePlatform}/versions`);
+        } catch (_) {
+          try {
+            versions = require(`@img/sharp-libvips-${runtimePlatform}/versions`);
+          } catch (_2) {
+          }
+        }
+      } else {
+        try {
+          versions = require("@img/sharp-wasm32/versions");
+        } catch (_) {
+        }
+      }
+    }
+    versions.sharp = require_package().version;
+    if (versions.heif && format.heif) {
+      format.heif.input.fileSuffix = [".avif"];
+      format.heif.output.alias = ["avif"];
+    }
+    function cache(options) {
+      if (is4.bool(options)) {
+        if (options) {
+          return sharp2.cache(50, 20, 100);
+        } else {
+          return sharp2.cache(0, 0, 0);
+        }
+      } else if (is4.object(options)) {
+        return sharp2.cache(options.memory, options.files, options.items);
+      } else {
+        return sharp2.cache();
+      }
+    }
+    cache(true);
+    function concurrency(concurrency2) {
+      return sharp2.concurrency(is4.integer(concurrency2) ? concurrency2 : null);
+    }
+    if (detectLibc.familySync() === detectLibc.GLIBC && !sharp2._isUsingJemalloc()) {
+      sharp2.concurrency(1);
+    } else if (detectLibc.familySync() === detectLibc.MUSL && sharp2.concurrency() === 1024) {
+      sharp2.concurrency(require("node:os").availableParallelism());
+    }
+    var queue2 = new events.EventEmitter();
+    function counters() {
+      return sharp2.counters();
+    }
+    function simd(simd2) {
+      return sharp2.simd(is4.bool(simd2) ? simd2 : null);
+    }
+    function block(options) {
+      if (is4.object(options)) {
+        if (Array.isArray(options.operation) && options.operation.every(is4.string)) {
+          sharp2.block(options.operation, true);
+        } else {
+          throw is4.invalidParameterError("operation", "Array<string>", options.operation);
+        }
+      } else {
+        throw is4.invalidParameterError("options", "object", options);
+      }
+    }
+    function unblock(options) {
+      if (is4.object(options)) {
+        if (Array.isArray(options.operation) && options.operation.every(is4.string)) {
+          sharp2.block(options.operation, false);
+        } else {
+          throw is4.invalidParameterError("operation", "Array<string>", options.operation);
+        }
+      } else {
+        throw is4.invalidParameterError("options", "object", options);
+      }
+    }
+    module2.exports = (Sharp) => {
+      Sharp.cache = cache;
+      Sharp.concurrency = concurrency;
+      Sharp.counters = counters;
+      Sharp.simd = simd;
+      Sharp.format = format;
+      Sharp.interpolators = interpolators;
+      Sharp.versions = versions;
+      Sharp.queue = queue2;
+      Sharp.block = block;
+      Sharp.unblock = unblock;
+    };
+  }
+});
+
+// node_modules/sharp/lib/index.js
+var require_lib = __commonJS({
+  "node_modules/sharp/lib/index.js"(exports2, module2) {
+    var Sharp = require_constructor();
+    require_input()(Sharp);
+    require_resize()(Sharp);
+    require_composite()(Sharp);
+    require_operation()(Sharp);
+    require_colour2()(Sharp);
+    require_channel()(Sharp);
+    require_output()(Sharp);
+    require_utility()(Sharp);
+    module2.exports = Sharp;
+  }
+});
+
 // node_modules/retry/lib/retry_operation.js
 var require_retry_operation = __commonJS({
   "node_modules/retry/lib/retry_operation.js"(exports2, module2) {
@@ -12868,7 +19412,7 @@ var require_extend = __commonJS({
 });
 
 // node_modules/gaxios/package.json
-var require_package = __commonJS({
+var require_package2 = __commonJS({
   "node_modules/gaxios/package.json"(exports2, module2) {
     module2.exports = {
       name: "gaxios",
@@ -12984,7 +19528,7 @@ var require_package = __commonJS({
 var require_util = __commonJS({
   "node_modules/gaxios/build/cjs/src/util.cjs"(exports2, module2) {
     "use strict";
-    var pkg = require_package();
+    var pkg = require_package2();
     module2.exports = { pkg };
   }
 });
@@ -23054,7 +29598,7 @@ var require_stringify = __commonJS({
 });
 
 // node_modules/json-bigint/lib/parse.js
-var require_parse = __commonJS({
+var require_parse2 = __commonJS({
   "node_modules/json-bigint/lib/parse.js"(exports2, module2) {
     var BigNumber = null;
     var suspectProtoRx = /(?:_|\\u005[Ff])(?:_|\\u005[Ff])(?:p|\\u0070)(?:r|\\u0072)(?:o|\\u006[Ff])(?:t|\\u0074)(?:o|\\u006[Ff])(?:_|\\u005[Ff])(?:_|\\u005[Ff])/;
@@ -23338,7 +29882,7 @@ var require_parse = __commonJS({
 var require_json_bigint = __commonJS({
   "node_modules/json-bigint/index.js"(exports2, module2) {
     var json_stringify = require_stringify().stringify;
-    var json_parse = require_parse();
+    var json_parse = require_parse2();
     module2.exports = function(options) {
       return {
         parse: json_parse(options),
@@ -24254,22 +30798,22 @@ var require_crypto2 = __commonJS({
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.NodeCrypto = void 0;
-    var crypto6 = require("crypto");
+    var crypto7 = require("crypto");
     var NodeCrypto = class {
       async sha256DigestBase64(str) {
-        return crypto6.createHash("sha256").update(str).digest("base64");
+        return crypto7.createHash("sha256").update(str).digest("base64");
       }
       randomBytesBase64(count) {
-        return crypto6.randomBytes(count).toString("base64");
+        return crypto7.randomBytes(count).toString("base64");
       }
       async verify(pubkey, data2, signature) {
-        const verifier = crypto6.createVerify("RSA-SHA256");
+        const verifier = crypto7.createVerify("RSA-SHA256");
         verifier.update(data2);
         verifier.end();
         return verifier.verify(pubkey, signature, "base64");
       }
       async sign(privateKey, data2) {
-        const signer = crypto6.createSign("RSA-SHA256");
+        const signer = crypto7.createSign("RSA-SHA256");
         signer.update(data2);
         signer.end();
         return signer.sign(privateKey, "base64");
@@ -24287,7 +30831,7 @@ var require_crypto2 = __commonJS({
        *   string in hexadecimal encoding.
        */
       async sha256DigestHex(str) {
-        return crypto6.createHash("sha256").update(str).digest("hex");
+        return crypto7.createHash("sha256").update(str).digest("hex");
       }
       /**
        * Computes the HMAC hash of a message using the provided crypto key and the
@@ -24299,7 +30843,7 @@ var require_crypto2 = __commonJS({
        */
       async signWithHmacSha256(key, msg) {
         const cryptoKey = typeof key === "string" ? key : toBuffer(key);
-        return toArrayBuffer(crypto6.createHmac("sha256", cryptoKey).update(msg).digest());
+        return toArrayBuffer(crypto7.createHmac("sha256", cryptoKey).update(msg).digest());
       }
     };
     exports2.NodeCrypto = NodeCrypto;
@@ -24693,7 +31237,7 @@ var require_util2 = __commonJS({
 });
 
 // node_modules/google-auth-library/package.json
-var require_package2 = __commonJS({
+var require_package3 = __commonJS({
   "node_modules/google-auth-library/package.json"(exports2, module2) {
     module2.exports = {
       name: "google-auth-library",
@@ -24796,7 +31340,7 @@ var require_shared2 = __commonJS({
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.USER_AGENT = exports2.PRODUCT_NAME = exports2.pkg = void 0;
-    var pkg = require_package2();
+    var pkg = require_package3();
     exports2.pkg = pkg;
     var PRODUCT_NAME = "google-api-nodejs-client";
     exports2.PRODUCT_NAME = PRODUCT_NAME;
@@ -25214,10 +31758,10 @@ var require_oauth2client = __commonJS({
        * https://github.com/googleapis/google-auth-library-nodejs/blob/main/samples/oauth2-codeVerifier.js
        */
       async generateCodeVerifierAsync() {
-        const crypto6 = (0, crypto_1.createCrypto)();
-        const randomString = crypto6.randomBytesBase64(96);
+        const crypto7 = (0, crypto_1.createCrypto)();
+        const randomString = crypto7.randomBytesBase64(96);
         const codeVerifier = randomString.replace(/\+/g, "~").replace(/=/g, "_").replace(/\//g, "-");
-        const unencodedCodeChallenge = await crypto6.sha256DigestBase64(codeVerifier);
+        const unencodedCodeChallenge = await crypto7.sha256DigestBase64(codeVerifier);
         const codeChallenge = unencodedCodeChallenge.split("=")[0].replace(/\+/g, "-").replace(/\//g, "_");
         return { codeVerifier, codeChallenge };
       }
@@ -25658,7 +32202,7 @@ var require_oauth2client = __commonJS({
        * @return Returns a promise resolving to LoginTicket on verification.
        */
       async verifySignedJwtWithCertsAsync(jwt, certs, requiredAudience, issuers, maxExpiry) {
-        const crypto6 = (0, crypto_1.createCrypto)();
+        const crypto7 = (0, crypto_1.createCrypto)();
         if (!maxExpiry) {
           maxExpiry = _OAuth2Client.DEFAULT_MAX_TOKEN_LIFETIME_SECS_;
         }
@@ -25671,7 +32215,7 @@ var require_oauth2client = __commonJS({
         let envelope;
         let payload;
         try {
-          envelope = JSON.parse(crypto6.decodeBase64StringUtf8(segments[0]));
+          envelope = JSON.parse(crypto7.decodeBase64StringUtf8(segments[0]));
         } catch (err) {
           if (err instanceof Error) {
             err.message = `Can't parse token envelope: ${segments[0]}': ${err.message}`;
@@ -25682,7 +32226,7 @@ var require_oauth2client = __commonJS({
           throw new Error("Can't parse token envelope: " + segments[0]);
         }
         try {
-          payload = JSON.parse(crypto6.decodeBase64StringUtf8(segments[1]));
+          payload = JSON.parse(crypto7.decodeBase64StringUtf8(segments[1]));
         } catch (err) {
           if (err instanceof Error) {
             err.message = `Can't parse token payload '${segments[0]}`;
@@ -25699,7 +32243,7 @@ var require_oauth2client = __commonJS({
         if (envelope.alg === "ES256") {
           signature = formatEcdsa.joseToDer(signature, "ES256").toString("base64");
         }
-        const verified = await crypto6.verify(cert, signed, signature);
+        const verified = await crypto7.verify(cert, signed, signature);
         if (!verified) {
           throw new Error("Invalid token signature: " + jwt);
         }
@@ -26074,14 +32618,14 @@ var require_buffer_equal_constant_time = __commonJS({
 var require_jwa = __commonJS({
   "node_modules/jwa/index.js"(exports2, module2) {
     var Buffer4 = require_safe_buffer().Buffer;
-    var crypto6 = require("crypto");
+    var crypto7 = require("crypto");
     var formatEcdsa = require_ecdsa_sig_formatter();
     var util = require("util");
     var MSG_INVALID_ALGORITHM = '"%s" is not a valid algorithm.\n  Supported algorithms are:\n  "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512" and "none".';
     var MSG_INVALID_SECRET = "secret must be a string or buffer";
     var MSG_INVALID_VERIFIER_KEY = "key must be a string or a buffer";
     var MSG_INVALID_SIGNER_KEY = "key must be a string, a buffer or an object";
-    var supportsKeyObjects = typeof crypto6.createPublicKey === "function";
+    var supportsKeyObjects = typeof crypto7.createPublicKey === "function";
     if (supportsKeyObjects) {
       MSG_INVALID_VERIFIER_KEY += " or a KeyObject";
       MSG_INVALID_SECRET += "or a KeyObject";
@@ -26171,17 +32715,17 @@ var require_jwa = __commonJS({
       return function sign(thing, secret) {
         checkIsSecretKey(secret);
         thing = normalizeInput(thing);
-        var hmac = crypto6.createHmac("sha" + bits, secret);
+        var hmac = crypto7.createHmac("sha" + bits, secret);
         var sig = (hmac.update(thing), hmac.digest("base64"));
         return fromBase64(sig);
       };
     }
     var bufferEqual;
-    var timingSafeEqual = "timingSafeEqual" in crypto6 ? function timingSafeEqual2(a, b) {
+    var timingSafeEqual = "timingSafeEqual" in crypto7 ? function timingSafeEqual2(a, b) {
       if (a.byteLength !== b.byteLength) {
         return false;
       }
-      return crypto6.timingSafeEqual(a, b);
+      return crypto7.timingSafeEqual(a, b);
     } : function timingSafeEqual2(a, b) {
       if (!bufferEqual) {
         bufferEqual = require_buffer_equal_constant_time();
@@ -26198,7 +32742,7 @@ var require_jwa = __commonJS({
       return function sign(thing, privateKey) {
         checkIsPrivateKey(privateKey);
         thing = normalizeInput(thing);
-        var signer = crypto6.createSign("RSA-SHA" + bits);
+        var signer = crypto7.createSign("RSA-SHA" + bits);
         var sig = (signer.update(thing), signer.sign(privateKey, "base64"));
         return fromBase64(sig);
       };
@@ -26208,7 +32752,7 @@ var require_jwa = __commonJS({
         checkIsPublicKey(publicKey);
         thing = normalizeInput(thing);
         signature = toBase64(signature);
-        var verifier = crypto6.createVerify("RSA-SHA" + bits);
+        var verifier = crypto7.createVerify("RSA-SHA" + bits);
         verifier.update(thing);
         return verifier.verify(publicKey, signature, "base64");
       };
@@ -26217,11 +32761,11 @@ var require_jwa = __commonJS({
       return function sign(thing, privateKey) {
         checkIsPrivateKey(privateKey);
         thing = normalizeInput(thing);
-        var signer = crypto6.createSign("RSA-SHA" + bits);
+        var signer = crypto7.createSign("RSA-SHA" + bits);
         var sig = (signer.update(thing), signer.sign({
           key: privateKey,
-          padding: crypto6.constants.RSA_PKCS1_PSS_PADDING,
-          saltLength: crypto6.constants.RSA_PSS_SALTLEN_DIGEST
+          padding: crypto7.constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: crypto7.constants.RSA_PSS_SALTLEN_DIGEST
         }, "base64"));
         return fromBase64(sig);
       };
@@ -26231,12 +32775,12 @@ var require_jwa = __commonJS({
         checkIsPublicKey(publicKey);
         thing = normalizeInput(thing);
         signature = toBase64(signature);
-        var verifier = crypto6.createVerify("RSA-SHA" + bits);
+        var verifier = crypto7.createVerify("RSA-SHA" + bits);
         verifier.update(thing);
         return verifier.verify({
           key: publicKey,
-          padding: crypto6.constants.RSA_PKCS1_PSS_PADDING,
-          saltLength: crypto6.constants.RSA_PSS_SALTLEN_DIGEST
+          padding: crypto7.constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: crypto7.constants.RSA_PSS_SALTLEN_DIGEST
         }, signature, "base64");
       };
     }
@@ -28812,14 +35356,14 @@ var require_awsrequestsigner = __commonJS({
       }
     };
     exports2.AwsRequestSigner = AwsRequestSigner;
-    async function sign(crypto6, key, msg) {
-      return await crypto6.signWithHmacSha256(key, msg);
+    async function sign(crypto7, key, msg) {
+      return await crypto7.signWithHmacSha256(key, msg);
     }
-    async function getSigningKey(crypto6, key, dateStamp, region, serviceName) {
-      const kDate = await sign(crypto6, `AWS4${key}`, dateStamp);
-      const kRegion = await sign(crypto6, kDate, region);
-      const kService = await sign(crypto6, kRegion, serviceName);
-      const kSigning = await sign(crypto6, kService, "aws4_request");
+    async function getSigningKey(crypto7, key, dateStamp, region, serviceName) {
+      const kDate = await sign(crypto7, `AWS4${key}`, dateStamp);
+      const kRegion = await sign(crypto7, kDate, region);
+      const kService = await sign(crypto7, kRegion, serviceName);
+      const kSigning = await sign(crypto7, kService, "aws4_request");
       return kSigning;
     }
     async function generateAuthenticationHeaderMap(options) {
@@ -30538,24 +37082,24 @@ var require_googleauth = __commonJS({
           const signed = await client.sign(data2);
           return signed.signedBlob;
         }
-        const crypto6 = (0, crypto_1.createCrypto)();
+        const crypto7 = (0, crypto_1.createCrypto)();
         if (client instanceof jwtclient_1.JWT && client.key) {
-          const sign = await crypto6.sign(client.key, data2);
+          const sign = await crypto7.sign(client.key, data2);
           return sign;
         }
         const creds = await this.getCredentials();
         if (!creds.client_email) {
           throw new Error("Cannot sign data without `client_email`.");
         }
-        return this.signBlob(crypto6, creds.client_email, data2, endpoint);
+        return this.signBlob(crypto7, creds.client_email, data2, endpoint);
       }
-      async signBlob(crypto6, emailOrUniqueId, data2, endpoint) {
+      async signBlob(crypto7, emailOrUniqueId, data2, endpoint) {
         const url = new URL(endpoint + `${emailOrUniqueId}:signBlob`);
         const res = await this.request({
           method: "POST",
           url: url.href,
           data: {
-            payload: crypto6.encodeBase64StringUtf8(data2)
+            payload: crypto7.encodeBase64StringUtf8(data2)
           },
           retry: true,
           retryConfig: {
@@ -30965,7 +37509,7 @@ var require_src5 = __commonJS({
 });
 
 // node_modules/ws/lib/constants.js
-var require_constants3 = __commonJS({
+var require_constants4 = __commonJS({
   "node_modules/ws/lib/constants.js"(exports2, module2) {
     "use strict";
     var BINARY_TYPES = ["nodebuffer", "arraybuffer", "fragments"];
@@ -30991,7 +37535,7 @@ var require_constants3 = __commonJS({
 var require_buffer_util = __commonJS({
   "node_modules/ws/lib/buffer-util.js"(exports2, module2) {
     "use strict";
-    var { EMPTY_BUFFER } = require_constants3();
+    var { EMPTY_BUFFER } = require_constants4();
     var FastBuffer = Buffer[Symbol.species];
     function concat(list, totalLength) {
       if (list.length === 0) return EMPTY_BUFFER;
@@ -31119,7 +37663,7 @@ var require_permessage_deflate = __commonJS({
     var zlib2 = require("zlib");
     var bufferUtil = require_buffer_util();
     var Limiter = require_limiter();
-    var { kStatusCode } = require_constants3();
+    var { kStatusCode } = require_constants4();
     var FastBuffer = Buffer[Symbol.species];
     var TRAILER = Buffer.from([0, 0, 255, 255]);
     var kPerMessageDeflate = Symbol("permessage-deflate");
@@ -31500,7 +38044,7 @@ var require_validation = __commonJS({
   "node_modules/ws/lib/validation.js"(exports2, module2) {
     "use strict";
     var { isUtf8 } = require("buffer");
-    var { hasBlob } = require_constants3();
+    var { hasBlob } = require_constants4();
     var tokenChars = [
       0,
       0,
@@ -31707,7 +38251,7 @@ var require_receiver = __commonJS({
       EMPTY_BUFFER,
       kStatusCode,
       kWebSocket
-    } = require_constants3();
+    } = require_constants4();
     var { concat, toArrayBuffer, unmask } = require_buffer_util();
     var { isValidStatusCode, isValidUTF8 } = require_validation();
     var FastBuffer = Buffer[Symbol.species];
@@ -32295,7 +38839,7 @@ var require_sender = __commonJS({
     var { Duplex } = require("stream");
     var { randomFillSync } = require("crypto");
     var PerMessageDeflate2 = require_permessage_deflate();
-    var { EMPTY_BUFFER, kWebSocket, NOOP } = require_constants3();
+    var { EMPTY_BUFFER, kWebSocket, NOOP } = require_constants4();
     var { isBlob: isBlob2, isValidStatusCode } = require_validation();
     var { mask: applyMask, toBuffer } = require_buffer_util();
     var kByteLength = Symbol("kByteLength");
@@ -32780,7 +39324,7 @@ var require_sender = __commonJS({
 var require_event_target = __commonJS({
   "node_modules/ws/lib/event-target.js"(exports2, module2) {
     "use strict";
-    var { kForOnEventAttribute, kListener } = require_constants3();
+    var { kForOnEventAttribute, kListener } = require_constants4();
     var kCode = Symbol("kCode");
     var kData = Symbol("kData");
     var kError = Symbol("kError");
@@ -33184,7 +39728,7 @@ var require_websocket = __commonJS({
       kStatusCode,
       kWebSocket,
       NOOP
-    } = require_constants3();
+    } = require_constants4();
     var {
       EventTarget: { addEventListener, removeEventListener }
     } = require_event_target();
@@ -34199,7 +40743,7 @@ var require_websocket_server = __commonJS({
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
     var WebSocket3 = require_websocket();
-    var { CLOSE_TIMEOUT, GUID, kWebSocket } = require_constants3();
+    var { CLOSE_TIMEOUT, GUID, kWebSocket } = require_constants4();
     var keyRegex = /^[+/0-9A-Za-z]{22}==$/;
     var RUNNING = 0;
     var CLOSING = 1;
@@ -50595,13 +57139,13 @@ var init_node = __esm({
       }
     };
     uuid4Internal = function() {
-      const { crypto: crypto6 } = globalThis;
-      if (crypto6 === null || crypto6 === void 0 ? void 0 : crypto6.randomUUID) {
-        uuid4Internal = crypto6.randomUUID.bind(crypto6);
-        return crypto6.randomUUID();
+      const { crypto: crypto7 } = globalThis;
+      if (crypto7 === null || crypto7 === void 0 ? void 0 : crypto7.randomUUID) {
+        uuid4Internal = crypto7.randomUUID.bind(crypto7);
+        return crypto7.randomUUID();
       }
       const u8 = new Uint8Array(1);
-      const randomByte = crypto6 ? () => crypto6.getRandomValues(u8)[0] : () => Math.random() * 255 & 255;
+      const randomByte = crypto7 ? () => crypto7.getRandomValues(u8)[0] : () => Math.random() * 255 & 255;
       return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (+c ^ randomByte() & 15 >> +c / 4).toString(16));
     };
     uuid4 = () => uuid4Internal();
@@ -56609,7 +63153,7 @@ var require_types3 = __commonJS({
 });
 
 // node_modules/css-what/lib/commonjs/parse.js
-var require_parse2 = __commonJS({
+var require_parse3 = __commonJS({
   "node_modules/css-what/lib/commonjs/parse.js"(exports2) {
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -57106,7 +63650,7 @@ var require_commonjs = __commonJS({
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.stringify = exports2.parse = exports2.isTraversal = void 0;
     __exportStar2(require_types3(), exports2);
-    var parse_1 = require_parse2();
+    var parse_1 = require_parse3();
     Object.defineProperty(exports2, "isTraversal", { enumerable: true, get: function() {
       return parse_1.isTraversal;
     } });
@@ -71309,7 +77853,7 @@ var require_streams2 = __commonJS({
 });
 
 // node_modules/iconv-lite/lib/index.js
-var require_lib = __commonJS({
+var require_lib2 = __commonJS({
   "node_modules/iconv-lite/lib/index.js"(exports2, module2) {
     "use strict";
     var Buffer4 = require_safer().Buffer;
@@ -71699,7 +78243,7 @@ var require_labels_to_names = __commonJS({
 var require_whatwg_encoding = __commonJS({
   "node_modules/whatwg-encoding/lib/whatwg-encoding.js"(exports2) {
     "use strict";
-    var iconvLite = require_lib();
+    var iconvLite = require_lib2();
     var supportedNames = require_supported_names();
     var labelsToNames = require_labels_to_names();
     var supportedNamesSet = new Set(supportedNames);
@@ -71866,7 +78410,7 @@ var init_sniffer = __esm({
 var import_iconv_lite;
 var init_esm10 = __esm({
   "node_modules/encoding-sniffer/dist/esm/index.js"() {
-    import_iconv_lite = __toESM(require_lib(), 1);
+    import_iconv_lite = __toESM(require_lib2(), 1);
     init_sniffer();
     init_sniffer();
   }
@@ -72591,7 +79135,7 @@ var require_errors2 = __commonJS({
 });
 
 // node_modules/undici/lib/core/constants.js
-var require_constants4 = __commonJS({
+var require_constants5 = __commonJS({
   "node_modules/undici/lib/core/constants.js"(exports2, module2) {
     "use strict";
     var wellknownHeaderNames = (
@@ -72725,7 +79269,7 @@ var require_tree = __commonJS({
     var {
       wellknownHeaderNames,
       headerNameLowerCasedRecord
-    } = require_constants4();
+    } = require_constants5();
     var TstNode = class _TstNode {
       /** @type {any} */
       value = null;
@@ -72873,7 +79417,7 @@ var require_util3 = __commonJS({
     var { EventEmitter: EE } = require("node:events");
     var timers = require_timers();
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors2();
-    var { headerNameLowerCasedRecord } = require_constants4();
+    var { headerNameLowerCasedRecord } = require_constants5();
     var { tree } = require_tree();
     var [nodeMajor, nodeMinor] = process.versions.node.split(".", 2).map((v) => Number(v));
     var BodyAsyncIterable = class {
@@ -73958,7 +80502,7 @@ var require_request = __commonJS({
       getProtocolFromUrlString
     } = require_util3();
     var { channels } = require_diagnostics();
-    var { headerNameLowerCasedRecord } = require_constants4();
+    var { headerNameLowerCasedRecord } = require_constants5();
     var invalidPathRegex = /[^\u0021-\u00ff]/;
     var kHandler = Symbol("handler");
     var Request2 = class {
@@ -74763,7 +81307,7 @@ var require_utils = __commonJS({
 });
 
 // node_modules/undici/lib/llhttp/constants.js
-var require_constants5 = __commonJS({
+var require_constants6 = __commonJS({
   "node_modules/undici/lib/llhttp/constants.js"(exports2) {
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -75416,7 +81960,7 @@ var require_llhttp_simd_wasm = __commonJS({
 });
 
 // node_modules/undici/lib/web/fetch/constants.js
-var require_constants6 = __commonJS({
+var require_constants7 = __commonJS({
   "node_modules/undici/lib/web/fetch/constants.js"(exports2, module2) {
     "use strict";
     var corsSafeListedMethods = (
@@ -76798,7 +83342,7 @@ var require_util4 = __commonJS({
     "use strict";
     var { Transform } = require("node:stream");
     var zlib2 = require("node:zlib");
-    var { redirectStatusSet, referrerPolicyTokens, badPortsSet } = require_constants6();
+    var { redirectStatusSet, referrerPolicyTokens, badPortsSet } = require_constants7();
     var { getGlobalOrigin } = require_global();
     var { collectAnHTTPQuotedString, parseMIMEType } = require_data_url();
     var { performance: performance2 } = require("node:perf_hooks");
@@ -78401,7 +84945,7 @@ var require_client_h1 = __commonJS({
       kHTTPContext,
       kClosed
     } = require_symbols();
-    var constants = require_constants5();
+    var constants = require_constants6();
     var EMPTY_BUF = Buffer.alloc(0);
     var FastBuffer = Buffer[Symbol.species];
     var removeAllListeners = util.removeAllListeners;
@@ -85292,8 +91836,8 @@ var require_snapshot_utils = __commonJS({
         match: new Set(matchHeaders.map((header) => caseSensitive ? header : header.toLowerCase()))
       };
     }
-    var crypto6 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
-    var hashId = crypto6?.hash ? (value) => crypto6.hash("sha256", value, "base64url") : (value) => Buffer.from(value).toString("base64url");
+    var crypto7 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
+    var hashId = crypto7?.hash ? (value) => crypto7.hash("sha256", value, "base64url") : (value) => Buffer.from(value).toString("base64url");
     function isUndiciHeaders(headers) {
       return Array.isArray(headers) && (headers.length & 1) === 0;
     }
@@ -90184,7 +96728,7 @@ var require_response = __commonJS({
     var {
       redirectStatusSet,
       nullBodyStatus
-    } = require_constants6();
+    } = require_constants7();
     var { webidl } = require_webidl();
     var { URLSerializer } = require_data_url();
     var { kConstruct } = require_symbols();
@@ -90609,7 +97153,7 @@ var require_request2 = __commonJS({
       requestCredentials,
       requestCache,
       requestDuplex
-    } = require_constants6();
+    } = require_constants7();
     var { kEnumerableProperty, normalizedMethodRecordsBase, normalizedMethodRecords } = util;
     var { webidl } = require_webidl();
     var { URLSerializer } = require_data_url();
@@ -91350,10 +97894,10 @@ var require_subresource_integrity = __commonJS({
     var assert = require("node:assert");
     var { runtimeFeatures } = require_runtime_features();
     var validSRIHashAlgorithmTokenSet = /* @__PURE__ */ new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
-    var crypto6;
+    var crypto7;
     if (runtimeFeatures.has("crypto")) {
-      crypto6 = require("node:crypto");
-      const cryptoHashes = crypto6.getHashes();
+      crypto7 = require("node:crypto");
+      const cryptoHashes = crypto7.getHashes();
       if (cryptoHashes.length === 0) {
         validSRIHashAlgorithmTokenSet.clear();
       }
@@ -91443,7 +97987,7 @@ var require_subresource_integrity = __commonJS({
       return result;
     }
     var applyAlgorithmToBytes = (algorithm, bytes) => {
-      return crypto6.hash(algorithm, bytes, "base64");
+      return crypto7.hash(algorithm, bytes, "base64");
     };
     function caseSensitiveMatch(actualValue, expectedValue) {
       let actualValueLength = actualValue.length;
@@ -91539,7 +98083,7 @@ var require_fetch2 = __commonJS({
       safeMethodsSet,
       requestBodyHeader,
       subresourceSet
-    } = require_constants6();
+    } = require_constants7();
     var EE = require("node:events");
     var { Readable: Readable2, pipeline: pipeline2, finished: finished2, isErrored, isReadable } = require("node:stream");
     var { addAbortListener, bufferToLowerCasedHeaderName } = require_util3();
@@ -93316,7 +99860,7 @@ var require_cachestorage = __commonJS({
 });
 
 // node_modules/undici/lib/web/cookies/constants.js
-var require_constants7 = __commonJS({
+var require_constants8 = __commonJS({
   "node_modules/undici/lib/web/cookies/constants.js"(exports2, module2) {
     "use strict";
     var maxAttributeValueSize = 1024;
@@ -93499,11 +100043,11 @@ var require_util6 = __commonJS({
 });
 
 // node_modules/undici/lib/web/cookies/parse.js
-var require_parse3 = __commonJS({
+var require_parse4 = __commonJS({
   "node_modules/undici/lib/web/cookies/parse.js"(exports2, module2) {
     "use strict";
     var { collectASequenceOfCodePointsFast } = require_infra();
-    var { maxNameValuePairSize, maxAttributeValueSize } = require_constants7();
+    var { maxNameValuePairSize, maxAttributeValueSize } = require_constants8();
     var { isCTLExcludingHtab } = require_util6();
     var assert = require("node:assert");
     var { unescape: qsUnescape } = require("node:querystring");
@@ -93643,7 +100187,7 @@ var require_parse3 = __commonJS({
 var require_cookies = __commonJS({
   "node_modules/undici/lib/web/cookies/index.js"(exports2, module2) {
     "use strict";
-    var { parseSetCookie } = require_parse3();
+    var { parseSetCookie } = require_parse4();
     var { stringify: stringify2 } = require_util6();
     var { webidl } = require_webidl();
     var { Headers: Headers3 } = require_headers();
@@ -94043,7 +100587,7 @@ var require_events = __commonJS({
 });
 
 // node_modules/undici/lib/web/websocket/constants.js
-var require_constants8 = __commonJS({
+var require_constants9 = __commonJS({
   "node_modules/undici/lib/web/websocket/constants.js"(exports2, module2) {
     "use strict";
     var uid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -94102,7 +100646,7 @@ var require_constants8 = __commonJS({
 var require_util7 = __commonJS({
   "node_modules/undici/lib/web/websocket/util.js"(exports2, module2) {
     "use strict";
-    var { states, opcodes } = require_constants8();
+    var { states, opcodes } = require_constants9();
     var { isUtf8 } = require("node:buffer");
     var { removeHTTPWhitespace } = require_data_url();
     var { collectASequenceOfCodePointsFast } = require_infra();
@@ -94280,7 +100824,7 @@ var require_frame = __commonJS({
   "node_modules/undici/lib/web/websocket/frame.js"(exports2, module2) {
     "use strict";
     var { runtimeFeatures } = require_runtime_features();
-    var { maxUnsigned16Bit, opcodes } = require_constants8();
+    var { maxUnsigned16Bit, opcodes } = require_constants9();
     var BUFFER_SIZE = 8 * 1024;
     var buffer = null;
     var bufIdx = BUFFER_SIZE;
@@ -94384,7 +100928,7 @@ var require_frame = __commonJS({
 var require_connection = __commonJS({
   "node_modules/undici/lib/web/websocket/connection.js"(exports2, module2) {
     "use strict";
-    var { uid, states, sentCloseFrameState, emptyBuffer, opcodes } = require_constants8();
+    var { uid, states, sentCloseFrameState, emptyBuffer, opcodes } = require_constants9();
     var { parseExtensions, isClosed, isClosing, isEstablished, isConnecting, validateCloseCodeAndReason } = require_util7();
     var { makeRequest } = require_request2();
     var { fetching } = require_fetch2();
@@ -94393,7 +100937,7 @@ var require_connection = __commonJS({
     var { WebsocketFrameSend } = require_frame();
     var assert = require("node:assert");
     var { runtimeFeatures } = require_runtime_features();
-    var crypto6 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
+    var crypto7 = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
     var warningEmitted = false;
     function establishWebSocketConnection(url, protocols, client, handler, options) {
       const requestURL = url;
@@ -94413,7 +100957,7 @@ var require_connection = __commonJS({
         const headersList = getHeadersList(new Headers3(options.headers));
         request.headersList = headersList;
       }
-      const keyValue = crypto6.randomBytes(16).toString("base64");
+      const keyValue = crypto7.randomBytes(16).toString("base64");
       request.headersList.append("sec-websocket-key", keyValue, true);
       request.headersList.append("sec-websocket-version", "13", true);
       for (const protocol of protocols) {
@@ -94453,7 +100997,7 @@ var require_connection = __commonJS({
             return;
           }
           const secWSAccept = response.headersList.get("Sec-WebSocket-Accept");
-          const digest = crypto6.hash("sha1", keyValue + uid, "base64");
+          const digest = crypto7.hash("sha1", keyValue + uid, "base64");
           if (secWSAccept !== digest) {
             failWebsocketConnection(handler, 1002, "Incorrect hash received in Sec-WebSocket-Accept header.");
             return;
@@ -94635,7 +101179,7 @@ var require_receiver2 = __commonJS({
     "use strict";
     var { Writable } = require("node:stream");
     var assert = require("node:assert");
-    var { parserStates, opcodes, states, emptyBuffer, sentCloseFrameState } = require_constants8();
+    var { parserStates, opcodes, states, emptyBuffer, sentCloseFrameState } = require_constants9();
     var {
       isValidStatusCode,
       isValidOpcode,
@@ -94952,7 +101496,7 @@ var require_sender2 = __commonJS({
   "node_modules/undici/lib/web/websocket/sender.js"(exports2, module2) {
     "use strict";
     var { WebsocketFrameSend } = require_frame();
-    var { opcodes, sendHints } = require_constants8();
+    var { opcodes, sendHints } = require_constants9();
     var FixedQueue = require_fixed_queue();
     var SendQueue = class {
       /**
@@ -95042,7 +101586,7 @@ var require_websocket2 = __commonJS({
     var { webidl } = require_webidl();
     var { URLSerializer } = require_data_url();
     var { environmentSettingsObject } = require_util4();
-    var { staticPropertyDescriptors, states, sentCloseFrameState, sendHints, opcodes } = require_constants8();
+    var { staticPropertyDescriptors, states, sentCloseFrameState, sendHints, opcodes } = require_constants9();
     var {
       isConnecting,
       isEstablished,
@@ -95604,7 +102148,7 @@ var require_websocketstream = __commonJS({
     "use strict";
     var { createDeferredPromise } = require_promise();
     var { environmentSettingsObject } = require_util4();
-    var { states, opcodes, sentCloseFrameState } = require_constants8();
+    var { states, opcodes, sentCloseFrameState } = require_constants9();
     var { webidl } = require_webidl();
     var { getURLRecord, isValidSubprotocol, isEstablished, utf8Decode } = require_util7();
     var { establishWebSocketConnection, failWebsocketConnection, closeWebSocketConnection } = require_connection();
@@ -97117,7 +103661,7 @@ ${competitorText}
         responseMimeType: "application/json"
       }
     });
-    const resultText = response.text();
+    const resultText = response.text;
     if (!resultText) throw new Error("AI returned empty response.");
     const cleanerJson = resultText.replace(/```json/g, "").replace(/```/g, "").trim();
     const parsed = JSON.parse(cleanerJson);
@@ -97144,7 +103688,7 @@ var init_ai_agent = __esm({
 var import_electron11 = require("electron");
 var import_fs9 = __toESM(require("fs"), 1);
 var import_path9 = __toESM(require("path"), 1);
-var import_electron_updater = require("electron-updater");
+var import_electron_updater3 = require("electron-updater");
 
 // node_modules/@supabase/supabase-js/dist/index.mjs
 var dist_exports = {};
@@ -105410,13 +111954,13 @@ var SupabaseClient = class {
     this.storageUrl = new URL("storage/v1", baseUrl);
     this.functionsUrl = new URL("functions/v1", baseUrl);
     const defaultStorageKey = `sb-${baseUrl.hostname.split(".")[0]}-auth-token`;
-    const DEFAULTS2 = {
+    const DEFAULTS = {
       db: DEFAULT_DB_OPTIONS,
       realtime: DEFAULT_REALTIME_OPTIONS,
       auth: _objectSpread23(_objectSpread23({}, DEFAULT_AUTH_OPTIONS), {}, { storageKey: defaultStorageKey }),
       global: DEFAULT_GLOBAL_OPTIONS
     };
-    const settings = applySettingDefaults(options !== null && options !== void 0 ? options : {}, DEFAULTS2);
+    const settings = applySettingDefaults(options !== null && options !== void 0 ? options : {}, DEFAULTS);
     this.storageKey = (_settings$auth$storag = settings.auth.storageKey) !== null && _settings$auth$storag !== void 0 ? _settings$auth$storag : "";
     this.headers = (_settings$global$head = settings.global.headers) !== null && _settings$global$head !== void 0 ? _settings$global$head : {};
     if (!settings.accessToken) {
@@ -105626,28 +112170,81 @@ if (shouldShowDeprecationWarning()) console.warn("\u26A0\uFE0F  Node.js 18 and b
 var import_electron = require("electron");
 var import_path = __toESM(require("path"), 1);
 var import_fs = __toESM(require("fs"), 1);
+var import_crypto = __toESM(require("crypto"), 1);
+
+// electron/credentials.ts
+var ENCRYPTED_URL = "MfOND3IzV1VKJRtFlLbBkYsbXXqWK7uuDIdzU8/bKKmh3RHbTSPLD2EYNBeEDRURUJbwGcrAqomXCkNWbzpECDBgC9Y=";
+var ENCRYPTED_ANON_KEY = "+Gw67afv/kPm9+BoZgDkz3diFGjvpJFe0pmPbF81/xrlU3N8q8emCb1C4sI92YjM0SNFGwUIoxpcjbmB2H+wKhHljR9fjW6zmIJhEOpQwK3yfErSdvdk3241oje3XiUaBbyi/90i7Uj9pV2SUJhDXBTvunyr0djjTlrmYwtpWlS9ocf4KuwOBg+LpmRznhfmObG1/VszM5p2Pkgx9LXk0Q9zZNa7N5/AR2zIt3MUInhSTo9hQO9zkarpjDKnVM/pz760yaaRizQ9aGQgcZl2HOo1LqPgnjeLI1iuFRlfCn3cwEDpuLddsFDt8Wc=";
+
+// electron/supabase.ts
 var CONFIG_PATH = import_path.default.join(import_electron.app.getPath("userData"), "supabase-config.json");
-var DEFAULTS = {
-  url: "https://ildkkgjrolcjijwfokek.supabase.co",
-  anonKey: "***REDACTED_SUPABASE_ANON_JWT***",
+var EMPTY_DEFAULTS = {
+  url: "",
+  anonKey: "",
   serviceRoleKey: ""
 };
 function loadConfig() {
   try {
     if (import_fs.default.existsSync(CONFIG_PATH)) {
       const raw = import_fs.default.readFileSync(CONFIG_PATH, "utf-8");
-      return { ...DEFAULTS, ...JSON.parse(raw) };
+      const parsed = JSON.parse(raw);
+      return { ...EMPTY_DEFAULTS, ...parsed };
     }
   } catch (e2) {
-    console.warn("[SUPABASE] Could not load config file, using defaults:", e2);
+    console.warn("[SUPABASE] Could not load config file:", e2);
   }
-  return DEFAULTS;
+  return EMPTY_DEFAULTS;
+}
+function saveSupabaseConfig(config2) {
+  const existing = loadConfig();
+  const merged = { ...existing, ...config2 };
+  import_fs.default.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf-8");
+  console.log("[SUPABASE] Config saved to", CONFIG_PATH);
+}
+var GENERATION_SECRET = "***REDACTED_GENERATION_SECRET***";
+var CREDENTIAL_SALT = "LE-SOFT-CREDENTIAL-ENCRYPT-SALT-v1-2026";
+function deriveCredentialKey() {
+  return import_crypto.default.pbkdf2Sync(
+    GENERATION_SECRET,
+    CREDENTIAL_SALT,
+    1e5,
+    // iterations — must match encrypt-credentials.cjs
+    32,
+    // 32 bytes = 256-bit key
+    "sha512"
+  );
+}
+function decryptBlob(encryptedBase64, key) {
+  const buf = Buffer.from(encryptedBase64, "base64");
+  const iv = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const ciphertext = buf.subarray(28);
+  const decipher = import_crypto.default.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  return decipher.update(ciphertext).toString("utf8") + decipher.final("utf8");
+}
+function decryptEmbeddedCredentials() {
+  try {
+    const key = deriveCredentialKey();
+    const url = decryptBlob(ENCRYPTED_URL, key);
+    const anonKey = decryptBlob(ENCRYPTED_ANON_KEY, key);
+    if (!url.startsWith("https://") || !anonKey.startsWith("eyJ")) {
+      console.error("[CREDENTIALS] Decryption produced invalid output. Blob may be corrupted or GENERATION_SECRET has changed.");
+      return false;
+    }
+    saveSupabaseConfig({ url, anonKey });
+    console.log("[CREDENTIALS] Supabase credentials auto-configured from embedded encrypted store.");
+    return true;
+  } catch (e2) {
+    console.error("[CREDENTIALS] Failed to decrypt embedded credentials:", e2.message);
+    return false;
+  }
 }
 var config = loadConfig();
-var supabase = createClient(config.url, config.anonKey, {
+var supabase = createClient(config.url || "https://placeholder.supabase.co", config.anonKey || "placeholder", {
   auth: {
     persistSession: false,
-    // Electron handles its own sessions
+    // Electron manages sessions via session-vault.ts
     autoRefreshToken: true
   },
   global: {
@@ -105662,7 +112259,11 @@ var supabaseAdmin = config.serviceRoleKey ? createClient(config.url, config.serv
     persistSession: false
   }
 }) : null;
-console.log("[SUPABASE] Client initialized \u2192", config.url);
+if (config.url && config.anonKey) {
+  console.log("[SUPABASE] Client initialized \u2192", config.url);
+} else {
+  console.warn("[SUPABASE] No config found \u2014 app will redirect to /setup on first launch.");
+}
 var supabase_default = supabase;
 
 // electron/database.ts
@@ -105773,17 +112374,18 @@ async function incrementRetryCount(id) {
 
 // electron/device-monitor.ts
 var import_electron3 = require("electron");
+var import_electron_updater = require("electron-updater");
 var import_os = __toESM(require("os"), 1);
 var import_path3 = __toESM(require("path"), 1);
 var import_fs2 = __toESM(require("fs"), 1);
-var import_crypto = require("crypto");
+var import_crypto2 = require("crypto");
 function getMachineId() {
   const idFile = import_path3.default.join(import_electron3.app.getPath("userData"), ".device-id");
   if (import_fs2.default.existsSync(idFile)) {
     return import_fs2.default.readFileSync(idFile, "utf-8").trim();
   }
   const raw = `${import_os.default.hostname()}-${import_os.default.platform()}-${import_os.default.userInfo().username}`;
-  const id = (0, import_crypto.createHash)("sha256").update(raw).digest("hex").substring(0, 32);
+  const id = (0, import_crypto2.createHash)("sha256").update(raw).digest("hex").substring(0, 32);
   import_fs2.default.writeFileSync(idFile, id, "utf-8");
   return id;
 }
@@ -105843,8 +112445,7 @@ function startBroadcastListener() {
   supabase_default.channel("system_broadcasts").on("broadcast", { event: "force-update" }, () => {
     console.log("[DEVICE] Received Global Force Update Signal");
     try {
-      const autoUpdater2 = require("electron-updater").autoUpdater;
-      autoUpdater2.checkForUpdates();
+      import_electron_updater.autoUpdater.checkForUpdates();
     } catch (e2) {
       console.warn("[DEVICE] autoUpdater trigger failed", e2);
     }
@@ -105860,12 +112461,13 @@ var import_electron10 = require("electron");
 var import_path8 = __toESM(require("path"), 1);
 var import_fs8 = __toESM(require("fs"), 1);
 var import_os4 = __toESM(require("os"), 1);
-var import_crypto5 = __toESM(require("crypto"), 1);
+var import_crypto6 = __toESM(require("crypto"), 1);
 var import_bcryptjs2 = __toESM(require("bcryptjs"), 1);
+var import_sharp = __toESM(require_lib(), 1);
 var import_promise = __toESM(require("mysql2/promise"), 1);
 
 // electron/license-manager.ts
-var import_crypto2 = __toESM(require("crypto"), 1);
+var import_crypto3 = __toESM(require("crypto"), 1);
 var import_os2 = __toESM(require("os"), 1);
 var import_fs3 = __toESM(require("fs"), 1);
 var import_path4 = __toESM(require("path"), 1);
@@ -105899,15 +112501,15 @@ function getMachineId2() {
     if (parts.length > 6) break;
   }
   const raw = parts.join("|");
-  const hash = import_crypto2.default.createHmac("sha256", MACHINE_ID_SALT).update(raw).digest("hex").substring(0, 12).toUpperCase();
+  const hash = import_crypto3.default.createHmac("sha256", MACHINE_ID_SALT).update(raw).digest("hex").substring(0, 12).toUpperCase();
   return `LE-${hash.substring(0, 4)}-${hash.substring(4, 8)}-${hash.substring(8, 12)}`;
 }
 function validateLicense(machineId, licenseKey) {
   if (!machineId || !licenseKey) return false;
   const cleanKey = licenseKey.replace(/[\s-]/g, "").toUpperCase();
   if (cleanKey.length < 16) return false;
-  const verificationHash = import_crypto2.default.createHmac("sha256", VERIFICATION_SALT).update(cleanKey + machineId).digest("hex");
-  const expectedPrefix = import_crypto2.default.createHmac("sha256", VERIFICATION_SALT).update(machineId).digest("hex").substring(0, 8).toUpperCase();
+  const verificationHash = import_crypto3.default.createHmac("sha256", VERIFICATION_SALT).update(cleanKey + machineId).digest("hex");
+  const expectedPrefix = import_crypto3.default.createHmac("sha256", VERIFICATION_SALT).update(machineId).digest("hex").substring(0, 8).toUpperCase();
   return cleanKey.substring(0, 8) === expectedPrefix;
 }
 function isLicensed() {
@@ -105945,10 +112547,14 @@ function saveLicense(key) {
 }
 
 // electron/field-encryption.ts
-var import_crypto3 = __toESM(require("crypto"), 1);
+var import_crypto4 = __toESM(require("crypto"), 1);
 var import_fs4 = __toESM(require("fs"), 1);
 var import_path5 = __toESM(require("path"), 1);
 var import_electron5 = require("electron");
+var CIPHER = "aes-256-gcm";
+var IV_LEN = 12;
+var TAG_LEN = 16;
+var PREFIX = "e1:";
 var _key = null;
 function getLicenseKey() {
   try {
@@ -105963,9 +112569,9 @@ function getLicenseKey() {
 }
 function initEncryptionKey() {
   const licenseKey = getLicenseKey();
-  const salt = import_crypto3.default.createHash("sha256").update("lesoft-e2e-salt-v1").digest();
+  const salt = import_crypto4.default.createHash("sha256").update("lesoft-e2e-salt-v1").digest();
   const ikm = licenseKey;
-  _key = import_crypto3.default.createHmac("sha256", salt).update(ikm).digest();
+  _key = import_crypto4.default.createHmac("sha256", salt).update(ikm).digest();
   console.log("[Encryption] Portable Key derived.");
 }
 function getKey() {
@@ -105976,13 +112582,17 @@ function encryptField(text3) {
   if (!text3) return text3 || "";
   const key = getKey();
   try {
-    const iv = import_crypto3.default.randomBytes(16);
-    const cipher = import_crypto3.default.createCipheriv("aes-256-cbc", key, iv);
-    let encrypted = cipher.update(text3, "utf8", "hex");
-    encrypted += cipher.final("hex");
-    return `e2:${iv.toString("hex")}:${encrypted}`;
+    const iv = import_crypto4.default.randomBytes(IV_LEN);
+    const cipher = import_crypto4.default.createCipheriv(CIPHER, key, iv);
+    const encryptedBuf = Buffer.concat([
+      cipher.update(text3, "utf8"),
+      cipher.final()
+    ]);
+    const tag = cipher.getAuthTag();
+    const combined = Buffer.concat([iv, tag, encryptedBuf]);
+    return `${PREFIX}${combined.toString("base64")}`;
   } catch (e2) {
-    console.error("Encryption failed:", e2);
+    console.error("[Encrypt] GCM encryption failed:", e2);
     return text3;
   }
 }
@@ -105991,30 +112601,31 @@ function decryptField(encryptedText) {
     return encryptedText || "";
   }
   const key = getKey();
+  if (encryptedText.startsWith("e1:")) {
+    try {
+      const combined = Buffer.from(encryptedText.slice(3), "base64");
+      const iv = combined.subarray(0, IV_LEN);
+      const tag = combined.subarray(IV_LEN, IV_LEN + TAG_LEN);
+      const ciphertext = combined.subarray(IV_LEN + TAG_LEN);
+      const decipher = import_crypto4.default.createDecipheriv(CIPHER, key, iv);
+      decipher.setAuthTag(tag);
+      return decipher.update(ciphertext).toString("utf8") + decipher.final("utf8");
+    } catch {
+      console.warn("[Decrypt e1] GCM auth failed \u2014 key mismatch or tampered data.");
+      return encryptedText;
+    }
+  }
   if (encryptedText.startsWith("e2:")) {
     try {
       const parts = encryptedText.split(":");
       if (parts.length !== 3) return encryptedText;
       const iv = Buffer.from(parts[1], "hex");
-      const decipher = import_crypto3.default.createDecipheriv("aes-256-cbc", key, iv);
+      const decipher = import_crypto4.default.createDecipheriv("aes-256-cbc", key, iv);
       let decrypted = decipher.update(parts[2], "hex", "utf8");
       decrypted += decipher.final("utf8");
       return decrypted;
     } catch (e2) {
-      console.error("[Decrypt e2] Failed:", e2.message);
-      return encryptedText;
-    }
-  }
-  if (encryptedText.startsWith("e1:")) {
-    try {
-      const combined = Buffer.from(encryptedText.slice(3), "base64");
-      const iv = combined.subarray(0, 12);
-      const tag = combined.subarray(12, 28);
-      const ciphertext = combined.subarray(28);
-      const decipher = import_crypto3.default.createDecipheriv("aes-256-gcm", key, iv);
-      decipher.setAuthTag(tag);
-      return decipher.update(ciphertext) + decipher.final("utf8");
-    } catch {
+      console.error("[Decrypt e2] CBC decryption failed:", e2.message);
       return encryptedText;
     }
   }
@@ -106205,6 +112816,41 @@ async function processEntry(entry) {
       for (const f3 of filter4) q = q.eq(f3.column, f3.value);
       const res = await q;
       error = res.error;
+    } else if (operation === "custom" && table === "bill_shipping") {
+      const d = data2;
+      const { data: b } = await supabase_default.from("bills").select("id").eq("invoice_number", d.invoice_number).maybeSingle();
+      const realBillId = b?.id || d.bill_id;
+      const { data: sh, error: shErr } = await supabase_default.from("bill_shipping").upsert({
+        bill_id: realBillId,
+        ship_to_name: d.ship_to_name,
+        ship_to_address: d.ship_to_address,
+        ship_to_phone: d.ship_to_phone || "",
+        ship_from_name: d.ship_from_name || "",
+        ship_from_address: d.ship_from_address || "",
+        shipping_charge: d.shipping_charge || 0,
+        updated_by: d.updated_by,
+        status: "pending_payment"
+      }, { onConflict: "bill_id" }).select("id").single();
+      error = shErr;
+      if (!error && sh) {
+        await supabase_default.from("shipping_status_log").insert({
+          shipment_id: sh.id,
+          bill_id: realBillId,
+          status: "pending_payment",
+          note: "Shipping order created",
+          updated_by: d.updated_by,
+          updated_by_role: d.user_role || "cashier"
+        });
+        await supabase_default.from("system_audit_log").insert({
+          module: "Shipping",
+          action: "SHIPPING_CREATED",
+          entity_type: "bill",
+          entity_id: String(realBillId),
+          description: `Shipping added. Destination: ${d.ship_to_address}`,
+          new_value: JSON.stringify(d),
+          performed_by: d.updated_by
+        });
+      }
     }
     if (error) throw new Error(error.message);
     await removePendingWrite(entry.id).catch(() => {
@@ -106438,7 +113084,7 @@ function getCacheStats() {
 }
 
 // electron/session-vault.ts
-var import_crypto4 = __toESM(require("crypto"), 1);
+var import_crypto5 = __toESM(require("crypto"), 1);
 var import_fs5 = __toESM(require("fs"), 1);
 var import_path6 = __toESM(require("path"), 1);
 var import_os3 = __toESM(require("os"), 1);
@@ -106448,8 +113094,8 @@ var ALG = "aes-256-gcm";
 var ITER = 2e5;
 var HASH = "sha512";
 var KEY_LEN = 32;
-var IV_LEN = 12;
-var TAG_LEN = 16;
+var IV_LEN2 = 12;
+var TAG_LEN2 = 16;
 function vaultPath() {
   const dir = import_path6.default.join(import_electron8.app.getPath("userData"), ".le_vault");
   if (!import_fs5.default.existsSync(dir)) import_fs5.default.mkdirSync(dir, { recursive: true });
@@ -106457,10 +113103,10 @@ function vaultPath() {
 }
 function getMachineSalt() {
   const raw = `${import_os3.default.hostname()}::${import_electron8.app.getPath("userData")}::leadingedge2026`;
-  return import_crypto4.default.createHash("sha256").update(raw).digest();
+  return import_crypto5.default.createHash("sha256").update(raw).digest();
 }
 function deriveKey(passphrase) {
-  return import_crypto4.default.pbkdf2Sync(passphrase, getMachineSalt(), ITER, KEY_LEN, HASH);
+  return import_crypto5.default.pbkdf2Sync(passphrase, getMachineSalt(), ITER, KEY_LEN, HASH);
 }
 var VAULT_PASS = "LE-SOFT-VAULT-2026-LeadingEdge-Encrypted";
 async function saveSession(user) {
@@ -106476,8 +113122,8 @@ async function saveSession(user) {
       saved_at: Date.now()
     });
     const key = deriveKey(VAULT_PASS);
-    const iv = import_crypto4.default.randomBytes(IV_LEN);
-    const cipher = import_crypto4.default.createCipheriv(ALG, key, iv);
+    const iv = import_crypto5.default.randomBytes(IV_LEN2);
+    const cipher = import_crypto5.default.createCipheriv(ALG, key, iv);
     const encrypted = Buffer.concat([cipher.update(payload, "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     const fileBuffer = Buffer.concat([iv, tag, encrypted]);
@@ -106495,11 +113141,11 @@ async function loadSession(credentials) {
       return null;
     }
     const fileBuffer = import_fs5.default.readFileSync(filePath);
-    const iv = fileBuffer.subarray(0, IV_LEN);
-    const tag = fileBuffer.subarray(IV_LEN, IV_LEN + TAG_LEN);
-    const ciphertext = fileBuffer.subarray(IV_LEN + TAG_LEN);
+    const iv = fileBuffer.subarray(0, IV_LEN2);
+    const tag = fileBuffer.subarray(IV_LEN2, IV_LEN2 + TAG_LEN2);
+    const ciphertext = fileBuffer.subarray(IV_LEN2 + TAG_LEN2);
     const key = deriveKey(VAULT_PASS);
-    const decipher = import_crypto4.default.createDecipheriv(ALG, key, iv);
+    const decipher = import_crypto5.default.createDecipheriv(ALG, key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     const payload = JSON.parse(decrypted.toString("utf8"));
@@ -106530,9 +113176,57 @@ async function loadSession(credentials) {
     return null;
   }
 }
+function clearSession() {
+  try {
+    const p = vaultPath();
+    if (import_fs5.default.existsSync(p)) import_fs5.default.unlinkSync(p);
+    console.log("[VAULT] Session cleared.");
+  } catch {
+  }
+}
 
 // electron/ipc-handlers.ts
+var import_electron_updater2 = require("electron-updater");
 var BCRYPT_ROUNDS = 12;
+var HOSTINGER_UPLOAD_URL = "https://leadingedge.com.bd/api/upload_image.php";
+var HOSTINGER_UPLOAD_SECRET = "***REDACTED_HOSTINGER_UPLOAD_SECRET***";
+var MAX_IMAGE_UPLOAD_BYTES = 500 * 1024;
+async function optimizeImageBuffer(buffer) {
+  const metadata = await (0, import_sharp.default)(buffer, { failOnError: false }).metadata();
+  const sourceWidth = metadata.width || 1600;
+  const attempts = [
+    { width: Math.min(sourceWidth, 1600), quality: 82 },
+    { width: Math.min(sourceWidth, 1280), quality: 74 },
+    { width: Math.min(sourceWidth, 1024), quality: 66 },
+    { width: Math.min(sourceWidth, 800), quality: 58 },
+    { width: Math.min(sourceWidth, 640), quality: 48 },
+    { width: Math.min(sourceWidth, 480), quality: 38 },
+    { width: Math.min(sourceWidth, 360), quality: 30 }
+  ];
+  let optimized = buffer;
+  for (const attempt of attempts) {
+    optimized = await (0, import_sharp.default)(buffer, { failOnError: false }).rotate().resize({ width: attempt.width, withoutEnlargement: true }).webp({ quality: attempt.quality, effort: 6 }).toBuffer();
+    if (optimized.length <= MAX_IMAGE_UPLOAD_BYTES) break;
+  }
+  return optimized;
+}
+async function uploadOptimizedImage(buffer, filenamePrefix) {
+  const optimized = await optimizeImageBuffer(buffer);
+  const formData = new FormData();
+  formData.append("secret_key", HOSTINGER_UPLOAD_SECRET);
+  formData.append("image", new Blob([optimized], { type: "image/webp" }), `${filenamePrefix}_${Date.now()}.webp`);
+  const response = await fetch(HOSTINGER_UPLOAD_URL, { method: "POST", body: formData });
+  const data2 = await response.json();
+  if (!data2.success || !data2.url) {
+    throw new Error(data2.error || "Failed to upload image to Hostinger");
+  }
+  return data2.url;
+}
+function generateFirstTimePassword() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%";
+  const bytes = import_crypto6.default.randomBytes(16);
+  return Array.from(bytes).map((b) => chars[b % chars.length]).join("");
+}
 async function checkAndSeedSuperAdmin() {
   if (!supabaseAdmin) return;
   try {
@@ -106560,14 +113254,20 @@ async function checkAndSeedSuperAdmin() {
     } else {
       groupId = grp.id;
     }
-    const DEFAULT_PASSWORD = "123456";
-    const DEFAULT_HASH = await import_bcryptjs2.default.hash(DEFAULT_PASSWORD, BCRYPT_ROUNDS);
     const { data: existing } = await supabase_default.from("users").select("id,password_hash").eq("username", "sabbirsuperadmin").maybeSingle();
     if (!existing) {
+      const generatedPassword = generateFirstTimePassword();
+      const generatedHash = await import_bcryptjs2.default.hash(generatedPassword, BCRYPT_ROUNDS);
+      const logPath = import_path8.default.join(import_electron10.app.getPath("userData"), "app.log");
+      import_fs8.default.appendFileSync(logPath, `[${(/* @__PURE__ */ new Date()).toISOString()}] [SEED] FIRST LAUNCH \u2014 Super Admin generated password: ${generatedPassword}
+`);
+      import_fs8.default.appendFileSync(logPath, `[${(/* @__PURE__ */ new Date()).toISOString()}] [SEED] Please change this password immediately after first login.
+`);
       const email = "sabbirsuperadmin@lesoft.local";
       const { data: authUser, error: authErr } = await supabaseAdmin.auth.admin.createUser({
         email,
-        password: DEFAULT_PASSWORD,
+        password: generatedPassword,
+        // Supabase Auth uses this for the Auth session
         email_confirm: true,
         user_metadata: { username: "sabbirsuperadmin", full_name: "Super Admin", role: "superadmin" }
       });
@@ -106579,22 +113279,63 @@ async function checkAndSeedSuperAdmin() {
         });
         await supabase_default.from("users").update({
           role: "superadmin",
-          // role: not encrypted (structural)
+          // Structural field — not encrypted
           group_id: groupId,
-          password_hash: DEFAULT_HASH,
-          // already hashed
+          password_hash: generatedHash,
+          // bcrypt hash — stored as-is (already hashed)
           is_active: true,
           ...encryptedProfile
         }).eq("auth_id", authUser.user.id);
-        console.log("[SEED] Super Admin account created with encrypted profile + password hash.");
+        console.log("[SEED] Super Admin account created with random password and encrypted profile.");
+        const allWindows = import_electron10.BrowserWindow.getAllWindows();
+        const targetWindow = allWindows.length > 0 ? allWindows[0] : void 0;
+        import_electron10.dialog.showMessageBoxSync(targetWindow || {}, {
+          type: "info",
+          title: "\u{1F510} LE-SOFT \u2014 First Launch Setup",
+          message: "Super Admin Account Created",
+          detail: [
+            "A secure random password has been generated for your superadmin account.",
+            "",
+            `Username: sabbirsuperadmin`,
+            `Password: ${generatedPassword}`,
+            "",
+            "\u26A0\uFE0F  This password is shown ONCE. Please write it down and change it immediately after logging in.",
+            "",
+            "The password has also been saved to: userData/app.log"
+          ].join("\n"),
+          buttons: ["I have saved my password \u2014 Continue"],
+          defaultId: 0,
+          noLink: true
+        });
       }
     } else if (!existing.password_hash || !existing.password_hash.startsWith("$2")) {
+      const repairedPassword = generateFirstTimePassword();
+      const repairedHash = await import_bcryptjs2.default.hash(repairedPassword, BCRYPT_ROUNDS);
+      const logPath = import_path8.default.join(import_electron10.app.getPath("userData"), "app.log");
+      import_fs8.default.appendFileSync(logPath, `[${(/* @__PURE__ */ new Date()).toISOString()}] [SEED] Password hash repaired. New password: ${repairedPassword}
+`);
       await supabase_default.from("users").update({
-        password_hash: DEFAULT_HASH,
+        password_hash: repairedHash,
         group_id: groupId,
         role: "superadmin"
       }).eq("id", existing.id);
-      console.log("[SEED] Super Admin password hash patched.");
+      console.log("[SEED] Super Admin password hash repaired with a new random password. Check app.log.");
+      import_electron10.dialog.showMessageBoxSync({}, {
+        type: "warning",
+        title: "\u26A0\uFE0F  LE-SOFT \u2014 Account Repair",
+        message: "Super Admin Password Reset",
+        detail: [
+          "Your superadmin account had a missing or invalid password hash.",
+          "A new random password has been generated.",
+          "",
+          `New Password: ${repairedPassword}`,
+          "",
+          "Please log in with this password and change it immediately.",
+          "The password has also been saved to: userData/app.log"
+        ].join("\n"),
+        buttons: ["OK"],
+        noLink: true
+      });
     }
   } catch (e2) {
     console.warn("[SEED] Super Admin seeder skipped:", e2.message);
@@ -106663,6 +113404,17 @@ async function writeAuditLog(params) {
   }
 }
 function registerHandlers() {
+  try {
+    const _origHandle = import_electron10.ipcMain.handle.bind(import_electron10.ipcMain);
+    import_electron10.ipcMain.handle = (channel, listener) => {
+      try {
+        import_electron10.ipcMain.removeHandler(channel);
+      } catch (e2) {
+      }
+      return _origHandle(channel, listener);
+    };
+  } catch (e2) {
+  }
   import_electron10.ipcMain.handle("ping-supabase", async () => {
     try {
       const { error } = await supabase_default.from("users").select("id").limit(1);
@@ -107616,8 +114368,8 @@ function registerHandlers() {
     if (username) {
       updatePayload.username = username;
     }
-    if (groupId) {
-      updatePayload.group_id = parseInt(groupId);
+    if (groupId !== void 0) {
+      updatePayload.group_id = groupId ? parseInt(groupId) : null;
     }
     const { data: row } = await supabaseAdmin.from("users").select("auth_id").eq("id", id).single();
     try {
@@ -107746,6 +114498,15 @@ function registerHandlers() {
     recordFailedLogin(username);
     return { success: false, error: "Invalid username or password." };
   });
+  import_electron10.ipcMain.handle("clear-session", async () => {
+    try {
+      await supabase_default.auth.signOut();
+      clearSession();
+      return { success: true };
+    } catch (e2) {
+      return { success: false, error: String(e2) };
+    }
+  });
   import_electron10.ipcMain.handle("get-active-sessions", async () => {
     const { data: data2, error } = await supabase_default.from("users").select("*").eq("is_online", true);
     if (error) return { success: false, error: error.message };
@@ -107794,6 +114555,9 @@ function registerHandlers() {
     return { success: true };
   });
   import_electron10.ipcMain.handle("clear-database", async (_e, { section, password, username }) => {
+    if (!section || !password || !username) {
+      return { success: false, error: "Missing required fields: section, password, or username." };
+    }
     if (!supabaseAdmin) return { success: false, error: "Database Admin Key not configured in settings." };
     const emailToUse = username.includes("@") ? username : `${username}@lesoft.local`;
     const { error: authError } = await supabaseAdmin.auth.signInWithPassword({
@@ -107867,16 +114631,15 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("save-supabase-config", async (_e, newConfig) => {
     try {
       const currentConfigPath = import_path8.default.join(import_electron10.app.getPath("userData"), "supabase-config.json");
-      let configToSave = {
-        url: "https://ildkkgjrolcjijwfokek.supabase.co",
-        anonKey: "***REDACTED_SUPABASE_ANON_JWT***",
-        serviceRoleKey: newConfig.serviceRoleKey || ""
-      };
+      let existing = {};
       if (import_fs8.default.existsSync(currentConfigPath)) {
-        const existing = JSON.parse(import_fs8.default.readFileSync(currentConfigPath, "utf8"));
-        configToSave = { ...existing, ...configToSave };
+        existing = JSON.parse(import_fs8.default.readFileSync(currentConfigPath, "utf8"));
       }
-      import_fs8.default.writeFileSync(currentConfigPath, JSON.stringify(configToSave, null, 2), "utf8");
+      const merged = { ...existing };
+      if (newConfig.url) merged.url = newConfig.url;
+      if (newConfig.anonKey) merged.anonKey = newConfig.anonKey;
+      if (newConfig.serviceRoleKey) merged.serviceRoleKey = newConfig.serviceRoleKey;
+      import_fs8.default.writeFileSync(currentConfigPath, JSON.stringify(merged, null, 2), "utf8");
       return { success: true };
     } catch (e2) {
       return { success: false, error: e2.message };
@@ -107895,13 +114658,13 @@ function registerHandlers() {
   });
   import_electron10.ipcMain.handle("create-user-group", async (_e, group) => {
     if (!supabaseAdmin) throw new Error("Database Admin Key not configured in settings.");
-    const { data: data2, error } = await supabaseAdmin.from("user_groups").insert({ name: group.name, description: group.description || "", permissions: JSON.stringify(group.permissions || {}) }).select("id").single();
+    const { data: data2, error } = await supabaseAdmin.from("user_groups").insert({ name: group.name, description: group.description || "", permissions: group.permissions || {} }).select("id").single();
     if (error) throw error;
     return { success: true, id: data2.id };
   });
   import_electron10.ipcMain.handle("update-user-group", async (_e, group) => {
     if (!supabaseAdmin) throw new Error("Database Admin Key not configured in settings.");
-    const { error } = await supabaseAdmin.from("user_groups").update({ name: group.name, description: group.description || "", permissions: JSON.stringify(group.permissions || {}) }).eq("id", group.id);
+    const { error } = await supabaseAdmin.from("user_groups").update({ name: group.name, description: group.description || "", permissions: group.permissions || {} }).eq("id", group.id);
     if (error) throw error;
     return { success: true };
   });
@@ -107943,7 +114706,13 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("pick-image", async () => {
     const result = await import_electron10.dialog.showOpenDialog({ properties: ["openFile"], filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp", "bmp"] }] });
     if (result.canceled || result.filePaths.length === 0) return null;
-    return result.filePaths[0];
+    const filePath = result.filePaths[0];
+    try {
+      return await uploadOptimizedImage(import_fs8.default.readFileSync(filePath), import_path8.default.basename(filePath, import_path8.default.extname(filePath)) || "product");
+    } catch (e2) {
+      console.error("[IPC] Product image upload failed:", e2);
+      return null;
+    }
   });
   import_electron10.ipcMain.handle("pick-chat-file", async () => {
     const result = await import_electron10.dialog.showOpenDialog({ properties: ["openFile"], filters: [{ name: "All Files", extensions: ["*"] }, { name: "Images", extensions: ["jpg", "png", "gif", "webp"] }, { name: "Docs", extensions: ["pdf", "doc", "docx", "xls", "xlsx", "txt"] }] });
@@ -108157,45 +114926,7 @@ function registerHandlers() {
     enqueue({
       table: "bill_shipping",
       operation: "custom",
-      // Use custom queue op or a wrapper
-      data: data2,
-      onSuccess: async () => {
-        try {
-          const { data: b } = await supabase_default.from("bills").select("id").eq("invoice_number", data2.invoice_number).maybeSingle();
-          const realBillId = b?.id || data2.bill_id;
-          const { data: sh, error } = await supabase_default.from("bill_shipping").upsert({
-            bill_id: realBillId,
-            ship_to_name: data2.ship_to_name,
-            ship_to_address: data2.ship_to_address,
-            ship_to_phone: data2.ship_to_phone || "",
-            ship_from_name: data2.ship_from_name || "",
-            ship_from_address: data2.ship_from_address || "",
-            shipping_charge: data2.shipping_charge || 0,
-            updated_by: data2.updated_by,
-            status: "pending_payment"
-          }, { onConflict: "bill_id" }).select("id").single();
-          if (error) throw error;
-          await supabase_default.from("shipping_status_log").insert({
-            shipment_id: sh.id,
-            bill_id: realBillId,
-            status: "pending_payment",
-            note: "Shipping order created",
-            updated_by: data2.updated_by,
-            updated_by_role: data2.user_role || "cashier"
-          });
-          await writeAuditLog({
-            module: "Shipping",
-            action: "SHIPPING_CREATED",
-            entity_type: "bill",
-            entity_id: realBillId,
-            description: `Shipping added. Destination: ${data2.ship_to_address}`,
-            new_value: data2,
-            performed_by: data2.updated_by
-          });
-        } catch (e2) {
-          console.error("[add-bill-shipping] Background write failed:", e2);
-        }
-      }
+      data: data2
     });
     return { success: true, queued: true };
   });
@@ -108231,11 +114962,8 @@ function registerHandlers() {
   });
   import_electron10.ipcMain.handle("upload-packaging-image", async (_e, { shipmentId, billId, imageBase64, updatedBy, userRole }) => {
     try {
-      const imgDir = import_path8.default.join(import_electron10.app.getPath("userData"), "packaging_images");
-      if (!import_fs8.default.existsSync(imgDir)) import_fs8.default.mkdirSync(imgDir, { recursive: true });
-      const filename = `ship_${shipmentId}_${Date.now()}.jpg`;
-      const imgPath = import_path8.default.join(imgDir, filename);
-      import_fs8.default.writeFileSync(imgPath, Buffer.from(imageBase64.replace(/^data:image\/\w+;base64,/, ""), "base64"));
+      const buffer = Buffer.from(imageBase64.replace(/^data:image\/\w+;base64,/, ""), "base64");
+      const imgPath = await uploadOptimizedImage(buffer, `ship_${shipmentId}`);
       await supabase_default.from("bill_shipping").update({ packaging_image_path: imgPath, updated_by: updatedBy, status: "ready_to_ship", updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", shipmentId);
       await supabase_default.from("shipping_status_log").insert({ shipment_id: shipmentId, bill_id: billId, status: "ready_to_ship", note: "Packaging photo uploaded, ready to ship", image_path: imgPath, updated_by: updatedBy, updated_by_role: userRole });
       await writeAuditLog({ module: "Shipping", action: "PACKAGING_IMAGE_UPLOADED", entity_type: "shipment", entity_id: shipmentId, description: `Photo uploaded by ${updatedBy}`, performed_by: updatedBy });
@@ -108247,8 +114975,15 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("get-machine-id", async () => getMachineId2());
   import_electron10.ipcMain.handle("check-license", async () => isLicensed());
   import_electron10.ipcMain.handle("activate-license", async (_e, key) => {
-    if (!key || typeof key !== "string" || key.trim().length < 10) return { success: false, error: "Invalid license key format" };
-    return saveLicense(key.trim());
+    if (!key || typeof key !== "string" || key.trim().length < 10)
+      return { success: false, error: "Invalid license key format" };
+    const result = saveLicense(key.trim());
+    if (!result.success) return result;
+    const credResult = decryptEmbeddedCredentials();
+    if (!credResult) {
+      console.warn("[LICENSE] License activated but credential decryption failed. User may need to enter credentials manually.");
+    }
+    return { success: true, credentialsDecrypted: credResult };
   });
   import_electron10.ipcMain.handle("get-db-monitoring", async () => {
     const [products, bills, users, vouchers, makeOrders] = await Promise.all([
@@ -108469,20 +115204,18 @@ function registerHandlers() {
     import_electron10.app.relaunch();
     import_electron10.app.exit();
   });
-  let autoUpdater2 = null;
   try {
-    autoUpdater2 = require("electron-updater").autoUpdater;
-    autoUpdater2.autoDownload = false;
-    autoUpdater2.autoInstallOnAppQuit = true;
+    import_electron_updater2.autoUpdater.autoDownload = false;
+    import_electron_updater2.autoUpdater.autoInstallOnAppQuit = true;
     const broadcast = (payload) => import_electron10.BrowserWindow.getAllWindows().forEach((w) => w.webContents.send("update-status", payload));
-    autoUpdater2.on("update-available", (info) => broadcast({ status: "available", info }));
-    autoUpdater2.on("update-not-available", () => broadcast({ status: "up-to-date" }));
-    autoUpdater2.on("download-progress", (progress) => broadcast({ status: "downloading", progress }));
-    autoUpdater2.on("update-downloaded", () => broadcast({ status: "ready" }));
-    autoUpdater2.on("error", (err) => broadcast({ status: "error", error: err?.message || "Update failed" }));
+    import_electron_updater2.autoUpdater.on("update-available", (info) => broadcast({ status: "available", info }));
+    import_electron_updater2.autoUpdater.on("update-not-available", () => broadcast({ status: "up-to-date" }));
+    import_electron_updater2.autoUpdater.on("download-progress", (progress) => broadcast({ status: "downloading", progress }));
+    import_electron_updater2.autoUpdater.on("update-downloaded", () => broadcast({ status: "ready" }));
+    import_electron_updater2.autoUpdater.on("error", (err) => broadcast({ status: "error", error: err?.message || "Update failed" }));
     setTimeout(() => {
       try {
-        autoUpdater2.checkForUpdates();
+        import_electron_updater2.autoUpdater.checkForUpdates();
       } catch {
       }
     }, 1e4);
@@ -108490,26 +115223,26 @@ function registerHandlers() {
     console.warn("electron-updater not available");
   }
   import_electron10.ipcMain.handle("check-for-update", async () => {
-    if (!autoUpdater2) return { status: "unavailable" };
+    if (!import_electron_updater2.autoUpdater) return { status: "unavailable" };
     try {
-      await autoUpdater2.checkForUpdates();
+      await import_electron_updater2.autoUpdater.checkForUpdates();
       return { status: "checking" };
     } catch (e2) {
       return { status: "error", message: e2.message };
     }
   });
   import_electron10.ipcMain.handle("download-update", async () => {
-    if (!autoUpdater2) return { status: "unavailable" };
+    if (!import_electron_updater2.autoUpdater) return { status: "unavailable" };
     try {
-      await autoUpdater2.downloadUpdate();
+      await import_electron_updater2.autoUpdater.downloadUpdate();
       return { status: "downloading" };
     } catch (e2) {
       return { status: "error", message: e2.message };
     }
   });
   import_electron10.ipcMain.handle("install-update", async () => {
-    if (!autoUpdater2) return { status: "unavailable" };
-    autoUpdater2.quitAndInstall();
+    if (!import_electron_updater2.autoUpdater) return { status: "unavailable" };
+    import_electron_updater2.autoUpdater.quitAndInstall();
     return { status: "installing" };
   });
   import_electron10.ipcMain.handle("get-network-config", async () => ({}));
@@ -109235,11 +115968,11 @@ function registerHandlers() {
     if (!machineId || typeof machineId !== "string" || !machineId.trim().startsWith("LE-")) {
       return { success: false, error: 'Invalid Machine ID \u2014 must start with "LE-"' };
     }
-    const GENERATION_SECRET = "***REDACTED_GENERATION_SECRET***";
+    const GENERATION_SECRET2 = "***REDACTED_GENERATION_SECRET***";
     const VERIFICATION_SALT2 = "LE-SOFT-2026-VERIFY-SALT-xK9mQ2";
     const id = machineId.trim();
-    const prefix = import_crypto5.default.createHmac("sha256", VERIFICATION_SALT2).update(id).digest("hex").substring(0, 8).toUpperCase();
-    const body = import_crypto5.default.createHmac("sha256", GENERATION_SECRET).update(id).digest("hex").substring(0, 24).toUpperCase();
+    const prefix = import_crypto6.default.createHmac("sha256", VERIFICATION_SALT2).update(id).digest("hex").substring(0, 8).toUpperCase();
+    const body = import_crypto6.default.createHmac("sha256", GENERATION_SECRET2).update(id).digest("hex").substring(0, 24).toUpperCase();
     const formatted = (prefix + body).match(/.{1,4}/g).join("-");
     return { success: true, key: formatted };
   });
@@ -109248,23 +115981,23 @@ function registerHandlers() {
 // electron/main.ts
 function setupAutoUpdater() {
   if (!import_electron11.app.isPackaged) return;
-  import_electron_updater.autoUpdater.logger = null;
-  import_electron_updater.autoUpdater.autoDownload = false;
-  import_electron_updater.autoUpdater.autoInstallOnAppQuit = true;
+  import_electron_updater3.autoUpdater.logger = null;
+  import_electron_updater3.autoUpdater.autoDownload = false;
+  import_electron_updater3.autoUpdater.autoInstallOnAppQuit = true;
   const broadcast = (data2) => {
     import_electron11.BrowserWindow.getAllWindows().forEach((win) => {
       if (!win.isDestroyed()) win.webContents.send("update-status", data2);
     });
   };
-  import_electron_updater.autoUpdater.on("checking-for-update", () => broadcast({ status: "checking" }));
-  import_electron_updater.autoUpdater.on("update-not-available", () => broadcast({ status: "up-to-date" }));
-  import_electron_updater.autoUpdater.on("update-available", (info) => broadcast({ status: "available", info }));
-  import_electron_updater.autoUpdater.on("error", (err) => {
+  import_electron_updater3.autoUpdater.on("checking-for-update", () => broadcast({ status: "checking" }));
+  import_electron_updater3.autoUpdater.on("update-not-available", () => broadcast({ status: "up-to-date" }));
+  import_electron_updater3.autoUpdater.on("update-available", (info) => broadcast({ status: "available", info }));
+  import_electron_updater3.autoUpdater.on("error", (err) => {
     console.error("[Updater] Error:", err.message);
     broadcast({ status: "error", message: err.message });
   });
-  import_electron_updater.autoUpdater.on("download-progress", (prog) => broadcast({ status: "downloading", progress: prog }));
-  import_electron_updater.autoUpdater.on("update-downloaded", (info) => broadcast({ status: "ready", info }));
+  import_electron_updater3.autoUpdater.on("download-progress", (prog) => broadcast({ status: "downloading", progress: prog }));
+  import_electron_updater3.autoUpdater.on("update-downloaded", (info) => broadcast({ status: "ready", info }));
   const performManualMacCheck = async () => {
     try {
       const response = await fetch("https://api.github.com/repos/sabbir-404/Leading-Edge-ECO-System/releases/latest");
@@ -109302,7 +116035,7 @@ function setupAutoUpdater() {
   };
   import_electron11.ipcMain.handle("check-for-update", async () => {
     try {
-      await import_electron_updater.autoUpdater.checkForUpdates();
+      await import_electron_updater3.autoUpdater.checkForUpdates();
       return { success: true };
     } catch (e2) {
       if (process.platform === "darwin") {
@@ -109314,18 +116047,18 @@ function setupAutoUpdater() {
   });
   import_electron11.ipcMain.handle("download-update", async () => {
     try {
-      await import_electron_updater.autoUpdater.downloadUpdate();
+      await import_electron_updater3.autoUpdater.downloadUpdate();
       return { success: true };
     } catch (e2) {
       return { success: false, error: e2.message };
     }
   });
   import_electron11.ipcMain.handle("install-update", () => {
-    import_electron_updater.autoUpdater.quitAndInstall(false, true);
+    import_electron_updater3.autoUpdater.quitAndInstall(false, true);
   });
   import_electron11.ipcMain.handle("get-app-version", () => import_electron11.app.getVersion());
   setTimeout(() => {
-    import_electron_updater.autoUpdater.checkForUpdates().catch((e2) => {
+    import_electron_updater3.autoUpdater.checkForUpdates().catch((e2) => {
       if (process.platform === "darwin") {
         performManualMacCheck();
       }
@@ -109464,6 +116197,12 @@ import_electron11.app.whenReady().then(() => {
   const log = (msg) => import_fs9.default.appendFileSync(logPath, `[${(/* @__PURE__ */ new Date()).toISOString()}] ${msg}
 `);
   log("App starting...");
+  try {
+    registerHandlers();
+    log("IPC handlers registered");
+  } catch (err) {
+    log(`Failed to register IPC handlers early: ${err.message}`);
+  }
   createWindow();
   log("Window created call done");
   (async () => {
@@ -109493,7 +116232,6 @@ import_electron11.app.whenReady().then(() => {
       registerDevice();
       startHeartbeat(6e4);
       startBroadcastListener();
-      registerHandlers();
       setupAutoUpdater();
       log("Background services registered");
     } catch (e2) {
@@ -109509,7 +116247,11 @@ import_electron11.app.whenReady().then(() => {
 import_electron11.app.on("before-quit", async (event) => {
   event.preventDefault();
   console.log("[App] Shutting down \u2014 flushing write queue...");
-  await flush();
+  try {
+    await flush();
+  } catch (e2) {
+    console.error("[App] Flush failed on quit:", e2.message);
+  }
   clearAll();
   clearEncryptionKey();
   console.log("[App] Cleanup done. Quitting.");
@@ -109521,6 +116263,84 @@ import_electron11.app.on("window-all-closed", () => {
   }
 });
 /*! Bundled license information:
+
+sharp/lib/is.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/libvips.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/sharp.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/constructor.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/input.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/resize.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/composite.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/operation.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/colour.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/channel.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/output.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/utility.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
+
+sharp/lib/index.js:
+  (*!
+    Copyright 2013 Lovell Fuller and others.
+    SPDX-License-Identifier: Apache-2.0
+  *)
 
 web-streams-polyfill/dist/ponyfill.es2018.js:
   (**
