@@ -492,7 +492,7 @@ var init_tslib_es6 = __esm({
       };
       return __assign.apply(this, arguments);
     };
-    __createBinding = Object.create ? function(o, m2, k, k2) {
+    __createBinding = Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -501,13 +501,13 @@ var init_tslib_es6 = __esm({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    };
-    __setModuleDefault = Object.create ? function(o, v) {
+    });
+    __setModuleDefault = Object.create ? (function(o, v) {
       Object.defineProperty(o, "default", { enumerable: true, value: v });
-    } : function(o, v) {
+    }) : function(o, v) {
       o["default"] = v;
     };
     ownKeys = function(o) {
@@ -1346,17 +1346,24 @@ var require_transformers = __commonJS({
           return (0, exports2.toJson)(value);
         case PostgresTypes.timestamp:
           return (0, exports2.toTimestampString)(value);
+        // Format to be consistent with PostgREST
         case PostgresTypes.abstime:
+        // To allow users to cast it based on Timezone
         case PostgresTypes.date:
+        // To allow users to cast it based on Timezone
         case PostgresTypes.daterange:
         case PostgresTypes.int4range:
         case PostgresTypes.int8range:
         case PostgresTypes.money:
         case PostgresTypes.reltime:
+        // To allow users to cast it based on Timezone
         case PostgresTypes.text:
         case PostgresTypes.time:
+        // To allow users to cast it based on Timezone
         case PostgresTypes.timestamptz:
+        // To allow users to cast it based on Timezone
         case PostgresTypes.timetz:
+        // To allow users to cast it based on Timezone
         case PostgresTypes.tsrange:
         case PostgresTypes.tstzrange:
           return noop3(value);
@@ -4830,9 +4837,9 @@ Option 2: Install and provide the "ws" package:
         result.params = options === null || options === void 0 ? void 0 : options.params;
         result.logger = options === null || options === void 0 ? void 0 : options.logger;
         result.heartbeatCallback = this._wrapHeartbeatCallback(options === null || options === void 0 ? void 0 : options.heartbeatCallback);
-        result.reconnectAfterMs = (_f = options === null || options === void 0 ? void 0 : options.reconnectAfterMs) !== null && _f !== void 0 ? _f : (tries) => {
+        result.reconnectAfterMs = (_f = options === null || options === void 0 ? void 0 : options.reconnectAfterMs) !== null && _f !== void 0 ? _f : ((tries) => {
           return RECONNECT_INTERVALS[tries - 1] || DEFAULT_RECONNECT_FALLBACK;
-        };
+        });
         let defaultEncode;
         let defaultDecode;
         const vsn = (_g = options === null || options === void 0 ? void 0 : options.vsn) !== null && _g !== void 0 ? _g : constants_1.DEFAULT_VSN;
@@ -13250,6 +13257,8 @@ var require_semver = __commonJS({
             this.inc("patch", identifier, identifierBase);
             this.inc("pre", identifier, identifierBase);
             break;
+          // If the input is a non-prerelease version, this acts the same as
+          // prepatch.
           case "prerelease":
             if (this.prerelease.length === 0) {
               this.inc("patch", identifier, identifierBase);
@@ -13283,6 +13292,8 @@ var require_semver = __commonJS({
             }
             this.prerelease = [];
             break;
+          // This probably shouldn't be used publicly.
+          // 1.0.0 'pre' would become 1.0.0-0 which is the wrong direction.
           case "pre": {
             const base = Number(identifierBase) ? 1 : 0;
             if (this.prerelease.length === 0) {
@@ -29344,8 +29355,11 @@ var require_packet = __commonJS({
               }
               break;
             case 4:
+            // WKBMultiPoint
             case 5:
+            // WKBMultiLineString
             case 6:
+            // WKBMultiPolygon
             case 7:
               if (offset + 4 > bufferLength) {
                 return null;
@@ -36900,14 +36914,14 @@ var require_connection2 = __commonJS({
       for (let i2 = 0; functionsToWrap && i2 < functionsToWrap.length; i2++) {
         const func = functionsToWrap[i2];
         if (typeof BaseConnection.prototype[func] === "function" && PromiseConnection.prototype[func] === void 0) {
-          PromiseConnection.prototype[func] = /* @__PURE__ */ function factory(funcName) {
+          PromiseConnection.prototype[func] = /* @__PURE__ */ (function factory(funcName) {
             return function() {
               return BaseConnection.prototype[funcName].apply(
                 this.connection,
                 arguments
               );
             };
-          }(func);
+          })(func);
         }
       }
     })([
@@ -37400,11 +37414,11 @@ var require_pool2 = __commonJS({
       for (let i2 = 0; functionsToWrap && i2 < functionsToWrap.length; i2++) {
         const func = functionsToWrap[i2];
         if (typeof BasePool.prototype[func] === "function" && PromisePool.prototype[func] === void 0) {
-          PromisePool.prototype[func] = /* @__PURE__ */ function factory(funcName) {
+          PromisePool.prototype[func] = /* @__PURE__ */ (function factory(funcName) {
             return function() {
               return BasePool.prototype[funcName].apply(this.pool, arguments);
             };
-          }(func);
+          })(func);
         }
       }
     })([
@@ -37988,14 +38002,14 @@ var require_promise = __commonJS({
       for (let i2 = 0; functionsToWrap && i2 < functionsToWrap.length; i2++) {
         const func = functionsToWrap[i2];
         if (typeof PoolCluster.prototype[func] === "function" && PromisePoolCluster.prototype[func] === void 0) {
-          PromisePoolCluster.prototype[func] = /* @__PURE__ */ function factory(funcName) {
+          PromisePoolCluster.prototype[func] = /* @__PURE__ */ (function factory(funcName) {
             return function() {
               return PoolCluster.prototype[funcName].apply(
                 this.poolCluster,
                 arguments
               );
             };
-          }(func);
+          })(func);
         }
       }
     })(["add", "remove"]);
@@ -39693,11 +39707,11 @@ var require_src = __commonJS({
   }
 });
 
-// node_modules/gaxios/node_modules/agent-base/dist/helpers.js
+// node_modules/agent-base/dist/helpers.js
 var require_helpers3 = __commonJS({
-  "node_modules/gaxios/node_modules/agent-base/dist/helpers.js"(exports2) {
+  "node_modules/agent-base/dist/helpers.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -39706,13 +39720,13 @@ var require_helpers3 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
-    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? function(o, v) {
+    }));
+    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? (function(o, v) {
       Object.defineProperty(o, "default", { enumerable: true, value: v });
-    } : function(o, v) {
+    }) : function(o, v) {
       o["default"] = v;
     });
     var __importStar2 = exports2 && exports2.__importStar || function(mod) {
@@ -39763,11 +39777,11 @@ var require_helpers3 = __commonJS({
   }
 });
 
-// node_modules/gaxios/node_modules/agent-base/dist/index.js
+// node_modules/agent-base/dist/index.js
 var require_dist = __commonJS({
-  "node_modules/gaxios/node_modules/agent-base/dist/index.js"(exports2) {
+  "node_modules/agent-base/dist/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -39776,13 +39790,13 @@ var require_dist = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
-    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? function(o, v) {
+    }));
+    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? (function(o, v) {
       Object.defineProperty(o, "default", { enumerable: true, value: v });
-    } : function(o, v) {
+    }) : function(o, v) {
       o["default"] = v;
     });
     var __importStar2 = exports2 && exports2.__importStar || function(mod) {
@@ -39919,9 +39933,9 @@ var require_dist = __commonJS({
   }
 });
 
-// node_modules/gaxios/node_modules/https-proxy-agent/dist/parse-proxy-response.js
+// node_modules/https-proxy-agent/dist/parse-proxy-response.js
 var require_parse_proxy_response = __commonJS({
-  "node_modules/gaxios/node_modules/https-proxy-agent/dist/parse-proxy-response.js"(exports2) {
+  "node_modules/https-proxy-agent/dist/parse-proxy-response.js"(exports2) {
     "use strict";
     var __importDefault2 = exports2 && exports2.__importDefault || function(mod) {
       return mod && mod.__esModule ? mod : { "default": mod };
@@ -40015,11 +40029,11 @@ var require_parse_proxy_response = __commonJS({
   }
 });
 
-// node_modules/gaxios/node_modules/https-proxy-agent/dist/index.js
+// node_modules/https-proxy-agent/dist/index.js
 var require_dist2 = __commonJS({
-  "node_modules/gaxios/node_modules/https-proxy-agent/dist/index.js"(exports2) {
+  "node_modules/https-proxy-agent/dist/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -40028,13 +40042,13 @@ var require_dist2 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
-    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? function(o, v) {
+    }));
+    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? (function(o, v) {
       Object.defineProperty(o, "default", { enumerable: true, value: v });
-    } : function(o, v) {
+    }) : function(o, v) {
       o["default"] = v;
     });
     var __importStar2 = exports2 && exports2.__importStar || function(mod) {
@@ -40214,7 +40228,7 @@ var require_ponyfill_es2018 = __commonJS({
   "node_modules/web-streams-polyfill/dist/ponyfill.es2018.js"(exports2, module2) {
     (function(global2, factory) {
       typeof exports2 === "object" && typeof module2 !== "undefined" ? factory(exports2) : typeof define === "function" && define.amd ? define(["exports"], factory) : (global2 = typeof globalThis !== "undefined" ? globalThis : global2 || self, factory(global2.WebStreamsPolyfill = {}));
-    })(exports2, function(exports3) {
+    })(exports2, (function(exports3) {
       "use strict";
       function noop3() {
         return void 0;
@@ -40819,9 +40833,9 @@ var require_ponyfill_es2018 = __commonJS({
         const syncIterable = {
           [Symbol.iterator]: () => syncIteratorRecord.iterator
         };
-        const asyncIterator = async function* () {
+        const asyncIterator = (async function* () {
           return yield* syncIterable;
-        }();
+        })();
         const nextMethod = asyncIterator.next;
         return { iterator: asyncIterator, nextMethod, done: false };
       }
@@ -44480,7 +44494,7 @@ var require_ponyfill_es2018 = __commonJS({
       exports3.WritableStream = WritableStream2;
       exports3.WritableStreamDefaultController = WritableStreamDefaultController;
       exports3.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
-    });
+    }));
   }
 });
 
@@ -45246,6 +45260,7 @@ var init_multipart_parser = __esm({
               state = S.HEADER_FIELD;
               mark("onHeaderField");
               index2 = 0;
+            // falls through
             case S.HEADER_FIELD:
               if (c === CR) {
                 clear("onHeaderField");
@@ -45275,6 +45290,7 @@ var init_multipart_parser = __esm({
               }
               mark("onHeaderValue");
               state = S.HEADER_VALUE;
+            // falls through
             case S.HEADER_VALUE:
               if (c === CR) {
                 dataCallback("onHeaderValue", true);
@@ -45298,6 +45314,7 @@ var init_multipart_parser = __esm({
             case S.PART_DATA_START:
               state = S.PART_DATA;
               mark("onPartData");
+            // falls through
             case S.PART_DATA:
               previousIndex = index2;
               if (index2 === 0) {
@@ -47127,7 +47144,7 @@ Content-Type: ${partContentType}\r
 var require_src2 = __commonJS({
   "node_modules/gaxios/build/cjs/src/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -47136,10 +47153,10 @@ var require_src2 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
+    }));
     var __exportStar2 = exports2 && exports2.__exportStar || function(m2, exports3) {
       for (var p in m2) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports3, p)) __createBinding2(exports3, m2, p);
     };
@@ -47435,7 +47452,7 @@ var require_bignumber = __commonJS({
         BigNumber2.minimum = BigNumber2.min = function() {
           return maxOrMin(arguments, 1);
         };
-        BigNumber2.random = function() {
+        BigNumber2.random = (function() {
           var pow2_53 = 9007199254740992;
           var random53bitInt = Math.random() * pow2_53 & 2097151 ? function() {
             return mathfloor(Math.random() * pow2_53);
@@ -47503,13 +47520,13 @@ var require_bignumber = __commonJS({
             rand.c = c;
             return rand;
           };
-        }();
+        })();
         BigNumber2.sum = function() {
           var i2 = 1, args = arguments, sum = new BigNumber2(args[0]);
           for (; i2 < args.length; ) sum = sum.plus(args[i2++]);
           return sum;
         };
-        convertBase = /* @__PURE__ */ function() {
+        convertBase = /* @__PURE__ */ (function() {
           var decimal = "0123456789";
           function toBaseOut(str, baseIn, baseOut, alphabet) {
             var j, arr = [0], arrL, i2 = 0, len = str.length;
@@ -47582,8 +47599,8 @@ var require_bignumber = __commonJS({
             }
             return str;
           };
-        }();
-        div = /* @__PURE__ */ function() {
+        })();
+        div = /* @__PURE__ */ (function() {
           function multiply(x2, k, base) {
             var m2, temp, xlo, xhi, carry = 0, i2 = x2.length, klo = k % SQRT_BASE, khi = k / SQRT_BASE | 0;
             for (x2 = x2.slice(); i2--; ) {
@@ -47724,7 +47741,7 @@ var require_bignumber = __commonJS({
             }
             return q;
           };
-        }();
+        })();
         function format(n, i2, rm, id) {
           var c0, e2, ne, len, str;
           if (rm == null) rm = ROUNDING_MODE;
@@ -47783,7 +47800,7 @@ var require_bignumber = __commonJS({
           }
           return n;
         }
-        parseNumeric = /* @__PURE__ */ function() {
+        parseNumeric = /* @__PURE__ */ (function() {
           var basePrefix = /^(-?)0([xbo])(?=\w[\w.]*$)/i, dotAfter = /^([^.]+)\.$/, dotBefore = /^\.([^.]+)$/, isInfinityOrNaN = /^-?(Infinity|NaN)$/, whitespaceOrPlus = /^\s*\+(?=[\w.])|^\s+|\s+$/g;
           return function(x2, str, isNum, b) {
             var base, s2 = isNum ? str : str.replace(whitespaceOrPlus, "");
@@ -47808,7 +47825,7 @@ var require_bignumber = __commonJS({
             }
             x2.c = x2.e = null;
           };
-        }();
+        })();
         function round(x2, sd, rm, r2) {
           var d, i2, j, k, n, ni, rd, xc = x2.c, pows10 = POWS_TEN;
           if (xc) {
@@ -48561,6 +48578,8 @@ var require_stringify = __commonJS({
           case "null":
           case "bigint":
             return String(value);
+          // If the type is 'object', we might be dealing with an object or an array or
+          // null.
           case "object":
             if (!value) {
               return "null";
@@ -48884,7 +48903,7 @@ var require_parse2 = __commonJS({
         if (ch) {
           error("Syntax error");
         }
-        return typeof reviver === "function" ? function walk(holder, key) {
+        return typeof reviver === "function" ? (function walk(holder, key) {
           var k, v, value2 = holder[key];
           if (value2 && typeof value2 === "object") {
             Object.keys(value2).forEach(function(k2) {
@@ -48897,7 +48916,7 @@ var require_parse2 = __commonJS({
             });
           }
           return reviver.call(holder, key, value2);
-        }({ "": result }, "") : result;
+        })({ "": result }, "") : result;
       };
     };
     module2.exports = json_parse;
@@ -49040,7 +49059,7 @@ var require_colours = __commonJS({
 var require_logging_utils = __commonJS({
   "node_modules/google-logging-utils/build/src/logging-utils.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -49049,16 +49068,16 @@ var require_logging_utils = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
-    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? function(o, v) {
+    }));
+    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? (function(o, v) {
       Object.defineProperty(o, "default", { enumerable: true, value: v });
-    } : function(o, v) {
+    }) : function(o, v) {
       o["default"] = v;
     });
-    var __importStar2 = exports2 && exports2.__importStar || /* @__PURE__ */ function() {
+    var __importStar2 = exports2 && exports2.__importStar || /* @__PURE__ */ (function() {
       var ownKeys5 = function(o) {
         ownKeys5 = Object.getOwnPropertyNames || function(o2) {
           var ar = [];
@@ -49076,7 +49095,7 @@ var require_logging_utils = __commonJS({
         __setModuleDefault2(result, mod);
         return result;
       };
-    }();
+    })();
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.env = exports2.DebugLogBackendBase = exports2.placeholder = exports2.AdhocDebugLogger = exports2.LogSeverity = void 0;
     exports2.getNodeBackend = getNodeBackend;
@@ -49329,7 +49348,7 @@ var require_logging_utils = __commonJS({
 var require_src3 = __commonJS({
   "node_modules/google-logging-utils/build/src/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -49338,10 +49357,10 @@ var require_src3 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
+    }));
     var __exportStar2 = exports2 && exports2.__exportStar || function(m2, exports3) {
       for (var p in m2) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports3, p)) __createBinding2(exports3, m2, p);
     };
@@ -49354,7 +49373,7 @@ var require_src3 = __commonJS({
 var require_src4 = __commonJS({
   "node_modules/gcp-metadata/build/src/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -49363,16 +49382,16 @@ var require_src4 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
-    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? function(o, v) {
+    }));
+    var __setModuleDefault2 = exports2 && exports2.__setModuleDefault || (Object.create ? (function(o, v) {
       Object.defineProperty(o, "default", { enumerable: true, value: v });
-    } : function(o, v) {
+    }) : function(o, v) {
       o["default"] = v;
     });
-    var __importStar2 = exports2 && exports2.__importStar || /* @__PURE__ */ function() {
+    var __importStar2 = exports2 && exports2.__importStar || /* @__PURE__ */ (function() {
       var ownKeys5 = function(o) {
         ownKeys5 = Object.getOwnPropertyNames || function(o2) {
           var ar = [];
@@ -49390,7 +49409,7 @@ var require_src4 = __commonJS({
         __setModuleDefault2(result, mod);
         return result;
       };
-    }();
+    })();
     var __exportStar2 = exports2 && exports2.__exportStar || function(m2, exports3) {
       for (var p in m2) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports3, p)) __createBinding2(exports3, m2, p);
     };
@@ -49891,7 +49910,7 @@ var require_crypto2 = __commonJS({
 var require_crypto3 = __commonJS({
   "node_modules/google-auth-library/build/src/crypto/crypto.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -49900,10 +49919,10 @@ var require_crypto3 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
+    }));
     var __exportStar2 = exports2 && exports2.__exportStar || function(m2, exports3) {
       for (var p in m2) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports3, p)) __createBinding2(exports3, m2, p);
     };
@@ -56409,7 +56428,7 @@ var require_passthrough = __commonJS({
 var require_src5 = __commonJS({
   "node_modules/google-auth-library/build/src/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -56418,10 +56437,10 @@ var require_src5 = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
+    }));
     var __exportStar2 = exports2 && exports2.__exportStar || function(m2, exports3) {
       for (var p in m2) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports3, p)) __createBinding2(exports3, m2, p);
     };
@@ -74525,7 +74544,7 @@ var init_node = __esm({
         let wereFunctionsCalled = false;
         let remoteCallCount = 0;
         const afcToolsMap = await this.initAfcToolsMap(params);
-        return function(models, afcTools, params2) {
+        return (function(models, afcTools, params2) {
           return __asyncGenerator2(this, arguments, function* () {
             var _a7, e_1, _b2, _c2;
             var _d, _e;
@@ -74595,7 +74614,7 @@ var init_node = __esm({
               }
             }
           });
-        }(this, afcToolsMap, params);
+        })(this, afcToolsMap, params);
       }
       async generateContentInternal(params) {
         var _a6, _b, _c, _d;
@@ -76339,7 +76358,7 @@ var init_node = __esm({
     };
     APIResource._key = [];
     EMPTY = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.create(null));
-    createPathTagFunction = (pathEncoder = encodeURIPath) => function path11(statics, ...params) {
+    createPathTagFunction = (pathEncoder = encodeURIPath) => (function path11(statics, ...params) {
       if (statics.length === 1)
         return statics[0];
       let postPath = false;
@@ -76390,7 +76409,7 @@ ${path12}
 ${underline}`);
       }
       return path12;
-    };
+    });
     path7 = /* @__PURE__ */ createPathTagFunction(encodeURIPath);
     BaseInteractions = class extends APIResource {
       create(params, options) {
@@ -78901,6 +78920,7 @@ var init_decode = __esm({
           case EntityDecoderState.NamedEntity: {
             return this.result !== 0 && (this.decodeMode !== DecodingMode.Attribute || this.result === this.treeIndex) ? this.emitNotTerminatedNamedEntity() : 0;
           }
+          // Otherwise, emit a numeric entity if we have one.
           case EntityDecoderState.NumericDecimal: {
             return this.emitNumericEntity(0, 2);
           }
@@ -79173,6 +79193,7 @@ function renderNode(node, options) {
   switch (node.type) {
     case Root:
       return render(node.children, options);
+    // @ts-expect-error We don't use `Doctype` yet
     case Doctype:
     case Directive:
       return renderDirective(node);
@@ -80094,7 +80115,7 @@ var init_decode_codepoint2 = __esm({
       [159, 376]
     ]);
     fromCodePoint2 = // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, n/no-unsupported-features/es-builtins
-    (_a3 = String.fromCodePoint) !== null && _a3 !== void 0 ? _a3 : (codePoint) => {
+    (_a3 = String.fromCodePoint) !== null && _a3 !== void 0 ? _a3 : ((codePoint) => {
       let output = "";
       if (codePoint > 65535) {
         codePoint -= 65536;
@@ -80103,7 +80124,7 @@ var init_decode_codepoint2 = __esm({
       }
       output += String.fromCharCode(codePoint);
       return output;
-    };
+    });
   }
 });
 
@@ -80526,6 +80547,7 @@ var init_decode2 = __esm({
           case EntityDecoderState2.NamedEntity: {
             return this.result !== 0 && (this.decodeMode !== DecodingMode2.Attribute || this.result === this.treeIndex) ? this.emitNotTerminatedNamedEntity() : 0;
           }
+          // Otherwise, emit a numeric entity if we have one.
           case EntityDecoderState2.NumericDecimal: {
             return this.emitNumericEntity(0, 2);
           }
@@ -82130,7 +82152,7 @@ var init_attributes = __esm({
     init_esm5();
     init_esm6();
     hasOwn2 = // @ts-expect-error `hasOwn` is a standard object method
-    (_a4 = Object.hasOwn) !== null && _a4 !== void 0 ? _a4 : (object, prop2) => Object.prototype.hasOwnProperty.call(object, prop2);
+    (_a4 = Object.hasOwn) !== null && _a4 !== void 0 ? _a4 : ((object, prop2) => Object.prototype.hasOwnProperty.call(object, prop2));
     rspace = /\s+/;
     dataAttrPrefix = "data-";
     rboolean = /^(?:autofocus|autoplay|async|checked|controls|defer|disabled|hidden|loop|multiple|open|readonly|required|scoped|selected)$/i;
@@ -82325,6 +82347,7 @@ var require_parse3 = __commonJS({
       loop: while (selectorIndex < selector.length) {
         var firstChar = selector.charCodeAt(selectorIndex);
         switch (firstChar) {
+          // Whitespace
           case 32:
           case 9:
           case 10:
@@ -82337,6 +82360,7 @@ var require_parse3 = __commonJS({
             stripWhitespace(1);
             break;
           }
+          // Traversals
           case 62: {
             addTraversal(types_1.SelectorType.Child);
             stripWhitespace(1);
@@ -82357,6 +82381,7 @@ var require_parse3 = __commonJS({
             stripWhitespace(1);
             break;
           }
+          // Special attribute selectors: .class, #id
           case 46: {
             addSpecialAttribute("class", types_1.AttributeAction.Element);
             break;
@@ -82578,6 +82603,7 @@ var require_stringify2 = __commonJS({
     exports2.stringify = stringify2;
     function stringifyToken(token, index2, arr) {
       switch (token.type) {
+        // Simple types
         case types_1.SelectorType.Child:
           return index2 === 0 ? "> " : " > ";
         case types_1.SelectorType.Parent:
@@ -82657,7 +82683,7 @@ var require_stringify2 = __commonJS({
 var require_commonjs = __commonJS({
   "node_modules/css-what/lib/commonjs/index.js"(exports2) {
     "use strict";
-    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? function(o, m2, k, k2) {
+    var __createBinding2 = exports2 && exports2.__createBinding || (Object.create ? (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       var desc = Object.getOwnPropertyDescriptor(m2, k);
       if (!desc || ("get" in desc ? !m2.__esModule : desc.writable || desc.configurable)) {
@@ -82666,10 +82692,10 @@ var require_commonjs = __commonJS({
         } };
       }
       Object.defineProperty(o, k2, desc);
-    } : function(o, m2, k, k2) {
+    }) : (function(o, m2, k, k2) {
       if (k2 === void 0) k2 = k;
       o[k2] = m2[k];
-    });
+    }));
     var __exportStar2 = exports2 && exports2.__exportStar || function(m2, exports3) {
       for (var p in m2) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports3, p)) __createBinding2(exports3, m2, p);
     };
@@ -83450,6 +83476,7 @@ function compileGeneralSelector(next2, selector, options, context, compileToken2
     case import_css_what3.SelectorType.Pseudo: {
       return compilePseudoSelector(next2, selector, options, context, compileToken2);
     }
+    // Tags
     case import_css_what3.SelectorType.Tag: {
       if (selector.namespace != null) {
         throw new Error("Namespaced tag names are not yet supported by css-select");
@@ -83462,6 +83489,7 @@ function compileGeneralSelector(next2, selector, options, context, compileToken2
         return adapter2.getName(elem) === name && next2(elem);
       };
     }
+    // Traversal
     case import_css_what3.SelectorType.Descendant: {
       if (options.cacheResults === false || typeof WeakSet === "undefined") {
         return function descendant(elem) {
@@ -85754,6 +85782,7 @@ var init_decode3 = __esm({
           case EntityDecoderState3.NamedEntity: {
             return this.result !== 0 && (this.decodeMode !== DecodingMode3.Attribute || this.result === this.treeIndex) ? this.emitNotTerminatedNamedEntity() : 0;
           }
+          // Otherwise, emit a numeric entity if we have one.
           case EntityDecoderState3.NumericDecimal: {
             return this.emitNumericEntity(0, 2);
           }
@@ -91574,6 +91603,7 @@ function endTagInSelectInTable(p, token) {
 }
 function startTagInTemplate(p, token) {
   switch (token.tagID) {
+    // First, handle tags that can start without a mode change
     case TAG_ID.BASE:
     case TAG_ID.BASEFONT:
     case TAG_ID.BGSOUND:
@@ -91587,6 +91617,7 @@ function startTagInTemplate(p, token) {
       startTagInHead(p, token);
       break;
     }
+    // Re-process the token in the appropriate mode
     case TAG_ID.CAPTION:
     case TAG_ID.COLGROUP:
     case TAG_ID.TBODY:
@@ -112616,6 +112647,7 @@ var require_cache = __commonJS({
               break;
             }
           }
+          // eslint-disable-next-line no-fallthrough
           case "public":
           case "no-store":
           case "must-revalidate":
@@ -117829,7 +117861,7 @@ var require_fetch2 = __commonJS({
             fetchParams.controller.terminate(e2);
           }
         };
-        requestBody = async function* () {
+        requestBody = (async function* () {
           try {
             for await (const bytes of request.body.stream) {
               yield* processBodyChunk(bytes);
@@ -117838,7 +117870,7 @@ var require_fetch2 = __commonJS({
           } catch (err) {
             processBodyError(err);
           }
-        }();
+        })();
       }
       try {
         const { body, status, statusText, headersList, socket } = await dispatch({ body: requestBody });
@@ -135728,77 +135760,17 @@ import_electron11.app.on("window-all-closed", () => {
 /*! Bundled license information:
 
 sharp/lib/is.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/libvips.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/sharp.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/constructor.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/input.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/resize.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/composite.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/operation.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/colour.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/channel.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/output.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/utility.js:
-  (*!
-    Copyright 2013 Lovell Fuller and others.
-    SPDX-License-Identifier: Apache-2.0
-  *)
-
 sharp/lib/index.js:
   (*!
     Copyright 2013 Lovell Fuller and others.
@@ -135839,6 +135811,7 @@ fetch-blob/index.js:
   (*! fetch-blob. MIT License. Jimmy Wärting <https://jimmy.warting.se/opensource> *)
 
 formdata-polyfill/esm.min.js:
+undici/lib/web/fetch/body.js:
   (*! formdata-polyfill. MIT License. Jimmy Wärting <https://jimmy.warting.se/opensource> *)
 
 node-domexception/index.js:
@@ -135853,9 +135826,6 @@ safe-buffer/index.js:
    * Copyright 2025 Google LLC
    * SPDX-License-Identifier: Apache-2.0
    *)
-
-undici/lib/web/fetch/body.js:
-  (*! formdata-polyfill. MIT License. Jimmy Wärting <https://jimmy.warting.se/opensource> *)
 
 undici/lib/web/websocket/frame.js:
   (*! ws. MIT License. Einar Otto Stangvik <einaros@gmail.com> *)
