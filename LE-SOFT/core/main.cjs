@@ -134906,10 +134906,15 @@ function registerHandlers() {
   import_electron10.ipcMain.handle("set-theme", (event, theme) => {
     const win = import_electron10.BrowserWindow.fromWebContents(event.sender);
     if (!win) return;
-    if (theme === "dark") {
-      win.setTitleBarOverlay({ color: "#141414", symbolColor: "#f5f5f5" });
-    } else {
-      win.setTitleBarOverlay({ color: "#c0c0c0", symbolColor: "#111111" });
+    if (process.platform === "win32" && typeof win.setTitleBarOverlay === "function") {
+      try {
+        if (theme === "dark") {
+          win.setTitleBarOverlay({ color: "#141414", symbolColor: "#f5f5f5", height: 64 });
+        } else {
+          win.setTitleBarOverlay({ color: "#c0c0c0", symbolColor: "#111111", height: 64 });
+        }
+      } catch {
+      }
     }
   });
   import_electron10.ipcMain.handle("get-payment-methods", async () => {
