@@ -132542,7 +132542,7 @@ function registerHandlers() {
     return decryptRows(data2 || []).map((l) => ({ ...l, group_name: l.group?.name || null }));
   });
   import_electron10.ipcMain.handle("create-ledger", async (_e, ledger) => {
-    const { name, group, openingBalance, type, mailingName, address, gstin, contactPerson, contactNumber, email, notes, paymentStatus } = ledger;
+    const { name, group, openingBalance, type, mailingName, address, gstin, contactPerson, contactNumber, email, notes, paymentStatus, storeName, paymentMethod } = ledger;
     const { data: grp } = await supabase_default.from("groups").select("id").eq("name", group).maybeSingle();
     const { data: data2, error } = await supabase_default.from("ledgers").insert({
       name,
@@ -132557,6 +132557,8 @@ function registerHandlers() {
       email: email || "",
       notes: notes || "",
       payment_status: paymentStatus || "OPEN",
+      store_name: storeName || "",
+      payment_method: paymentMethod || "",
       company_id: 1
     }).select("id").single();
     if (error) throw error;
@@ -135205,7 +135207,7 @@ function registerHandlers() {
       const { data: before2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
       const { error } = await supabase_default.from("purchase_requisitions").update({
         approval_status: "APPROVED",
-        status: "APPROVED",
+        status: "PENDING_ESTIMATE",
         approval_date: approvalDate,
         approved_by: null,
         store_head_notes: notes || "",
@@ -135224,7 +135226,7 @@ function registerHandlers() {
       await recordPurchaseRequisitionHistory({
         requisitionId: id,
         fromStatus: before2?.status || "DRAFT",
-        toStatus: "APPROVED",
+        toStatus: "PENDING_ESTIMATE",
         action: "STORE_HEAD_APPROVED",
         remarks: notes,
         oldValue: before2,
@@ -135238,6 +135240,50 @@ function registerHandlers() {
       return { success: false, error: e2.message };
     }
   });
+  import_electron10.ipcMain.handle("submit-purchase-estimates", async (_e, id, quotes) => {
+    try {
+      const userName = "desktop-user";
+      const { data: before2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
+      if (!before2 || before2.status !== "PENDING_ESTIMATE") {
+        throw new Error("Requisition is not in PENDING_ESTIMATE state.");
+      }
+      for (const q of quotes) {
+        await supabase_default.from("purchase_requisition_quotes").insert({
+          requisition_id: id,
+          supplier_ledger_id: q.supplierId,
+          estimated_price: q.estimatedPrice,
+          remarks: q.remarks || ""
+        });
+      }
+      const { error } = await supabase_default.from("purchase_requisitions").update({ status: "PENDING_AUDIT", updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", id);
+      if (error) throw error;
+      await recordPurchaseRequisitionHistory({
+        requisitionId: id,
+        fromStatus: "PENDING_ESTIMATE",
+        toStatus: "PENDING_AUDIT",
+        action: "ESTIMATES_SUBMITTED",
+        remarks: `Submitted ${quotes.length} quotes.`,
+        oldValue: before2,
+        newValue: { ...before2, status: "PENDING_AUDIT" },
+        performedByName: userName
+      });
+      await notifyProcurementWorkflow("Estimates Submitted", `Quotes submitted for REQ ${before2.requisition_number}.`);
+      return { success: true };
+    } catch (e2) {
+      console.error("[submit-purchase-estimates] Error:", e2.message);
+      return { success: false, error: e2.message };
+    }
+  });
+  import_electron10.ipcMain.handle("get-purchase-requisition-quotes", async (_e, id) => {
+    const { data: data2, error } = await supabase_default.from("purchase_requisition_quotes").select("*, supplier:ledgers(*)").eq("requisition_id", id).order("created_at", { ascending: true });
+    if (error) throw error;
+    return data2 || [];
+  });
+  import_electron10.ipcMain.handle("get-product-purchase-history", async (_e, productId) => {
+    const { data: data2, error } = await supabase_default.from("purchase_bill_items").select("price, purchase_bill:purchase_bills(bill_date, supplier:ledgers(name))").eq("product_id", productId).order("id", { ascending: false }).limit(5);
+    if (error) throw error;
+    return data2 || [];
+  });
   import_electron10.ipcMain.handle("audit-review-purchase-requisition", async (_e, id, status, notes) => {
     try {
       const userName = "desktop-user";
@@ -135245,19 +135291,20 @@ function registerHandlers() {
       const { data: before2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
       const { error } = await supabase_default.from("purchase_requisitions").update({
         audit_status: status,
+        status: status === "APPROVED" ? "PENDING_DIRECTOR" : "REJECTED",
         audit_notes: notes || "",
         audit_reviewed_at: reviewedAt,
         audit_reviewed_by_name: userName,
         updated_at: reviewedAt,
         updated_by: null,
         director_status: status === "APPROVED" ? "PENDING" : "REJECTED"
-      }).eq("id", id).eq("status", "APPROVED");
+      }).eq("id", id).eq("status", "PENDING_AUDIT");
       if (error) throw error;
       const { data: after2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
       await recordPurchaseRequisitionHistory({
         requisitionId: id,
-        fromStatus: before2?.audit_status || "PENDING",
-        toStatus: `AUDIT_${status}`,
+        fromStatus: before2?.status || "PENDING_AUDIT",
+        toStatus: status === "APPROVED" ? "PENDING_DIRECTOR" : "REJECTED",
         action: "AUDIT_REVIEWED",
         remarks: notes,
         oldValue: before2,
@@ -135281,18 +135328,19 @@ function registerHandlers() {
       const { data: before2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
       const { error } = await supabase_default.from("purchase_requisitions").update({
         director_status: status,
+        status: status === "APPROVED" ? "APPROVED" : "REJECTED",
         director_notes: notes || "",
         director_reviewed_at: reviewedAt,
         director_reviewed_by_name: userName,
         updated_at: reviewedAt,
         updated_by: null
-      }).eq("id", id).eq("status", "APPROVED");
+      }).eq("id", id).eq("status", "PENDING_DIRECTOR");
       if (error) throw error;
       const { data: after2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
       await recordPurchaseRequisitionHistory({
         requisitionId: id,
-        fromStatus: before2?.director_status || "PENDING",
-        toStatus: `DIRECTOR_${status}`,
+        fromStatus: before2?.status || "PENDING_DIRECTOR",
+        toStatus: status === "APPROVED" ? "APPROVED" : "REJECTED",
         action: "DIRECTOR_REVIEWED",
         remarks: notes,
         oldValue: before2,
@@ -135309,18 +135357,22 @@ function registerHandlers() {
       return { success: false, error: e2.message };
     }
   });
-  import_electron10.ipcMain.handle("purchase-purchase-requisition", async (_e, id, warehouseLocation) => {
+  import_electron10.ipcMain.handle("purchase-purchase-requisition", async (_e, id, payload) => {
     try {
       const userName = "desktop-user";
       const purchaseDate = (/* @__PURE__ */ new Date()).toISOString();
       const { data: before2 } = await supabase_default.from("purchase_requisitions").select("*").eq("id", id).maybeSingle();
       if (!before2) throw new Error("Requisition not found.");
-      if (before2.director_status !== "APPROVED") {
-        throw new Error("Director approval is required before marking as purchased. Current director status: " + (before2.director_status || "PENDING"));
+      if (before2.status !== "APPROVED") {
+        throw new Error("Requisition must be APPROVED before purchase.");
       }
       const { error } = await supabase_default.from("purchase_requisitions").update({
         status: "PURCHASED",
-        warehouse_location: warehouseLocation,
+        warehouse_location: payload.warehouseLocation || null,
+        supplier_ledger_id: payload.supplierId,
+        purchase_invoice_id: payload.purchaseInvoiceId || null,
+        purchased_quantity: payload.purchasedQuantity || before2.quantity,
+        purchase_remarks: payload.purchaseRemarks || null,
         purchase_date: purchaseDate,
         purchased_by: null,
         updated_at: purchaseDate,
@@ -135333,7 +135385,7 @@ function registerHandlers() {
         fromStatus: before2?.status || "APPROVED",
         toStatus: "PURCHASED",
         action: "PURCHASE_RECORDED",
-        remarks: warehouseLocation,
+        remarks: payload.warehouseLocation,
         oldValue: before2,
         newValue: after2,
         performedByName: userName
@@ -135475,6 +135527,13 @@ function registerHandlers() {
     });
     await notifyProcurementWorkflow("Supplier settlement recorded", `Settlement posted for supplier ledger ${payload.supplier_ledger_id}.`);
     return { success: true, id: data2.id };
+  });
+  import_electron10.ipcMain.handle("get-supplier-ledger-detail", async (_e, id) => {
+    const { data: supplier } = await supabase_default.from("ledgers").select("*").eq("id", id).single();
+    const { data: bills } = await supabase_default.from("purchase_bills").select("*, items:purchase_bill_items(*)").eq("supplier_ledger_id", id).order("id", { ascending: false });
+    const { data: settlements } = await supabase_default.from("supplier_settlements").select("*").eq("supplier_ledger_id", id).order("id", { ascending: false });
+    const { data: requisitions } = await supabase_default.from("purchase_requisitions").select("*").eq("supplier_ledger_id", id).order("id", { ascending: false });
+    return { supplier, bills: bills || [], settlements: settlements || [], requisitions: requisitions || [] };
   });
 }
 
