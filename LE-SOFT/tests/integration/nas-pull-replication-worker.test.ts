@@ -40,6 +40,9 @@ const {
     pullBusinessData,
     pullAttachments,
     runReplicationCycle,
+    validateFailoverRecord,
+    drainFailoverRecoveryRecords,
+    verifyRecoveryDrainComplete,
     schemaCapabilityCache,
     getSchemaCapabilityCache,
     clearSchemaCapabilityCache
@@ -142,17 +145,21 @@ describe('NAS-Side Pull Replication Worker Suite', () => {
                 if (normalized.includes('UPDATE make_orders SET')) {
                     const targetId = Number(params[params.length - 1]);
                     const existing = mockTrueNasOrders.get(targetId) || { id: targetId };
+                    const hasStaff = params.length >= 13;
                     const updated = {
                         ...existing,
                         order_number: params[0],
                         furniture_name: params[1],
-                        total_price: params[2],
-                        sale_price: params[3],
-                        current_stage: params[4],
-                        status: params[5],
-                        invoice_attachment_urls: params[6],
-                        current_stage_photo: params[7],
-                        updated_at: params[8] || new Date().toISOString()
+                        customer_name: hasStaff ? params[2] : existing.customer_name,
+                        designer_name: hasStaff ? params[3] : existing.designer_name,
+                        salesman_id: hasStaff ? params[4] : existing.salesman_id,
+                        total_price: hasStaff ? params[5] : params[2],
+                        sale_price: hasStaff ? params[6] : params[3],
+                        current_stage: hasStaff ? params[7] : params[4],
+                        status: hasStaff ? params[8] : params[5],
+                        invoice_attachment_urls: hasStaff ? params[9] : params[6],
+                        current_stage_photo: hasStaff ? params[10] : params[7],
+                        updated_at: (hasStaff ? params[11] : params[8]) || new Date().toISOString()
                     };
                     mockTrueNasOrders.set(targetId, updated);
                     return { rows: [updated], rowCount: 1 };
@@ -161,35 +168,43 @@ describe('NAS-Side Pull Replication Worker Suite', () => {
                 if (normalized.includes('INSERT INTO make_orders')) {
                     if (normalized.includes('RETURNING id')) {
                         const allocatedId = autoIncrementId++;
+                        const hasStaff = params.length >= 13;
                         const orderRecord = {
                             id: allocatedId,
                             order_number: params[0],
                             furniture_name: params[1],
-                            total_price: params[2],
-                            sale_price: params[3],
-                            current_stage: params[4],
-                            status: params[5],
-                            invoice_attachment_urls: params[6],
-                            current_stage_photo: params[7],
-                            created_at: params[8],
-                            updated_at: params[9]
+                            customer_name: hasStaff ? params[2] : null,
+                            designer_name: hasStaff ? params[3] : null,
+                            salesman_id: hasStaff ? params[4] : null,
+                            total_price: hasStaff ? params[5] : params[2],
+                            sale_price: hasStaff ? params[6] : params[3],
+                            current_stage: hasStaff ? params[7] : params[4],
+                            status: hasStaff ? params[8] : params[5],
+                            invoice_attachment_urls: hasStaff ? params[9] : params[6],
+                            current_stage_photo: hasStaff ? params[10] : params[7],
+                            created_at: hasStaff ? params[11] : params[8],
+                            updated_at: hasStaff ? params[12] : params[9]
                         };
                         mockTrueNasOrders.set(allocatedId, orderRecord);
                         return { rows: [{ id: allocatedId }] };
                     } else {
                         const id = Number(params[0]);
+                        const hasStaff = params.length >= 14;
                         const orderRecord = {
                             id,
                             order_number: params[1],
                             furniture_name: params[2],
-                            total_price: params[3],
-                            sale_price: params[4],
-                            current_stage: params[5],
-                            status: params[6],
-                            invoice_attachment_urls: params[7],
-                            current_stage_photo: params[8],
-                            created_at: params[9],
-                            updated_at: params[10]
+                            customer_name: hasStaff ? params[3] : null,
+                            designer_name: hasStaff ? params[4] : null,
+                            salesman_id: hasStaff ? params[5] : null,
+                            total_price: hasStaff ? params[6] : params[3],
+                            sale_price: hasStaff ? params[7] : params[4],
+                            current_stage: hasStaff ? params[8] : params[5],
+                            status: hasStaff ? params[9] : params[6],
+                            invoice_attachment_urls: hasStaff ? params[10] : params[7],
+                            current_stage_photo: hasStaff ? params[11] : params[8],
+                            created_at: hasStaff ? params[12] : params[9],
+                            updated_at: hasStaff ? params[13] : params[10]
                         };
                         mockTrueNasOrders.set(id, orderRecord);
                         return { rows: [orderRecord] };
@@ -3568,6 +3583,277 @@ describe('NAS-Side Pull Replication Worker Suite', () => {
             } finally {
                 mockSupabase.from = originalFrom;
             }
+        });
+    });
+
+    describe('Directive 4 & 5: Failover Recovery Records Drain, Validation & Quarantine', () => {
+        it('validates failover record structure and rejects invalid records', () => {
+            const valid = {
+                operation_id: '550e8400-e29b-41d4-a716-446655440000',
+                failover_epoch: 2,
+                origin_client_id: 'station_a',
+                entity_type: 'make_orders',
+                natural_key: 'ORD-2026-001',
+                record_version: 1,
+                operation: 'insert',
+                payload: { customer_name: 'Test Customer', furniture_name: 'Desk' }
+            };
+
+            expect(validateFailoverRecord(valid, 2).valid).toBe(true);
+
+            // Rejects invalid operation_id
+            expect(validateFailoverRecord({ ...valid, operation_id: 'not-a-uuid' }, 2).valid).toBe(false);
+
+            // Rejects epoch mismatch
+            expect(validateFailoverRecord(valid, 3).valid).toBe(false);
+
+            // Rejects missing origin_client_id
+            expect(validateFailoverRecord({ ...valid, origin_client_id: '' }, 2).valid).toBe(false);
+
+            // Rejects unapproved entity
+            expect(validateFailoverRecord({ ...valid, entity_type: 'users' }, 2).valid).toBe(false);
+
+            // Rejects invalid operation
+            expect(validateFailoverRecord({ ...valid, operation: 'drop' }, 2).valid).toBe(false);
+
+            // Rejects non-object payload
+            expect(validateFailoverRecord({ ...valid, payload: 'string-payload' }, 2).valid).toBe(false);
+        });
+
+        it('drains failover recovery records in topological order and applies to TrueNAS', async () => {
+            const recoveryRecords = [
+                {
+                    operation_id: '11111111-1111-4111-8111-111111111111',
+                    failover_epoch: 2,
+                    origin_client_id: 'station_b',
+                    entity_type: 'make_order_updates',
+                    natural_key: 'UPD-001',
+                    record_version: 1,
+                    operation: 'insert',
+                    payload: { order_id: 501, stage: 'Cutting', updated_by: 'Worker 1' },
+                    recovery_status: 'staged',
+                    created_at: '2026-11-04T12:05:00Z'
+                },
+                {
+                    operation_id: '22222222-2222-4222-8222-222222222222',
+                    failover_epoch: 2,
+                    origin_client_id: 'station_a',
+                    entity_type: 'make_orders',
+                    natural_key: 'ORD-501',
+                    record_version: 1,
+                    operation: 'insert',
+                    payload: { id: 501, customer_name: 'Failover Client', furniture_name: 'Conference Table' },
+                    recovery_status: 'staged',
+                    created_at: '2026-11-04T12:00:00Z'
+                }
+            ];
+
+            const createQueryBuilder = (data: any) => {
+                const b: any = {};
+                b.eq = vi.fn(() => b);
+                b.order = vi.fn(() => b);
+                b.limit = vi.fn(async () => ({ data, error: null }));
+                return b;
+            };
+
+            const updatedStatuses: any[] = [];
+            const mockRecoverySupabase = {
+                from: vi.fn((table: string) => {
+                    if (table === 'failover_recovery_records') {
+                        return {
+                            select: vi.fn(() => createQueryBuilder(recoveryRecords)),
+                            update: vi.fn((updates: any) => ({
+                                eq: vi.fn(async (_f: string, opId: string) => {
+                                    updatedStatuses.push({ opId, ...updates });
+                                    return { error: null };
+                                })
+                            }))
+                        };
+                    }
+                    if (table === 'make_orders') {
+                        return {
+                            select: vi.fn(() => ({
+                                eq: vi.fn(() => ({
+                                    single: vi.fn(async () => ({
+                                        data: { id: 501, customer_name: 'Failover Client', furniture_name: 'Conference Table' },
+                                        error: null
+                                    }))
+                                }))
+                            }))
+                        };
+                    }
+                    return {};
+                })
+            };
+
+            const appliedQueries: string[] = [];
+            const mockPgDrain = {
+                query: vi.fn(async (sql: string, params: any[] = []) => {
+                    appliedQueries.push(sql);
+                    if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+                    if (sql.includes('SELECT id, updated_at FROM make_orders')) {
+                        return { rows: [] }; // No existing collision
+                    }
+                    if (sql.includes('SELECT target_id FROM nas_replication_id_map')) {
+                        return { rows: [{ target_id: 501 }] };
+                    }
+                    if (sql.includes('INSERT INTO make_orders') || sql.includes('INSERT INTO make_order_updates')) {
+                        return { rows: [{ id: params[0] || 501 }] };
+                    }
+                    return { rows: [] };
+                })
+            };
+
+            const result = await drainFailoverRecoveryRecords({
+                supabaseClient: mockRecoverySupabase as any,
+                pgClient: mockPgDrain as any,
+                failoverEpoch: 2
+            });
+
+            expect(result.totalProcessed).toBe(2);
+            expect(result.appliedCount).toBe(2);
+            expect(result.quarantinedCount).toBe(0);
+
+            // Both records marked applied in Supabase
+            expect(updatedStatuses).toHaveLength(2);
+            expect(updatedStatuses.every(s => s.recovery_status === 'applied')).toBe(true);
+
+            // Verified topological order: make_orders was inserted BEFORE make_order_updates
+            const orderInsertIdx = appliedQueries.findIndex(q => q.includes('make_orders'));
+            const updateInsertIdx = appliedQueries.findIndex(q => q.includes('make_order_updates'));
+            expect(orderInsertIdx).toBeLessThan(updateInsertIdx);
+        });
+
+        it('quarantines forged or invalid recovery records with quarantine_reason', async () => {
+            const badRecord = {
+                operation_id: 'bad-uuid',
+                failover_epoch: 2,
+                origin_client_id: 'malicious_client',
+                entity_type: 'users', // unapproved!
+                natural_key: 'BAD',
+                record_version: 1,
+                operation: 'insert',
+                payload: { id: 999 },
+                recovery_status: 'staged',
+                created_at: '2026-11-04T12:00:00Z'
+            };
+
+            const createQueryBuilder = (data: any) => {
+                const b: any = {};
+                b.eq = vi.fn(() => b);
+                b.order = vi.fn(() => b);
+                b.limit = vi.fn(async () => ({ data, error: null }));
+                return b;
+            };
+
+            const quarantinedList: any[] = [];
+            const mockRecoverySupabase = {
+                from: vi.fn((table: string) => ({
+                    select: vi.fn(() => createQueryBuilder([badRecord])),
+                    update: vi.fn((updates: any) => ({
+                        eq: vi.fn(async (_f: string, opId: string) => {
+                            quarantinedList.push({ opId, ...updates });
+                            return { error: null };
+                        })
+                    }))
+                }))
+            };
+
+            const mockPgDrain = { query: vi.fn(async () => ({ rows: [] })) };
+
+            const result = await drainFailoverRecoveryRecords({
+                supabaseClient: mockRecoverySupabase as any,
+                pgClient: mockPgDrain as any,
+                failoverEpoch: 2
+            });
+
+            expect(result.totalProcessed).toBe(1);
+            expect(result.appliedCount).toBe(0);
+            expect(result.quarantinedCount).toBe(1);
+            expect(quarantinedList[0].recovery_status).toBe('quarantined');
+            expect(quarantinedList[0].quarantine_reason).toContain('Invalid operation_id');
+        });
+
+        it('quarantines records on target version/timestamp collision', async () => {
+            const staleUpdateRecord = {
+                operation_id: '33333333-3333-4333-8333-333333333333',
+                failover_epoch: 2,
+                origin_client_id: 'station_a',
+                entity_type: 'make_orders',
+                natural_key: 'ORD-700',
+                record_version: 1,
+                operation: 'update',
+                payload: { id: 700, customer_name: 'Stale Update', updated_at: '2026-11-04T10:00:00Z' },
+                recovery_status: 'staged',
+                created_at: '2026-11-04T10:00:00Z'
+            };
+
+            const createQueryBuilder = (data: any) => {
+                const b: any = {};
+                b.eq = vi.fn(() => b);
+                b.order = vi.fn(() => b);
+                b.limit = vi.fn(async () => ({ data, error: null }));
+                return b;
+            };
+
+            const quarantinedList: any[] = [];
+            const mockRecoverySupabase = {
+                from: vi.fn((table: string) => ({
+                    select: vi.fn(() => createQueryBuilder([staleUpdateRecord])),
+                    update: vi.fn((updates: any) => ({
+                        eq: vi.fn(async (_f: string, opId: string) => {
+                            quarantinedList.push({ opId, ...updates });
+                            return { error: null };
+                        })
+                    }))
+                }))
+            };
+
+            // Mock TrueNAS having a NEWER timestamp for order 700
+            const mockPgDrain = {
+                query: vi.fn(async (sql: string) => {
+                    if (sql === 'BEGIN' || sql === 'ROLLBACK') return { rows: [] };
+                    if (sql.includes('SELECT id, updated_at FROM make_orders')) {
+                        return { rows: [{ id: 700, updated_at: '2026-11-04T15:00:00Z' }] }; // newer!
+                    }
+                    return { rows: [] };
+                })
+            };
+
+            const result = await drainFailoverRecoveryRecords({
+                supabaseClient: mockRecoverySupabase as any,
+                pgClient: mockPgDrain as any,
+                failoverEpoch: 2
+            });
+
+            expect(result.quarantinedCount).toBe(1);
+            expect(quarantinedList[0].recovery_status).toBe('quarantined');
+            expect(quarantinedList[0].quarantine_reason).toContain('CONFLICT_DETECTED');
+        });
+
+        it('verifies recovery drain completion when 0 staged records remain', async () => {
+            const mockRecoverySupabase = {
+                from: vi.fn(() => ({
+                    select: vi.fn(() => ({
+                        eq: vi.fn((field: string) => {
+                            if (field === 'recovery_status') {
+                                return {
+                                    eq: vi.fn(async () => ({ count: 0, error: null }))
+                                };
+                            }
+                            return {};
+                        })
+                    }))
+                }))
+            };
+
+            const status = await verifyRecoveryDrainComplete({
+                supabaseClient: mockRecoverySupabase as any,
+                failoverEpoch: 2
+            });
+
+            expect(status.complete).toBe(true);
+            expect(status.stagedRemaining).toBe(0);
         });
     });
 });

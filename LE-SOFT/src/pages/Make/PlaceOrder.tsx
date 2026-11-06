@@ -1420,6 +1420,10 @@ const PlaceOrder: React.FC = () => {
       setError('Please add at least one product item to the order.');
       return;
     }
+    if (!customerName.trim()) {
+      setError('Customer name is required.');
+      return;
+    }
 
     if (!targetDeliveryDays || !targetDeliveryDate || targetDeliveryCalc.error) {
       setError(targetDeliveryCalc.error || 'Target Delivery Date is mandatory. Please enter a valid number of working days.');
@@ -1762,7 +1766,7 @@ const PlaceOrder: React.FC = () => {
             )}
           </AnimatePresence>
 
-          <form onSubmit={handleSubmit} className="make-place-order-form" style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+          <form noValidate onSubmit={handleSubmit} className="make-place-order-form" style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
 
             {/* ── 1. CUSTOMER & DELIVERY INFO ────────────────────────────── */}
             <div className="make-place-order-section make-place-order-customer" data-tutorial="make-place-order">
@@ -2787,7 +2791,20 @@ const PlaceOrder: React.FC = () => {
                                 <span style={{ padding: '2px 8px', borderRadius: '10px', background: 'var(--input-bg)', fontWeight: 600 }}>{item.color_name}</span>
                               ) : 'Not available'}
                             </td>
-                            <td style={{ padding: '10px 12px', textAlign: 'center', fontWeight: 700 }}>{item.quantity}</td>
+                            <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                              <input
+                                aria-label={`Quantity for ${item.product_name}`}
+                                type="number"
+                                min={1}
+                                step={1}
+                                value={item.quantity}
+                                onChange={e => {
+                                  const quantity = Math.max(1, Math.trunc(Number(e.target.value) || 1));
+                                  setCartItems(current => current.map(row => row._id === item._id ? { ...row, quantity } : row));
+                                }}
+                                style={{ width: 76, padding: '6px 8px', textAlign: 'center', border: '1px solid var(--border-color)', borderRadius: 7, background: 'var(--input-bg)', color: 'var(--text-primary)', fontWeight: 700 }}
+                              />
+                            </td>
                             
                             {/* Cost Price */}
                             {pricingPerms.canViewCostPrice && (
@@ -3122,12 +3139,15 @@ const PlaceOrder: React.FC = () => {
                 <div>
                   <label style={labelStyle}>Requested Delivery (Working Days)</label>
                   <input
-                    type="number"
-                    min="1"
-                    step="1"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    aria-label="Requested delivery time in working days"
                     placeholder="e.g. 10"
                     value={requestedDeliveryDays}
                     onChange={e => setRequestedDeliveryDays(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }}
+                    aria-invalid={Boolean(requestedDeliveryCalc.error)}
                     style={inputStyle}
                   />
                   <div style={{ marginTop: '4px', fontSize: '0.72rem', minHeight: '18px' }}>
@@ -3145,13 +3165,15 @@ const PlaceOrder: React.FC = () => {
                 <div>
                   <label style={labelStyle}>Target Delivery (Working Days) *</label>
                   <input
-                    type="number"
-                    min="1"
-                    step="1"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    aria-label="Target delivery time in working days"
                     placeholder="e.g. 15"
                     value={targetDeliveryDays}
                     onChange={e => setTargetDeliveryDays(e.target.value)}
-                    required
+                    onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }}
+                    aria-invalid={Boolean(targetDeliveryDays && targetDeliveryCalc.error)}
                     style={inputStyle}
                   />
                   <div style={{ marginTop: '4px', fontSize: '0.72rem', minHeight: '18px' }}>

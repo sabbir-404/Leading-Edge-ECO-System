@@ -6,3 +6,4 @@ DROP FUNCTION IF EXISTS public.apply_inventory_decrement(TEXT, BIGINT, INTEGER);
 DROP TABLE IF EXISTS public.inventory_decrement_operations CASCADE;
 
 NOTIFY pgrst, 'reload schema';
+

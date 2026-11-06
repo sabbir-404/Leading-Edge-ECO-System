@@ -42,10 +42,26 @@ ALTER TABLE public.make_order_versions
 
 -- The legacy columns have no equivalent input in the current snapshot writer.
 -- Keep them for old readers, but allow snapshot-only inserts.
-ALTER TABLE public.make_order_versions
-    ALTER COLUMN status DROP NOT NULL,
-    ALTER COLUMN changed_by DROP NOT NULL,
-    ALTER COLUMN changes_diff DROP NOT NULL;
+DO $$
+DECLARE
+    legacy_column TEXT;
+BEGIN
+    FOREACH legacy_column IN ARRAY ARRAY['status', 'changed_by', 'changes_diff'] LOOP
+        IF EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'make_order_versions'
+              AND column_name = legacy_column
+        ) THEN
+            EXECUTE format(
+                'ALTER TABLE public.make_order_versions ALTER COLUMN %I DROP NOT NULL',
+                legacy_column
+            );
+        END IF;
+    END LOOP;
+END;
+$$;
 
 -- Match the local MAKE item schema and preserve existing integer quantities.
 ALTER TABLE public.make_order_items

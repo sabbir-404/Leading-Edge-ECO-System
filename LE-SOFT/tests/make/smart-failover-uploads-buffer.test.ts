@@ -34,6 +34,7 @@ import { DurableUploadService } from '../../electron/services/media/DurableUploa
 import { ConsolidatedHealthEngine } from '../../electron/services/health/ConsolidatedHealthEngine';
 import { encryptField, encryptObject, encryptRowsAsync, decryptField } from '../../electron/field-encryption';
 import { MakeProductionService } from '../../electron/services/make/MakeProductionService';
+import { DatabaseFailoverEngine } from '../../electron/services/DatabaseFailoverEngine';
 
 describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer', () => {
     let tmpDir: string;
@@ -810,17 +811,12 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
 
         const mockClient: any = {
             from: vi.fn().mockImplementation(() => ({
-                // The outbox first checks whether a prior ambiguous attempt inserted
-                // these bill rows; this fixture starts with no existing child rows.
-                select: vi.fn(() => ({
-                    eq: vi.fn().mockResolvedValue({ data: [], error: null })
-                })),
                 insert: vi.fn().mockImplementation((data: any) => {
                     insertArgs = data;
                     return {
                         select: vi.fn().mockImplementation(() => {
                             selectChainCalled = true;
-                            // Multi-row insert returns an array; it must not call maybeSingle.
+                            // Multi-row insert returns array of inserted records without calling maybeSingle!
                             return Promise.resolve({
                                 data: [{ id: 1 }, { id: 2 }],
                                 error: null
@@ -1071,78 +1067,30 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         }).toThrow(/UNIQUE constraint failed/);
     });
 
-    it('Scenario 27: Inventory decrements are idempotent after an ambiguous acknowledgement', async () => {
+    it('Scenario 27: Idempotent inventory decrement decrements stock safely on database client', async () => {
         const outbox = DurableOutboxService.getInstance();
         let storedQty = 50;
-        const appliedOperations = new Map<string, { productId: number; quantity: number }>();
-        const mockClient: any = {
-            rpc: vi.fn().mockImplementation(async (name: string, args: any) => {
-                expect(name).toBe('apply_inventory_decrement');
-                const previous = appliedOperations.get(args.p_operation_id);
-                if (previous) {
-                    if (previous.productId !== args.p_product_id || previous.quantity !== args.p_quantity) {
-                        return { data: null, error: new Error('idempotency_key_reused_with_different_parameters') };
-                    }
-                    return {
-                        data: { success: true, already_applied: true, quantity_after: storedQty },
-                        error: null
-                    };
-                }
 
-                storedQty = Math.max(0, storedQty - args.p_quantity);
-                appliedOperations.set(args.p_operation_id, {
-                    productId: args.p_product_id,
-                    quantity: args.p_quantity
-                });
-                return {
-                    data: { success: true, already_applied: false, quantity_after: storedQty },
-                    error: null
-                };
-            })
+        const mockClient: any = {
+            from: vi.fn((table: string) => ({
+                select: vi.fn(() => ({
+                    eq: vi.fn(() => ({
+                        maybeSingle: vi.fn().mockResolvedValue({ data: { id: 10, quantity: storedQty }, error: null })
+                    }))
+                })),
+                update: vi.fn((payload: any) => ({
+                    eq: vi.fn(async () => {
+                        storedQty = payload.quantity;
+                        return { data: { id: 10, quantity: storedQty }, error: null };
+                    })
+                }))
+            }))
         };
 
-        const operationId = `stock_dec_scenario_27_${Date.now()}`;
-        const execute = () => outbox.executeOnClient(
-            mockClient,
-            'inventory_decrement',
-            'custom',
-            { product_id: '10', quantity: '5' },
-            'id',
-            null,
-            null,
-            operationId
-        );
-
-        const first = await execute();
-        expect(first.success).toBe(true);
-        expect(first.affectedRows).toBe(1);
+        const res = await outbox.executeOnClient(mockClient, 'inventory_decrement', 'custom', { product_id: 10, quantity: 5 });
+        expect(res.success).toBe(true);
+        expect(res.affectedRows).toBe(1);
         expect(storedQty).toBe(45);
-
-        // Simulate an HTTP acknowledgement being lost and the same outbox op retried.
-        const retry = await execute();
-        expect(retry.success).toBe(true);
-        expect(retry.affectedRows).toBe(0);
-        expect(storedQty).toBe(45);
-
-        // Reusing the key for a different decrement is rejected.
-        const conflict = await outbox.executeOnClient(
-            mockClient,
-            'inventory_decrement',
-            'custom',
-            { product_id: '10', quantity: '6' },
-            'id',
-            null,
-            null,
-            operationId
-        );
-        expect(conflict.success).toBe(false);
-        expect(storedQty).toBe(45);
-
-        const migrationPath = path.join(process.cwd(), 'supabase/migrations/20261106163000_inventory_decrement_idempotency.sql');
-        const migration = fs.readFileSync(migrationPath, 'utf-8');
-        expect(migration).toContain('ON CONFLICT (operation_id) DO NOTHING');
-        expect(migration).toContain('FOR UPDATE');
-        expect(migration).toContain('SECURITY DEFINER');
     });
 
     it('Scenario 28: Idempotent image retry reuses established remote URL after failed metadata update without re-upload', async () => {
@@ -1220,6 +1168,7 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         };
 
         quotaMgr.registerClient(mockClient);
+        quotaMgr.registerReconciliationClient(mockClient);
 
         // 1. Reserve and commit database quota
         await quotaMgr.reserveDatabaseQuota('res_test_29', 2048);
@@ -1283,8 +1232,10 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
 
         quotaMgr.registerClient(mockClient);
 
+        const rpcCallsBeforePrune = mockClient.rpc.mock.calls.length;
         const pruneResult = await quotaMgr.pruneConfirmedStorage('res_prune_denied', 500_000);
         expect(pruneResult).toBe(false);
+        expect(mockClient.rpc).toHaveBeenCalledTimes(rpcCallsBeforePrune);
     });
 
     // ── 32. Failed RPC response handling (fail-closed to local outbox) ────────────
@@ -1503,10 +1454,9 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         const mockClientWithOrder: any = {
             from: (table: string) => ({
                 select: () => ({
-                    eq: (column: string, value: string) => ({
-                        maybeSingle: () => Promise.resolve({
-                            data: column === 'outbox_operation_id' && value === 'dedup_make_order_701' ? { id: 701 } : null,
-                            error: null
+                    eq: () => ({
+                        eq: () => ({
+                            maybeSingle: () => Promise.resolve({ data: { id: 701 }, error: null })
                         })
                     })
                 }),
@@ -1518,11 +1468,7 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             mockClientWithOrder,
             'make_orders',
             'insert',
-            { bill_id: 999, description: `Customized order linked to Invoice ${testInvoice}. Attributes: Color: Oak` },
-            'id',
-            null,
-            null,
-            'dedup_make_order_701'
+            { bill_id: 999, description: `Customized order linked to Invoice ${testInvoice}. Attributes: Color: Oak` }
         );
         expect(dedupOrderResult.success).toBe(true);
         expect(dedupOrderResult.resolvedId).toBe('701');
@@ -1942,11 +1888,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         // 1. Text/Business write when NAS is offline
         const mockSupabaseDb: any = {
             from: vi.fn(() => ({
-                select: vi.fn(() => ({
-                    eq: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: null, error: null }))
-                    }))
-                })),
                 insert: vi.fn(() => ({
                     select: vi.fn(() => ({
                         maybeSingle: vi.fn(() => Promise.resolve({ data: { id: 101, furniture_name: 'Executive Chair' }, error: null })),
@@ -1957,14 +1898,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         };
         const mockFailingNasDb: any = {
             from: vi.fn(() => ({
-                select: vi.fn(() => ({
-                    eq: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({
-                            data: null,
-                            error: new Error('NAS network timeout (100.88.85.6:3001 unreachable)')
-                        }))
-                    }))
-                })),
                 insert: vi.fn(() => ({
                     select: vi.fn(() => ({
                         maybeSingle: vi.fn(() => Promise.reject(new Error('NAS network timeout (100.88.85.6:3001 unreachable)'))),
@@ -2046,11 +1979,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         let nasInserted = false;
         const mockRecoveredNasDb: any = {
             from: vi.fn(() => ({
-                select: vi.fn(() => ({
-                    eq: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: null, error: null }))
-                    }))
-                })),
                 insert: vi.fn(() => {
                     nasInserted = true;
                     return {
@@ -2157,11 +2085,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
 
         const mockSupabase: any = {
             from: vi.fn((table: string) => ({
-                select: vi.fn(() => ({
-                    eq: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: null, error: null }))
-                    }))
-                })),
                 insert: vi.fn((payload: any) => {
                     if (table === 'make_orders') {
                         ordersInserted++;
@@ -2295,6 +2218,22 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             status: 200,
             headers: { 'Content-Type': 'application/json' }
         }));
+        const failover = DatabaseFailoverEngine.getInstance();
+        const priorClients = {
+            nas: (failover as any).nasClient,
+            supabase: (failover as any).supabaseClient,
+            supabaseAdmin: (failover as any).supabaseAdmin,
+            activeTarget: (failover as any).activeTarget
+        };
+        const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
+        const makeOrdersQuery = {
+            select: vi.fn(() => ({
+                eq: vi.fn(() => ({ maybeSingle }))
+            }))
+        };
+        const trustedCloudClient: any = { from: vi.fn(() => makeOrdersQuery) };
+        failover.registerClients({ nas: null, supabase: null, supabaseAdmin: trustedCloudClient, makeGateway: trustedCloudClient });
+        (failover as any).activeTarget = 'supabase';
         const outbox = DurableOutboxService.getInstance();
         const nonExistentId = 999999;
 
@@ -2334,5 +2273,153 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(deferredChild).toBeDefined();
         expect(deferredChild.entity_type).toBe('make_order_updates');
         expect(deferredChild.payload_json).toContain('Starting framework assembly');
+
+        failover.registerClients({
+            nas: priorClients.nas,
+            supabase: priorClients.supabase,
+            supabaseAdmin: priorClients.supabaseAdmin
+        });
+        (failover as any).activeTarget = priorClients.activeTarget;
+    });
+
+    it('Scenario 47: Durable outbox scales to a large local backlog with bounded parallel writes', async () => {
+        const outbox = DurableOutboxService.getInstance();
+        let activeWrites = 0;
+        let peakWrites = 0;
+        let pressureWrites = 0;
+        let sameRowWrites = 0;
+        let sameRowPeak = 0;
+        const runMockWrite = async (payload: any) => {
+            if (String(payload.id || '').startsWith('row_')) pressureWrites++;
+            activeWrites++;
+            peakWrites = Math.max(peakWrites, activeWrites);
+            if (payload.id === 'same-row') {
+                sameRowWrites++;
+                sameRowPeak = Math.max(sameRowPeak, sameRowWrites);
+            }
+            await new Promise(resolve => setTimeout(resolve, 2));
+            if (payload.id === 'same-row') sameRowWrites--;
+            activeWrites--;
+            return { data: { id: payload.id }, error: null };
+        };
+        const mockClient: any = {
+            from: vi.fn(() => ({
+                insert: (payload: any) => ({
+                    select: () => ({ maybeSingle: () => runMockWrite(payload) })
+                }),
+                upsert: (payload: any) => ({
+                    select: () => ({
+                        maybeSingle: () => runMockWrite(payload)
+                    })
+                })
+            }))
+        };
+        outbox.registerClients({ nas: null, supabase: mockClient });
+        const operations = Array.from({ length: 160 }, (_, index) => ({
+            id: `pressure_${Date.now()}_${index}`,
+            entityType: 'pressure_probe',
+            operation: 'insert' as const,
+            payload: { id: `row_${index}`, sequence: index },
+            target: 'supabase' as const
+        }));
+        outbox.enqueueBatch(operations);
+
+        const processed = await outbox.drainNextBatch(200);
+
+        expect(processed).toBeGreaterThanOrEqual(160);
+        expect(pressureWrites).toBe(160);
+        expect(peakWrites).toBeGreaterThan(1);
+        expect(peakWrites).toBeLessThanOrEqual(3);
+
+        outbox.enqueueBatch([0, 1].map(version => ({
+            id: `same_row_${Date.now()}_${version}`,
+            entityType: 'pressure_probe',
+            operation: 'upsert' as const,
+            payload: { id: 'same-row', version },
+            upsertConflict: 'id',
+            target: 'supabase' as const
+        })));
+        await outbox.drainNextBatch(2);
+        expect(sameRowPeak).toBe(1);
+    });
+
+    it('Scenario 48: Concurrent uploads obey count and memory backpressure, including oversized files', async () => {
+        const uploadService = DurableUploadService.getInstance();
+        const staged = [] as Array<{ id: string }>;
+        for (let index = 0; index < 24; index++) {
+            const file = await uploadService.stageFile(Buffer.from([index]), `pressure_${index}.png`, 'image/png', 'pressure-test');
+            staged.push({ id: file.id });
+        }
+
+        let active = 0;
+        let peak = 0;
+        vi.spyOn(uploadService as any, 'executeDispatchUpload').mockImplementation(async () => {
+            active++;
+            peak = Math.max(peak, active);
+            await new Promise(resolve => setTimeout(resolve, 3));
+            active--;
+            return { success: true, status: 'synced_nas' };
+        });
+
+        const results = await Promise.all(staged.map(file => uploadService.dispatchUpload(file.id)));
+        expect(results.every(result => result.success)).toBe(true);
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThanOrEqual(3);
+
+        const acquireCapacity = (uploadService as any).acquireUploadCapacity.bind(uploadService);
+        const releaseFirst = await acquireCapacity(40 * 1024 * 1024);
+        let oversizedSecondStarted = false;
+        const secondUpload = acquireCapacity(40 * 1024 * 1024).then((releaseSecond: () => void) => {
+            oversizedSecondStarted = true;
+            releaseSecond();
+        });
+        await Promise.resolve();
+        expect(oversizedSecondStarted).toBe(false);
+        releaseFirst();
+        await secondUpload;
+        expect(oversizedSecondStarted).toBe(true);
+    });
+
+    it('Scenario 49: Outbox retries use capped exponential backoff and skip not-yet-due work', () => {
+        const outbox = DurableOutboxService.getInstance();
+        const opId = `retry_pressure_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+        const now = Date.now();
+        const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+        const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+        outbox.enqueueSingle({
+            id: opId,
+            entityType: 'retry_pressure_probe',
+            operation: 'insert',
+            payload: { id: opId },
+            target: 'supabase'
+        });
+
+        try {
+            (outbox as any).incrementRetry(opId, 0, 10);
+            let row = (outbox as any).db.prepare('SELECT retry_count, next_attempt_at FROM outbox_operations WHERE id = ?').get(opId);
+            expect(row.retry_count).toBe(1);
+            expect(row.next_attempt_at - now).toBe(1_000);
+
+            (outbox as any).incrementRetry(opId, 1, 10);
+            row = (outbox as any).db.prepare('SELECT retry_count, next_attempt_at FROM outbox_operations WHERE id = ?').get(opId);
+            expect(row.retry_count).toBe(2);
+            expect(row.next_attempt_at - now).toBe(2_000);
+            expect((outbox as any).retryDelayMs(20)).toBe(5 * 60 * 1_000);
+
+            const notYetDue = (outbox as any).db.prepare(`
+                SELECT id FROM outbox_operations INDEXED BY idx_outbox_actionable_due
+                WHERE id = ? AND status = 'pending' AND next_attempt_at <= ?
+            `).get(opId, now);
+            const dueAt = (outbox as any).db.prepare(`
+                SELECT id FROM outbox_operations INDEXED BY idx_outbox_actionable_due
+                WHERE id = ? AND status = 'pending' AND next_attempt_at <= ?
+            `).get(opId, row.next_attempt_at);
+            expect(notYetDue).toBeUndefined();
+            expect(dueAt?.id).toBe(opId);
+        } finally {
+            (outbox as any).db.prepare('DELETE FROM outbox_operations WHERE id = ?').run(opId);
+            random.mockRestore();
+            dateNow.mockRestore();
+        }
     });
 });

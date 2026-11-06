@@ -24,6 +24,7 @@ import { MakeVersionService } from '../../services/make/MakeVersionService';
 import { isAllowedNonProductionEndpoint, isLoopbackEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
 import { MakeCadService } from '../../services/make/MakeCadService';
 import { MakeSearchService } from '../../services/make/MakeSearchService';
+import { isMissingOptionalProductAttributeLinkError, mergeLinkedProductAttributes } from '../../services/make/CatalogAttributeResolver';
 import { DurableUploadService } from '../../services/media/DurableUploadService';
 import { decryptRows, decryptObject } from '../../field-encryption';
 import {
@@ -48,6 +49,15 @@ import {
     DecideProductionApprovalSchema,
     RecordOrderPaymentSchema
 } from '../schemas/make.schema';
+
+function executeMakeRead<T>(
+    queryFn: (client: any) => Promise<{ data: T | null; error: any }>,
+    queryDescription: string,
+) {
+    return failoverEngine.executeRead(queryFn as any, queryDescription, {
+        useServiceRoleForCloudFallback: true,
+    });
+}
 
 export interface ValidatedDownloadUrlResult {
     isValid: boolean;
@@ -544,7 +554,7 @@ export async function downloadPdfFromNas(
                     return { success: false, error: `Supabase download failed: HTTP ${resp.status}` };
                 }
                 const arrayBuf = await resp.arrayBuffer();
-                fs.writeFileSync(targetPath, Buffer.from(arrayBuf));
+                await fs.promises.writeFile(targetPath, Buffer.from(arrayBuf));
                 return { success: true, path: targetPath };
             } finally {
                 clearTimeout(timeoutId);
@@ -763,7 +773,7 @@ export async function resolveAttachmentUrl(p: string): Promise<{ path: string; n
     if (canonical) {
         const storagePath = canonical.objectPath;
         try {
-            const { data, error } = await supabase.storage.from('make-order-files').createSignedUrl(storagePath, 3600);
+            const { data, error } = await supabase.storage.from('make-order-files').createSignedUrl(storagePath, 900);
             if (!error && data?.signedUrl) {
                 return { path: p, name, url: data.signedUrl, isPending: true };
             }
@@ -1002,7 +1012,9 @@ export function registerMakeHandlers(): void {
     function canManageGlobalProductAttributes(session: UserSession): boolean {
         const role = (session.role || '').toLowerCase();
         if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
-        return !!(session.permissions && session.permissions['manage_global_product_attributes']);
+        const explicit = permissionOverride(session, 'manage_global_product_attributes');
+        if (explicit !== undefined) return explicit;
+        return ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role);
     }
 
     /**
@@ -1090,9 +1102,8 @@ export function registerMakeHandlers(): void {
      */
     function canEditCostPriceSession(session: UserSession): boolean {
         const role = (session.role || '').toLowerCase();
-        if (role === 'salesperson' || role === 'salesman' || role === 'sales') return false;
-        if (role === 'factory_manager' || role === 'factory manager' || role === 'factory') return false;
         if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
+        if (['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role)) return false;
         const explicit = permissionOverride(session, 'set_make_cost_price');
         if (explicit !== undefined) return explicit;
         if (
@@ -1104,6 +1115,15 @@ export function registerMakeHandlers(): void {
         return !!(session.permissions && session.permissions['set_make_cost_price']);
     }
 
+    function canEditSalePriceSession(session: UserSession): boolean {
+        const role = (session.role || '').toLowerCase();
+        if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
+        if (['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role)) return false;
+        const explicit = permissionOverride(session, 'set_make_sale_price');
+        if (explicit !== undefined) return explicit;
+        return ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role);
+    }
+
     /**
      * Verifies if the session user has permissions to approve MAKE orders.
      */
@@ -1112,7 +1132,64 @@ export function registerMakeHandlers(): void {
         if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
         const explicit = permissionOverride(session, 'approve_make_order') ?? permissionOverride(session, 'make_approve') ?? permissionOverride(session, 'sales_approve');
         if (explicit !== undefined) return explicit;
-        return ['salesperson', 'salesman', 'sales'].includes(role);
+        return canPlaceMakeOrder(session);
+    }
+
+    function canPlaceMakeOrder(session: UserSession): boolean {
+        const role = (session.role || '').toLowerCase().trim();
+        if (['admin', 'superadmin', 'manager'].includes(role)) return true;
+        const explicit = permissionOverride(session, 'write_make');
+        if (explicit !== undefined) return explicit;
+        if (permissionOverride(session, 'place_order_from_costing_request') === true) return true;
+        return ['salesperson', 'salesman', 'sales', 'furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role);
+    }
+
+    /** Synchronize product attributes through the normalized link tables. New
+     * links are written before stale ones are removed, so a failed insert never
+     * leaves a previously complete product with its attributes detached. */
+    async function syncProductAttributeLinks(productId: number, groups: {
+        categoryIds?: number[];
+        specIds?: number[];
+        sizeIds?: number[];
+        colorIds?: number[];
+    }): Promise<void> {
+        const relations = [
+            groups.categoryIds !== undefined && { table: 'make_product_category_links', attribute: 'category_id', values: groups.categoryIds },
+            groups.specIds !== undefined && { table: 'make_product_specification_links', attribute: 'spec_id', values: groups.specIds },
+            groups.sizeIds !== undefined && { table: 'make_product_size_links', attribute: 'size_id', values: groups.sizeIds },
+            groups.colorIds !== undefined && { table: 'make_product_color_links', attribute: 'color_id', values: groups.colorIds }
+        ].filter(Boolean) as Array<{ table: string; attribute: string; values: number[] }>;
+
+        await Promise.all(relations.map(async ({ table, attribute, values }) => {
+            const wanted = [...new Set(values.map(Number).filter(value => Number.isInteger(value) && value > 0))];
+            const { data: existing, error: readError } = await failoverEngine.getActiveClient()
+                .from(table).select(`id,${attribute}`).eq('product_id', productId);
+            if (readError) throw readError;
+
+            if (wanted.length) {
+                const rows = wanted.map(value => ({ product_id: productId, [attribute]: value }));
+                const upsert = await failoverEngine.executeWrite(
+                    async client => await client.from(table).upsert(rows, { onConflict: `product_id,${attribute}` }).select(),
+                    { table, operation: 'upsert', data: rows },
+                    `sync-${table}`
+                );
+                if (upsert.error) throw upsert.error;
+            }
+
+            const wantedSet = new Set(wanted.map(String));
+            const staleIds = (existing || [])
+                .filter((link: any) => !wantedSet.has(String(link[attribute])))
+                .map((link: any) => Number(link.id))
+                .filter(Number.isFinite);
+            if (staleIds.length) {
+                const deletion = await failoverEngine.executeWrite(
+                    async client => await client.from(table).delete().in('id', staleIds),
+                    { table, operation: 'delete', primaryKey: { name: 'id', value: staleIds } },
+                    `remove-stale-${table}`
+                );
+                if (deletion.error) throw deletion.error;
+            }
+        }));
     }
 
     /**
@@ -1412,6 +1489,9 @@ export function registerMakeHandlers(): void {
         try {
             const session = requireSession();
             const role = (session.role || '').toLowerCase();
+            if (!canPlaceMakeOrder(session)) {
+                throw new Error('Forbidden: your user group cannot place MAKE orders.');
+            }
             if (role === 'factory_manager' || role === 'factory manager' || role === 'factory') {
                 throw new Error('Forbidden: Factory Manager is strictly prohibited from creating orders.');
             }
@@ -1547,15 +1627,7 @@ export function registerMakeHandlers(): void {
             });
 
             if (result.success && ['ready to ship', 'ready for dispatch'].includes(String(parsed.stage || '').trim().toLowerCase())) {
-                const { data: orderData, error: orderError } = await failoverEngine.executeRead(async client => await client.from('make_orders').select('id,bill_id,order_number,customer_name,customer_phone,shipping_address,delivery_address,amount_due').eq('id', parsed.orderId).maybeSingle(), 'load-make-order-for-shipping');
-                const order = orderData as {
-                    id: number;
-                    bill_id: number | null;
-                    customer_name?: string | null;
-                    customer_phone?: string | null;
-                    shipping_address?: string | null;
-                    delivery_address?: string | null;
-                } | null;
+                const { data: order, error: orderError } = await executeMakeRead(async client => await client.from('make_orders').select('id,bill_id,order_number,customer_name,customer_phone,shipping_address,delivery_address,amount_due').eq('id', parsed.orderId).maybeSingle(), 'load-make-order-for-shipping');
                 if (orderError || !order) {
                     console.warn('[MAKE Shipping] Production completed, but shipping handoff could not load the order:', orderError?.message || 'Order not found');
                 } else {
@@ -1573,11 +1645,9 @@ export function registerMakeHandlers(): void {
                             status: 'ready_to_ship',
                             delivery_note: 'Transferred from MAKE production; logistics to arrange dispatch.'
                         }).select('id').single(), { table: 'bill_shipping', operation: 'insert' }, 'create-make-shipment-handoff');
-                        const handoffRow = handoff.data as { id: number } | null;
                         if (handoff.error) console.warn('[MAKE Shipping] Could not create shipping handoff:', handoff.error.message);
-                        else if (!handoffRow) console.warn('[MAKE Shipping] Shipping handoff returned no record ID.');
                         else await failoverEngine.executeWrite(async client => await client.from('shipping_status_log').insert({
-                            shipment_id: handoffRow.id,
+                            shipment_id: handoff.data.id,
                             bill_id: order.bill_id || null,
                             make_order_id: order.id,
                             status: 'ready_to_ship',
@@ -2174,13 +2244,40 @@ export function registerMakeHandlers(): void {
             return res;
         };
 
-        const { data, error, databaseUsed } = await failoverEngine.executeRead(queryFn, 'make-get-catalog-products');
+        const { data, error, databaseUsed } = await executeMakeRead(queryFn, 'make-get-catalog-products');
         if (error) {
             console.error(`[make-get-catalog-products] Query failed on ${databaseUsed}:`, error);
             throw error;
         }
 
         const products = decryptRows((data as any) || []);
+
+        // The catalog can contain both legacy product-owned attribute rows and
+        // normalized links to global attributes. Join both representations so
+        // products created from costing requests and Place Order resolve exactly
+        // the same way as products created in the catalog editor.
+        const catalogProductIds = products.map((p: any) => Number(p.id)).filter((id: number) => Number.isInteger(id) && id > 0);
+        if (catalogProductIds.length) {
+            const activeClient = failoverEngine.getActiveClient();
+            const [specLinks, sizeLinks, colorLinks] = await Promise.all([
+                activeClient.from('make_product_specification_links').select('product_id,spec:make_product_specifications(*)').in('product_id', catalogProductIds),
+                activeClient.from('make_product_size_links').select('product_id,size:make_product_sizes(*)').in('product_id', catalogProductIds),
+                activeClient.from('make_product_color_links').select('product_id,color:make_product_colors(*)').in('product_id', catalogProductIds)
+            ]);
+            const attributeErrors = [specLinks.error, sizeLinks.error, colorLinks.error].filter(Boolean);
+            const blockingAttributeErrors = attributeErrors.filter((error: any) => !isMissingOptionalProductAttributeLinkError(error));
+            if (blockingAttributeErrors.length) {
+                throw new Error(`Product attributes could not be loaded: ${blockingAttributeErrors.map((e: any) => e.message).join('; ')}`);
+            }
+            if (attributeErrors.length) {
+                console.warn('[make-get-catalog-products] One or more normalized attribute-link tables are not present on the active database; using available legacy attributes.', attributeErrors.map((error: any) => error.code));
+            }
+            mergeLinkedProductAttributes(products, {
+                specifications: specLinks.error ? [] : specLinks.data || [],
+                sizes: sizeLinks.error ? [] : sizeLinks.data || [],
+                colors: colorLinks.error ? [] : colorLinks.data || []
+            });
+        }
 
         // Aggregate purchased counts from make_order_items for returned products only (bounded to first 100 to avoid huge joins)
         try {
@@ -2301,6 +2398,7 @@ export function registerMakeHandlers(): void {
 
         const isUpdate = Boolean(product.id);
         const canEditCost = canEditCostPriceSession(session);
+        const canEditSale = canEditSalePriceSession(session);
         // Cost price permissions enforcement: if unauthorized to edit cost, preserve or zero
         let costPriceToWrite: number | undefined = validPricing.costPrice;
         if (!canEditCost) {
@@ -2310,8 +2408,11 @@ export function registerMakeHandlers(): void {
                 costPriceToWrite = 0;
             }
         }
+        const salePriceToWrite: number | undefined = canEditSale ? validPricing.salePrice : (isUpdate ? undefined : 0);
 
         // Extract multi-category IDs
+        const categoriesProvided = Array.isArray((product as any).category_ids) || Array.isArray((product as any).categoryIds) ||
+            Object.prototype.hasOwnProperty.call(product, 'category_id') || Object.prototype.hasOwnProperty.call(product, 'category');
         const rawCatIds = (product.category_ids || product.categoryIds || (product.category_id ? [product.category_id] : [])) as any[];
         const categoryIds = rawCatIds.map(Number).filter(id => !isNaN(id) && id > 0);
 
@@ -2320,15 +2421,17 @@ export function registerMakeHandlers(): void {
 
         if (categoryIds.length > 0) {
             resolvedCategoryId = categoryIds[0];
-            const { data: catRows } = await failoverEngine.executeRead(async client =>
+            const { data: catRows, error: catError } = await executeMakeRead(async client =>
                 client.from('make_product_categories').select('id, name').in('id', categoryIds),
                 'resolve-category-ids'
             );
+            if (catError) throw catError;
+            if ((catRows || []).length !== categoryIds.length) throw new Error('One or more selected product categories are unavailable. Refresh the global attributes and try again.');
             if (catRows && catRows.length > 0) {
                 resolvedCategoryName = catRows.map((c: any) => c.name).join(', ');
             }
         } else if (product.category) {
-            const { data: catRow } = await failoverEngine.executeRead(async client =>
+            const { data: catRow } = await executeMakeRead(async client =>
                 client.from('make_product_categories').select('id, name').ilike('name', product.category!.trim()).maybeSingle(),
                 'resolve-category-name'
             );
@@ -2340,6 +2443,21 @@ export function registerMakeHandlers(): void {
                 resolvedCategoryName = product.category.trim();
             }
         }
+
+        const validateGlobalAttributeIds = async (table: string, rawIds: unknown, operation: string): Promise<number[] | undefined> => {
+            if (!Array.isArray(rawIds)) return undefined;
+            const ids = [...new Set(rawIds.map(Number).filter(id => Number.isInteger(id) && id > 0))];
+            if (!ids.length) return [];
+            const { data, error } = await executeMakeRead(async client =>
+                await client.from(table).select('id').is('product_id', null).eq('is_active', true).in('id', ids), operation);
+            if (error) throw error;
+            const foundIds = new Set((data || []).map((row: any) => Number(row.id)));
+            if (ids.some(id => !foundIds.has(id))) throw new Error(`One or more selected ${table.replace('make_product_', '').replace(/s$/, '')} attributes are inactive or unavailable. Refresh the global attributes and try again.`);
+            return ids;
+        };
+        const specIds = await validateGlobalAttributeIds('make_product_specifications', (product as any).specIds, 'validate-catalog-global-specifications');
+        const sizeIds = await validateGlobalAttributeIds('make_product_sizes', (product as any).sizeIds, 'validate-catalog-global-sizes');
+        const colorIds = await validateGlobalAttributeIds('make_product_colors', (product as any).colorIds, 'validate-catalog-global-colors');
 
         const effectiveSizeId = (product as any).size_id !== undefined
             ? ((product as any).size_id ? Number((product as any).size_id) : null)
@@ -2359,9 +2477,6 @@ export function registerMakeHandlers(): void {
             category: resolvedCategoryName,
             main_image: product.main_image || null,
             is_active: product.is_active !== undefined ? product.is_active : true,
-            sale_price: validPricing.salePrice,
-            max_discount_type: validPricing.maxDiscountType,
-            max_discount_value: validPricing.maxDiscountValue,
             updated_at: new Date().toISOString()
         } : {
             product_code: product.product_code,
@@ -2371,13 +2486,18 @@ export function registerMakeHandlers(): void {
             category: resolvedCategoryName,
             main_image: product.main_image || null,
             is_active: product.is_active !== undefined ? product.is_active : true,
-            sale_price: validPricing.salePrice,
-            max_discount_type: validPricing.maxDiscountType,
-            max_discount_value: validPricing.maxDiscountValue,
             created_by: session.fullName || session.username
         };
         if (costPriceToWrite !== undefined) {
             writePayload.cost_price = costPriceToWrite;
+        }
+        if (salePriceToWrite !== undefined) writePayload.sale_price = salePriceToWrite;
+        if (canEditSale) {
+            writePayload.max_discount_type = validPricing.maxDiscountType;
+            writePayload.max_discount_value = validPricing.maxDiscountValue;
+        } else if (!isUpdate) {
+            writePayload.max_discount_type = null;
+            writePayload.max_discount_value = null;
         }
         if (effectiveSizeId !== undefined) {
             writePayload.size_id = effectiveSizeId;
@@ -2438,66 +2558,23 @@ export function registerMakeHandlers(): void {
         if (writeResult.error) throw writeResult.error;
         const savedData = writeResult.data as any;
 
-        // Process attribute junction links in parallel if provided
-        const specIds = (product as any).specIds;
-        const sizeIds = (product as any).sizeIds;
-        const colorIds = (product as any).colorIds;
-
-        const junctionPromises: Promise<any>[] = [];
-
-        // Save multiple categories
-        junctionPromises.push((async () => {
-            await failoverEngine.executeWrite(async client => {
-                await client.from('make_product_category_links').delete().eq('product_id', savedData.id);
-                if (categoryIds.length > 0) {
-                    const rows = categoryIds.map(catId => ({ product_id: savedData.id, category_id: catId }));
-                    return await client.from('make_product_category_links').insert(rows).select();
-                }
-                return { data: [], error: null };
-            }, { table: 'make_product_category_links', operation: 'insert' }, 'link-categories');
-        })());
-
-        if (specIds !== undefined && Array.isArray(specIds)) {
-            junctionPromises.push((async () => {
-                await failoverEngine.executeWrite(async client => {
-                    await client.from('make_product_specification_links').delete().eq('product_id', savedData.id);
-                    if (specIds.length > 0) {
-                        const rows = specIds.map(sId => ({ product_id: savedData.id, spec_id: sId }));
-                        return await client.from('make_product_specification_links').insert(rows).select();
-                    }
-                    return { data: [], error: null };
-                }, { table: 'make_product_specification_links', operation: 'insert' }, 'link-specs');
-            })());
-        }
-
-        if (sizeIds !== undefined && Array.isArray(sizeIds)) {
-            junctionPromises.push((async () => {
-                await failoverEngine.executeWrite(async client => {
-                    await client.from('make_product_size_links').delete().eq('product_id', savedData.id);
-                    if (sizeIds.length > 0) {
-                        const rows = sizeIds.map(sId => ({ product_id: savedData.id, size_id: sId }));
-                        return await client.from('make_product_size_links').insert(rows).select();
-                    }
-                    return { data: [], error: null };
-                }, { table: 'make_product_size_links', operation: 'insert' }, 'link-sizes');
-            })());
-        }
-
-        if (colorIds !== undefined && Array.isArray(colorIds)) {
-            junctionPromises.push((async () => {
-                await failoverEngine.executeWrite(async client => {
-                    await client.from('make_product_color_links').delete().eq('product_id', savedData.id);
-                    if (colorIds.length > 0) {
-                        const rows = colorIds.map(cId => ({ product_id: savedData.id, color_id: cId }));
-                        return await client.from('make_product_color_links').insert(rows).select();
-                    }
-                    return { data: [], error: null };
-                }, { table: 'make_product_color_links', operation: 'insert' }, 'link-colors');
-            })());
-        }
-
-        if (junctionPromises.length > 0) {
-            await Promise.all(junctionPromises);
+        // Save the selected global attributes through normalized junction links.
+        try {
+            await syncProductAttributeLinks(Number(savedData.id), {
+                categoryIds: categoriesProvided ? categoryIds : undefined,
+                specIds,
+                sizeIds,
+                colorIds
+            });
+        } catch (attributeError: any) {
+            if (!isUpdate) {
+                await failoverEngine.executeWrite(
+                    async client => await client.from('make_products').delete().eq('id', savedData.id),
+                    { table: 'make_products', operation: 'delete', primaryKey: { name: 'id', value: savedData.id } },
+                    'rollback-product-without-attributes'
+                );
+            }
+            throw new Error(`Product attributes could not be saved; the catalog was not marked complete. ${attributeError?.message || attributeError}`);
         }
 
         MakeSearchService.invalidateCache();
@@ -2563,7 +2640,7 @@ export function registerMakeHandlers(): void {
 
     ipcMain.handle('make-delete-spec', async (_e, id: number) => {
         const session = requireSession();
-        const { data: spec } = await failoverEngine.executeRead(
+        const { data: spec } = await executeMakeRead(
             async client => client.from('make_product_specifications').select('product_id').eq('id', id).maybeSingle(),
             'check-spec-global'
         );
@@ -2622,7 +2699,7 @@ export function registerMakeHandlers(): void {
 
     ipcMain.handle('make-delete-size', async (_e, id: number) => {
         const session = requireSession();
-        const { data: size } = await failoverEngine.executeRead(
+        const { data: size } = await executeMakeRead(
             async client => client.from('make_product_sizes').select('product_id').eq('id', id).maybeSingle(),
             'check-size-global'
         );
@@ -2678,7 +2755,7 @@ export function registerMakeHandlers(): void {
 
     ipcMain.handle('make-delete-color', async (_e, id: number) => {
         const session = requireSession();
-        const { data: color } = await failoverEngine.executeRead(
+        const { data: color } = await executeMakeRead(
             async client => client.from('make_product_colors').select('product_id').eq('id', id).maybeSingle(),
             'check-color-global'
         );
@@ -3017,7 +3094,7 @@ export function registerMakeHandlers(): void {
     // ── 17. Global Product Attributes (Categories, Specs, Sizes, Colors) ─────
     ipcMain.handle('make-get-global-attributes', async () => {
         try {
-            const res = await failoverEngine.executeRead(async (client) => {
+            const res = await executeMakeRead(async (client) => {
                 const [categoriesRes, specsRes, sizesRes, colorsRes] = await Promise.all([
                     client.from('make_product_categories').select('*').order('name', { ascending: true }),
                     client.from('make_product_specifications').select('*').is('product_id', null).order('spec_name', { ascending: true }),
@@ -3247,49 +3324,11 @@ export function registerMakeHandlers(): void {
 
             const parsed = AssignProductAttributesSchema.parse(rawPayload);
             const { productId, specIds, sizeIds, colorIds } = parsed;
-
-            const junctionPromises: Promise<any>[] = [];
-
-            if (specIds !== undefined) {
-                junctionPromises.push((async () => {
-                    await failoverEngine.executeWrite(async client => {
-                        await client.from('make_product_specification_links').delete().eq('product_id', productId);
-                        if (specIds.length > 0) {
-                            const rows = specIds.map(specId => ({ product_id: productId, spec_id: specId }));
-                            return await client.from('make_product_specification_links').insert(rows).select();
-                        }
-                        return { data: [], error: null };
-                    }, { table: 'make_product_specification_links', operation: 'insert' }, 'assign-specs');
-                })());
-            }
-
-            if (sizeIds !== undefined) {
-                junctionPromises.push((async () => {
-                    await failoverEngine.executeWrite(async client => {
-                        await client.from('make_product_size_links').delete().eq('product_id', productId);
-                        if (sizeIds.length > 0) {
-                            const rows = sizeIds.map(sizeId => ({ product_id: productId, size_id: sizeId }));
-                            return await client.from('make_product_size_links').insert(rows).select();
-                        }
-                        return { data: [], error: null };
-                    }, { table: 'make_product_size_links', operation: 'insert' }, 'assign-sizes');
-                })());
-            }
-
-            if (colorIds !== undefined) {
-                junctionPromises.push((async () => {
-                    await failoverEngine.executeWrite(async client => {
-                        await client.from('make_product_color_links').delete().eq('product_id', productId);
-                        if (colorIds.length > 0) {
-                            const rows = colorIds.map(colorId => ({ product_id: productId, color_id: colorId }));
-                            return await client.from('make_product_color_links').insert(rows).select();
-                        }
-                        return { data: [], error: null };
-                    }, { table: 'make_product_color_links', operation: 'insert' }, 'assign-colors');
-                })());
-            }
-
-            await Promise.all(junctionPromises);
+            await syncProductAttributeLinks(Number(productId), {
+                specIds: specIds?.map(Number),
+                sizeIds: sizeIds?.map(Number),
+                colorIds: colorIds?.map(Number)
+            });
             MakeSearchService.invalidateCache();
             return { success: true };
         } catch (err: any) {
@@ -3811,7 +3850,7 @@ export function registerMakeHandlers(): void {
             const isAdmin = ['admin', 'superadmin', 'manager'].includes(role);
             const readAllOverride = permissionOverride(session, 'read_all_make_costing_requests');
             const canReadAll = isAdmin || (readAllOverride !== undefined ? readAllOverride : designer || factory);
-            const { data: requests, error } = await failoverEngine.executeRead(async client => {
+            const { data: requests, error } = await executeMakeRead(async client => {
                 let query: any = client.from('make_costing_requests').select('*');
                 if (!canReadAll && session.userId) query = query.eq('requested_by', session.userId);
                 return await query.order('created_at', { ascending: false });
@@ -3820,7 +3859,7 @@ export function registerMakeHandlers(): void {
             const requestRows: any[] = Array.isArray(requests) ? requests as any[] : [];
             const ids = requestRows.map((row: any) => row.id);
             if (!ids.length) return [];
-            const { data: items, error: itemsError } = await failoverEngine.executeRead(async client => await client.from('make_costing_request_items').select('*').in('request_id', ids).order('id'), 'get-costing-request-items');
+            const { data: items, error: itemsError } = await executeMakeRead(async client => await client.from('make_costing_request_items').select('*').in('request_id', ids).order('id'), 'get-costing-request-items');
             if (itemsError) throw itemsError;
             const itemRows: any[] = Array.isArray(items) ? items as any[] : [];
             const admin = isAdmin;
@@ -3855,7 +3894,7 @@ export function registerMakeHandlers(): void {
             const session = requireSession();
             const requestId = Number(payload?.requestId);
             if (!Number.isInteger(requestId) || requestId < 1) throw new Error('Invalid request ID.');
-            const { data: request, error } = await failoverEngine.executeRead(async client => await client.from('make_costing_requests').select('id,requested_by,file_urls').eq('id', requestId).maybeSingle(), 'get-costing-request-for-upload');
+            const { data: request, error } = await executeMakeRead(async client => await client.from('make_costing_requests').select('id,requested_by,file_urls').eq('id', requestId).maybeSingle(), 'get-costing-request-for-upload');
             if (error || !request) throw error || new Error('Request not found.');
             if (Number((request as any).requested_by) !== Number(session.userId) && !canManageCatalog(session)) throw new Error('Forbidden: You cannot attach files to this request.');
             const validation = await MakeCadService.pickAndValidateFile('cad', BrowserWindow.getFocusedWindow());
@@ -3878,7 +3917,7 @@ export function registerMakeHandlers(): void {
             const session = requireSession();
             const requestId = Number(payload?.requestId), itemId = Number(payload?.itemId);
             if (!Number.isInteger(requestId) || requestId < 1 || !Number.isInteger(itemId) || itemId < 1) throw new Error('Invalid request item.');
-            const { data: item, error } = await failoverEngine.executeRead(async client => await client.from('make_costing_request_items').select('id,request_id,file_urls,request:make_costing_requests!inner(requested_by)').eq('id', itemId).eq('request_id', requestId).maybeSingle(), 'get-costing-item-for-file-upload');
+            const { data: item, error } = await executeMakeRead(async client => await client.from('make_costing_request_items').select('id,request_id,file_urls,request:make_costing_requests!inner(requested_by)').eq('id', itemId).eq('request_id', requestId).maybeSingle(), 'get-costing-item-for-file-upload');
             if (error || !item) throw error || new Error('Request item not found.');
             const request = Array.isArray((item as any).request) ? (item as any).request[0] : (item as any).request;
             if (Number(request?.requested_by) !== Number(session.userId) && !canManageCatalog(session)) throw new Error('Forbidden: You cannot attach files to this request item.');
@@ -3894,6 +3933,66 @@ export function registerMakeHandlers(): void {
         } catch (err: any) {
             console.error('[MAKE IPC] make-upload-costing-request-item-file error:', err);
             return { success: false, error: err.message || 'Failed to upload request item file.' };
+        }
+    });
+
+    ipcMain.handle('make-remove-costing-request-attachment', async (_e, payload: { requestId: number; itemId?: number; fileRef: string; fieldName?: string }) => {
+        try {
+            const session = requireSession();
+            const requestId = Number(payload?.requestId);
+            const itemId = payload?.itemId == null ? null : Number(payload.itemId);
+            const fileRef = String(payload?.fileRef || '').trim();
+            const fieldName = String(payload?.fieldName || 'file_urls');
+            if (!Number.isInteger(requestId) || requestId < 1 || !fileRef) throw new Error('Invalid request attachment.');
+            if (!['file_urls', 'product_image', 'blueprint_url', 'product_drawing_url'].includes(fieldName)) throw new Error('Unsupported request attachment field.');
+
+            const { data: request, error: requestError } = await executeMakeRead(async client =>
+                await client.from('make_costing_requests').select('id,requested_by').eq('id', requestId).maybeSingle(),
+            'validate-costing-attachment-owner');
+            if (requestError || !request) throw requestError || new Error('Costing request not found.');
+            const isOwner = Number(request.requested_by) === Number(session.userId);
+            if (!isOwner && !canPriceCostingRequest(session)) throw new Error('Forbidden: only the request owner or designer can remove costing files.');
+
+            const table = itemId ? 'make_costing_request_items' : 'make_costing_requests';
+            let currentRow: any;
+            if (itemId) {
+                if (!Number.isInteger(itemId) || itemId < 1) throw new Error('Invalid request item.');
+                const result = await executeMakeRead(async client => await client.from(table)
+                    .select(`id,request_id,product_id,${fieldName}`).eq('id', itemId).eq('request_id', requestId).maybeSingle(), 'load-costing-item-attachment');
+                if (result.error || !result.data) throw result.error || new Error('Costing request item not found.');
+                currentRow = result.data;
+            } else {
+                if (fieldName !== 'file_urls') throw new Error('Product drawing fields must be attached to an item.');
+                const result = await executeMakeRead(async client => await client.from(table)
+                    .select(`id,${fieldName}`).eq('id', requestId).maybeSingle(), 'load-costing-request-attachment');
+                if (result.error || !result.data) throw result.error || new Error('Costing request not found.');
+                currentRow = result.data;
+            }
+
+            let nextValue: any;
+            if (fieldName === 'file_urls') {
+                const refs = Array.isArray(currentRow.file_urls) ? currentRow.file_urls : [];
+                if (!refs.includes(fileRef)) throw new Error('The selected file is no longer attached to this request. Refresh and try again.');
+                nextValue = refs.filter((ref: string) => ref !== fileRef);
+            } else {
+                if (String(currentRow[fieldName] || '') !== fileRef) throw new Error('The selected file is no longer attached to this item. Refresh and try again.');
+                nextValue = null;
+            }
+            const write = await failoverEngine.executeWrite(async client => await client.from(table)
+                .update({ [fieldName]: nextValue, updated_at: new Date().toISOString() }).eq('id', currentRow.id).select('id'),
+            { table, operation: 'update', primaryKey: { name: 'id', value: currentRow.id } }, 'remove-costing-request-attachment');
+            if (write.error) throw write.error;
+            if (itemId && currentRow.product_id && fieldName !== 'file_urls') {
+                const productField = fieldName === 'product_image' ? 'main_image' : fieldName;
+                const productWrite = await failoverEngine.executeWrite(async client => await client.from('make_products')
+                    .update({ [productField]: null, updated_at: new Date().toISOString() }).eq('id', currentRow.product_id).select('id'),
+                { table: 'make_products', operation: 'update', primaryKey: { name: 'id', value: currentRow.product_id } }, 'remove-requestion-product-asset');
+                if (productWrite.error) throw productWrite.error;
+            }
+            return { success: true };
+        } catch (err: any) {
+            console.error('[MAKE IPC] make-remove-costing-request-attachment error:', err);
+            return { success: false, error: err.message || 'Could not remove the costing file.' };
         }
     });
 
@@ -3923,7 +4022,7 @@ export function registerMakeHandlers(): void {
             const itemId = Number(payload.itemId);
             const requestId = Number(payload.requestId);
             if (!Number.isInteger(itemId) || itemId < 1 || !Number.isInteger(requestId) || requestId < 1) throw new Error('Invalid request item.');
-            const { data: requestItem, error: requestItemError } = await failoverEngine.executeRead(async client => await client.from('make_costing_request_items').select('id').eq('id', itemId).eq('request_id', requestId).maybeSingle(), 'validate-costing-request-asset-owner');
+            const { data: requestItem, error: requestItemError } = await executeMakeRead(async client => await client.from('make_costing_request_items').select('id').eq('id', itemId).eq('request_id', requestId).maybeSingle(), 'validate-costing-request-asset-owner');
             if (requestItemError || !requestItem) throw requestItemError || new Error('Request item not found.');
             const validation = await MakeCadService.pickAndValidateFile(kind === 'image' ? 'photo' : 'cad', BrowserWindow.getFocusedWindow());
             if ('canceled' in validation) return { canceled: true };
@@ -3966,25 +4065,31 @@ export function registerMakeHandlers(): void {
             if (maxDiscountValue !== null && (!Number.isFinite(maxDiscountValue) || maxDiscountValue < 0 || (maxDiscountType === 'percent' && maxDiscountValue > 100) || (maxDiscountType === 'amount' && maxDiscountValue > sale))) {
                 throw new Error(maxDiscountType === 'percent' ? 'Maximum discount must be between 0 and 100%.' : 'Maximum discount cannot exceed the sale price.');
             }
-            const { data: item, error: itemErr } = await failoverEngine.executeRead(async client => await client.from('make_costing_request_items').select('*,request:make_costing_requests!inner(id,request_number,requested_by,requester_name,status)').eq('id', itemId).maybeSingle(), 'get-costing-request-item-for-pricing');
+            const { data: item, error: itemErr } = await executeMakeRead(async client => await client.from('make_costing_request_items').select('*,request:make_costing_requests!inner(id,request_number,requested_by,requester_name,status)').eq('id', itemId).maybeSingle(), 'get-costing-request-item-for-pricing');
             if (itemErr || !item) throw itemErr || new Error('Request item not found.');
             const itemRow: any = item;
             const request = Array.isArray(itemRow.request) ? itemRow.request[0] : itemRow.request;
+            const comparablePrice = (value: unknown) => value === undefined || value === null || value === '' ? null : Number(value);
+            if (!canEditCostPriceSession(session) && comparablePrice(cost) !== comparablePrice(itemRow.cost_price)) {
+                throw new Error('Your user group cannot set or change costing request cost prices.');
+            }
+            if (!canEditSalePriceSession(session) && comparablePrice(sale) !== comparablePrice(itemRow.sale_price)) {
+                throw new Error('Your user group cannot set or change costing request sale prices.');
+            }
             const categoryId = categoryProvided
                 ? (payload.category_id == null || payload.category_id === '' ? null : Number(payload.category_id))
                 : (Number(itemRow.category_id) || null);
             if (categoryId !== null && (!Number.isInteger(categoryId) || categoryId < 1)) throw new Error('Choose a valid global product category.');
             let categoryName: string | null = null;
             if (categoryId !== null) {
-                const { data: categoryData, error: categoryError } = await failoverEngine.executeRead(async client => await client.from('make_product_categories').select('id,name,is_active').eq('id', categoryId).maybeSingle(), 'validate-costing-category');
-                const category = categoryData as { id: number; name: string | null; is_active: boolean | null } | null;
+                const { data: category, error: categoryError } = await executeMakeRead(async client => await client.from('make_product_categories').select('id,name,is_active').eq('id', categoryId).maybeSingle(), 'validate-costing-category');
                 if (categoryError || !category || category.is_active === false) throw categoryError || new Error('The selected global category is unavailable. Refresh the options and try again.');
                 categoryName = String(category.name || '').trim();
                 if (!categoryName) throw new Error('The selected global category does not have a name.');
             }
             const validateGlobalAttributeValues = async (table: string, column: string, values: string[], operation: string) => {
                 if (!values.length) return [] as any[];
-                const { data, error } = await failoverEngine.executeRead(async client => await client.from(table).select('*').is('product_id', null).in(column, values), operation);
+                const { data, error } = await executeMakeRead(async client => await client.from(table).select('*').is('product_id', null).in(column, values), operation);
                 if (error) throw error;
                 const activeRows = (data || []).filter((row: any) => row.is_active !== false);
                 const rowsByValue = new Map(activeRows.map((row: any) => [String(row[column] || '').trim(), row]));
@@ -3998,7 +4103,7 @@ export function registerMakeHandlers(): void {
             const sizes = globalSizes.map((row: any) => String(row.size_label));
             const colors = globalColors.map((row: any) => String(row.color_name));
             if (!itemRow.product_id) {
-                const { data: existingProduct } = await failoverEngine.executeRead(async client => await client.from('make_products').select('id').eq('requestion_item_id', itemId).maybeSingle(), 'find-existing-requestion-product');
+                const { data: existingProduct } = await executeMakeRead(async client => await client.from('make_products').select('id').eq('requestion_item_id', itemId).maybeSingle(), 'find-existing-requestion-product');
                 if ((existingProduct as any)?.id) itemRow.product_id = (existingProduct as any).id;
             }
             if (itemRow.product_id) {
@@ -4024,11 +4129,17 @@ export function registerMakeHandlers(): void {
             await replaceProductAttributes('make_product_specifications', globalSpecifications.map((row: any, index: number) => ({ product_id: productId, spec_code: `${productCode}-S${index + 1}`, spec_name: row.spec_name, spec_details: row.spec_details || null, image_url: row.image_url || null, is_active: true })), 'save-requestion-specifications');
             await replaceProductAttributes('make_product_sizes', globalSizes.map((row: any) => ({ product_id: productId, size_label: row.size_label, length: row.length ?? null, width: row.width ?? null, height: row.height ?? null, diameter: row.diameter ?? null, unit: row.unit || 'mm', is_active: true })), 'save-requestion-sizes');
             await replaceProductAttributes('make_product_colors', globalColors.map((row: any) => ({ product_id: productId, spec_id: row.spec_id ?? null, color_name: row.color_name, color_code: row.color_code || null, image_url: row.image_url || null, is_active: true })), 'save-requestion-colors');
+            await syncProductAttributeLinks(productId, {
+                categoryIds: categoryProvided ? (categoryId ? [categoryId] : []) : undefined,
+                specIds: globalSpecifications.map((row: any) => Number(row.id)),
+                sizeIds: globalSizes.map((row: any) => Number(row.id)),
+                colorIds: globalColors.map((row: any) => Number(row.id))
+            });
             const itemUpdatePayload: any = { product_name: productName, product_code: productCode, cost_price: cost, sale_price: sale, blueprint_url: blueprint || null, product_drawing_url: productDrawing || null, product_image: image || null, product_id: itemRow.product_id, specifications, sizes, colors, max_discount_type: maxDiscountType, max_discount_value: maxDiscountValue, status: 'priced', designer_notes: String(payload?.designer_notes || '').trim().slice(0, 5000) || null, updated_at: new Date().toISOString() };
             if (categoryProvided || categoryId) itemUpdatePayload.category_id = categoryId;
             const itemUpdate = await failoverEngine.executeWrite(async client => await client.from('make_costing_request_items').update(itemUpdatePayload).eq('id', itemId).select().single(), { table: 'make_costing_request_items', operation: 'update', primaryKey: { name: 'id', value: itemId } }, 'complete-costing-request-item');
             if (itemUpdate.error) throw itemUpdate.error;
-            const { data: siblingItems } = await failoverEngine.executeRead(async client => await client.from('make_costing_request_items').select('status').eq('request_id', request.id), 'check-costing-request-items');
+            const { data: siblingItems } = await executeMakeRead(async client => await client.from('make_costing_request_items').select('status').eq('request_id', request.id), 'check-costing-request-items');
             const allPriced = (siblingItems || []).every((row: any) => row.status === 'priced' || row.status === 'ordered');
             await failoverEngine.executeWrite(async client => await client.from('make_costing_requests').update({ status: allPriced ? 'priced' : 'in_progress', updated_at: new Date().toISOString() }).eq('id', request.id), { table: 'make_costing_requests', operation: 'update', primaryKey: { name: 'id', value: request.id } }, 'refresh-costing-request-status');
             if (request.requested_by) {
@@ -4048,25 +4159,23 @@ export function registerMakeHandlers(): void {
         try {
             const session = requireSession();
             const payload = typeof rawPayload === 'number' ? { itemId: rawPayload } : (rawPayload || {});
-            const { data: requestData, error: requestError } = await failoverEngine.executeRead(async client => {
+            const { data: request, error: requestError } = await executeMakeRead(async client => {
                 let query: any = client.from('make_costing_requests').select('*');
                 query = payload.requestId ? query.eq('id', Number(payload.requestId)) : query.eq('id', -1);
                 return await query.maybeSingle();
             }, 'get-costing-request-for-order');
-            const request = requestData as Record<string, any> | null;
             if (requestError || !request) throw requestError || new Error('Costing request was not found.');
             const explicitOrderGrant = permissionOverride(session, 'place_order_from_costing_request');
             const canOrder = Number(request.requested_by) === Number(session.userId) || canApproveOrder(session) || explicitOrderGrant === true;
             if (explicitOrderGrant === false && !canApproveOrder(session)) throw new Error('Forbidden: your user group cannot place orders from costing requests.');
             if (!canOrder) throw new Error('Only the request owner or an order approver can place this order.');
-            const { data: rowsData, error: itemsError } = await failoverEngine.executeRead(async client => {
+            const { data: rows, error: itemsError } = await executeMakeRead(async client => {
                 let query: any = client.from('make_costing_request_items').select('*').eq('request_id', request.id).order('id');
                 if (payload.itemId) query = query.eq('id', Number(payload.itemId));
                 return await query;
             }, 'get-costing-request-items-for-order');
             if (itemsError) throw itemsError;
-            const rows = (rowsData || []) as Record<string, any>[];
-            const pricedRows = rows.filter((row: any) => row.status === 'priced');
+            const pricedRows = (rows || []).filter((row: any) => row.status === 'priced');
             if (!pricedRows.length) throw new Error('There are no priced items available to order.');
             if (payload.itemId && pricedRows.length !== 1) throw new Error('The selected costing item is not priced yet.');
             if (payload.requestId && pricedRows.length !== (rows || []).length) throw new Error('Finish pricing every item before placing the complete request as an order.');

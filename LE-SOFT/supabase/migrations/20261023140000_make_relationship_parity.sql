@@ -8,26 +8,36 @@ CREATE INDEX IF NOT EXISTS idx_make_order_items_size_id
 CREATE INDEX IF NOT EXISTS idx_make_order_items_color_id
   ON public.make_order_items(color_id);
 
-ALTER TABLE public.make_order_items
-  ADD CONSTRAINT make_order_items_product_id_fkey
-  FOREIGN KEY (product_id) REFERENCES public.make_products(id)
-  ON DELETE SET NULL NOT VALID;
-ALTER TABLE public.make_order_items VALIDATE CONSTRAINT make_order_items_product_id_fkey;
+DO $$
+DECLARE
+  relation RECORD;
+BEGIN
+  FOR relation IN
+    SELECT * FROM (VALUES
+      ('make_order_items_product_id_fkey', 'product_id', 'make_products'),
+      ('make_order_items_spec_id_fkey', 'spec_id', 'make_product_specifications'),
+      ('make_order_items_size_id_fkey', 'size_id', 'make_product_sizes'),
+      ('make_order_items_color_id_fkey', 'color_id', 'make_product_colors')
+    ) AS refs(constraint_name, source_column, target_table)
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_constraint
+      WHERE conrelid = 'public.make_order_items'::regclass
+        AND conname = relation.constraint_name
+    ) THEN
+      EXECUTE format(
+        'ALTER TABLE public.make_order_items ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES public.%I(id) ON DELETE SET NULL NOT VALID',
+        relation.constraint_name,
+        relation.source_column,
+        relation.target_table
+      );
+    END IF;
 
-ALTER TABLE public.make_order_items
-  ADD CONSTRAINT make_order_items_spec_id_fkey
-  FOREIGN KEY (spec_id) REFERENCES public.make_product_specifications(id)
-  ON DELETE SET NULL NOT VALID;
-ALTER TABLE public.make_order_items VALIDATE CONSTRAINT make_order_items_spec_id_fkey;
-
-ALTER TABLE public.make_order_items
-  ADD CONSTRAINT make_order_items_size_id_fkey
-  FOREIGN KEY (size_id) REFERENCES public.make_product_sizes(id)
-  ON DELETE SET NULL NOT VALID;
-ALTER TABLE public.make_order_items VALIDATE CONSTRAINT make_order_items_size_id_fkey;
-
-ALTER TABLE public.make_order_items
-  ADD CONSTRAINT make_order_items_color_id_fkey
-  FOREIGN KEY (color_id) REFERENCES public.make_product_colors(id)
-  ON DELETE SET NULL NOT VALID;
-ALTER TABLE public.make_order_items VALIDATE CONSTRAINT make_order_items_color_id_fkey;
+    EXECUTE format(
+      'ALTER TABLE public.make_order_items VALIDATE CONSTRAINT %I',
+      relation.constraint_name
+    );
+  END LOOP;
+END;
+$$;

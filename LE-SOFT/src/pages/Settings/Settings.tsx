@@ -4,7 +4,7 @@ import {
     Save, Download, RefreshCw, CheckCircle, AlertTriangle, User, Lock,
     Eye, EyeOff, DollarSign, Barcode, Printer, Database, Settings as SettingsIcon,
     Server, Sun, Moon, AtSign, Info, Clock, Key, Copy, CheckCheck, MonitorPlay,
-    Compass, RotateCcw, Bell
+    Compass, RotateCcw, Bell, Globe
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTheme } from '../../context/ThemeContext';
@@ -55,8 +55,12 @@ const Settings: React.FC = () => {
     );
 
     // ── Profile ───────────────────────────────────────────────────────────────
-    const [profileName, setProfileName] = useState(localStorage.getItem('user_name') || '');
-    const [profileUsername, setProfileUsername] = useState('');
+    const signedInProfile = (() => {
+        try { return JSON.parse(localStorage.getItem('user') || '{}'); } catch { return {}; }
+    })();
+    const [profileName, setProfileName] = useState(localStorage.getItem('user_name') || signedInProfile.full_name || '');
+    const [profileUsername] = useState(signedInProfile.username || '');
+    const [profileNameEditing, setProfileNameEditing] = useState(false);
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
@@ -121,12 +125,15 @@ const Settings: React.FC = () => {
     };
 
     // ── Admin unlock ──────────────────────────────────────────────────────────
-    const [adminKey, setAdminKey] = useState(localStorage.getItem('supabase_admin_key') || '');
+    const [adminKey, setAdminKey] = useState('');
     const [dbConnected, setDbConnected] = useState<boolean | null>(null);
+    const [websiteStatus, setWebsiteStatus] = useState<any>(null);
+    const [websiteStatusLoading, setWebsiteStatusLoading] = useState(false);
     const [nasConnectionState, setNasConnectionState] = useState<any>({
         connectionState: 'supabase',
         activeNasUrl: null,
-        isNasOnline: false
+        isNasOnline: false,
+        supabaseAdminConfigured: false
     });
     const [clickCount, setClickCount] = useState(0);
     const [clickTimer, setClickTimer] = useState<NodeJS.Timeout | null>(null);
@@ -289,6 +296,18 @@ const Settings: React.FC = () => {
         catch { setDbConnected(false); }
     };
 
+    const checkWebsiteStatus = async () => {
+        setWebsiteStatusLoading(true);
+        try {
+            const result = await window.electron.checkWebsiteStatus?.();
+            setWebsiteStatus(result || { checkedAt: new Date().toISOString(), sites: [] });
+        } catch {
+            setWebsiteStatus({ checkedAt: new Date().toISOString(), sites: [] });
+        } finally {
+            setWebsiteStatusLoading(false);
+        }
+    };
+
     const checkNasConnectionState = async () => {
         try {
             if (window.electron.getDbConnectionState) {
@@ -324,21 +343,37 @@ const Settings: React.FC = () => {
     const handleSaveAdminKey = async () => {
         try {
             const result = await window.electron.saveSupabaseConfig?.({ serviceRoleKey: adminKey.trim() });
-            if (result?.success) { localStorage.setItem('supabase_admin_key', adminKey.trim()); setAdminKeyMsg('Saved! Restart App to Apply.'); }
+            if (result?.success) { setAdminKey(''); setAdminKeyMsg('Saved securely. Restart App to Apply.'); }
             else setAdminKeyMsg(result?.error || 'Failed to save');
         } catch { setAdminKeyMsg('Failed to save admin key'); }
         setTimeout(() => setAdminKeyMsg(''), 4000);
     };
 
     const handleProfileSave = async () => {
+        const nextName = profileName.trim();
+        if (!nextName || nextName.length > 120) {
+            showToast('Display name must contain 1 to 120 characters.', 'error');
+            return;
+        }
         setProfileSaving(true);
         try {
             const userId = parseInt(localStorage.getItem('user_id') || '0');
-            await window.electron.updateUser?.({ id: userId, full_name: profileName });
-            localStorage.setItem('user_name', profileName);
+            if (!userId || !window.electron.updateUser) throw new Error('The profile update service is unavailable.');
+            const result = await window.electron.updateUser({ id: userId, fullName: nextName });
+            if (!result?.success) throw new Error(result?.error || 'The profile could not be saved.');
+            localStorage.setItem('user_name', nextName);
+            try {
+                const user = JSON.parse(localStorage.getItem('user') || '{}');
+                localStorage.setItem('user', JSON.stringify({ ...user, full_name: nextName }));
+            } catch { /* The display name key remains the fallback source. */ }
+            setProfileName(nextName);
+            setProfileNameEditing(false);
             showToast('Display name updated!', 'success');
-        } catch { showToast('Failed to update name', 'error'); }
-        setProfileSaving(false);
+        } catch (error: any) {
+            showToast(error?.message || 'Failed to update display name.', 'error');
+        } finally {
+            setProfileSaving(false);
+        }
     };
 
     // ── AI Integration ────────────────────────────────────────────────────────
@@ -362,6 +397,7 @@ const Settings: React.FC = () => {
             window.electron.getAiKey?.().then((key: string) => setGeminiKey(key || ''));
             checkNasConnectionState();
             checkDbConnection();
+            checkWebsiteStatus();
             
             // Load current NAS settings
             window.electron.getSupabaseConfig?.().then((cfg: any) => {
@@ -636,6 +672,7 @@ const Settings: React.FC = () => {
                                         </table>
                                     )}
                                 </div>
+
                             </>
                         )}
 
@@ -734,15 +771,30 @@ const Settings: React.FC = () => {
                                     <div style={cardHeader}>
                                         <div style={iconBox('#f97316', 'rgba(249,115,22,0.12)')}><User size={20} /></div>
                                         <div>
-                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Display Name</h2>
-                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>The name shown across the app</p>
+                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Your profile</h2>
+                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Manage your own account details</p>
                                         </div>
                                     </div>
-                                    <div style={{ display: 'flex', gap: '0.75rem' }}>
-                                        <input style={input} value={profileName} onChange={e => setProfileName(e.target.value)} placeholder="Your display name" />
-                                        <button onClick={handleProfileSave} disabled={profileSaving} style={{ ...btn('var(--accent-color)'), whiteSpace: 'nowrap', opacity: profileSaving ? 0.7 : 1 }}>
-                                            <Save size={15} /> {profileSaving ? 'Saving…' : 'Save Name'}
-                                        </button>
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: '1rem', marginBottom: '1rem' }}>
+                                        <div><span style={label}>Username</span><div style={{ ...input, display: 'flex', alignItems: 'center', minHeight: 40, boxSizing: 'border-box', opacity: 0.75 }}>{profileUsername || 'Not available'}</div></div>
+                                        <div><span style={label}>Role</span><div style={{ ...input, display: 'flex', alignItems: 'center', minHeight: 40, boxSizing: 'border-box', textTransform: 'capitalize', opacity: 0.75 }}>{localStorage.getItem('user_role') || signedInProfile.role || 'Staff'}</div></div>
+                                        {signedInProfile.email && <div><span style={label}>Email</span><div style={{ ...input, display: 'flex', alignItems: 'center', minHeight: 40, boxSizing: 'border-box', opacity: 0.75, overflowWrap: 'anywhere' }}>{signedInProfile.email}</div></div>}
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'flex-end', gap: '0.75rem', flexWrap: 'wrap' }}>
+                                        <div style={{ flex: '1 1 260px' }}>
+                                            <span style={label}>Display name</span>
+                                            <input style={input} value={profileName} disabled={!profileNameEditing} onChange={e => setProfileName(e.target.value)} maxLength={120} placeholder="Your display name" />
+                                        </div>
+                                        {!profileNameEditing ? (
+                                            <button type="button" onClick={() => setProfileNameEditing(true)} style={btn('var(--accent-color)')}>Edit profile</button>
+                                        ) : (
+                                            <>
+                                                <button type="button" onClick={() => { setProfileName(localStorage.getItem('user_name') || signedInProfile.full_name || ''); setProfileNameEditing(false); }} disabled={profileSaving} style={btn('var(--text-secondary)')}>Cancel</button>
+                                                <button type="button" onClick={handleProfileSave} disabled={profileSaving} style={{ ...btn('var(--accent-color)'), opacity: profileSaving ? 0.7 : 1 }}>
+                                                    <Save size={15} /> {profileSaving ? 'Saving…' : 'Save changes'}
+                                                </button>
+                                            </>
+                                        )}
                                     </div>
                                 </div>
 
@@ -827,7 +879,7 @@ const Settings: React.FC = () => {
                                                     requestTutorialReplay();
                                                     showToast('MAKE Tutorial replay scheduled! Reloading application...', 'info');
                                                     setTimeout(() => {
-                                                        window.location.hash = '#/make/dashboard';
+                                                        window.location.hash = '#/make/place-order';
                                                         window.location.reload();
                                                     }, 800);
                                                 }}
@@ -1135,11 +1187,11 @@ const Settings: React.FC = () => {
                                             <span style={{ color: 'var(--text-secondary)' }}>
                                                 {nasConnectionState.isNasOnline ? (
                                                     <>
-                                                        <strong>Dedicated Primary Database</strong> (Operating at maximum performance). Redundant cloud sync enabled.
+                                                        <strong>Dedicated Primary Database</strong> (Operating at maximum performance). {nasConnectionState.supabaseAdminConfigured ? 'Redundant cloud sync enabled.' : 'Cloud mirror is waiting for the encrypted Supabase server key in Settings.'}
                                                     </>
                                                 ) : (
                                                     <>
-                                                        <strong>Cloud Database</strong> (Operating in WAN fallback mode).
+                                                        <strong>Cloud Database</strong> (Operating in WAN fallback mode). {nasConnectionState.supabaseAdminConfigured ? '' : 'Cloud data access requires the encrypted Supabase server key in Settings.'}
                                                     </>
                                                 )}
                                             </span>
@@ -1156,15 +1208,42 @@ const Settings: React.FC = () => {
                                         <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} style={{ marginTop: '1.5rem' }}>
                                             <span style={{ ...label, color: '#f43f5e' }}>Service Role Key (Admin)</span>
                                             <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
-                                                Required to bypass Row Level Security when creating user accounts.
+                                                Required for RLS-protected cloud fallback and database mirroring. The key is encrypted by Windows secure storage and never returned to the renderer.
                                             </p>
                                             <div style={{ display: 'flex', gap: '0.75rem' }}>
-                                                <input type="password" value={adminKey} onChange={e => setAdminKey(e.target.value)} placeholder="eyJhbGci..." style={input} />
+                                                <input type="password" value={adminKey} onChange={e => setAdminKey(e.target.value)} placeholder="Supabase server key" style={input} />
                                                 <button onClick={handleSaveAdminKey} style={{ ...btn('#f43f5e'), whiteSpace: 'nowrap' }}>Save Key</button>
                                             </div>
                                             {adminKeyMsg && <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: adminKeyMsg.includes('Failed') ? '#ef4444' : '#22c55e', fontWeight: 600 }}>{adminKeyMsg}</p>}
                                         </motion.div>
                                     )}
+                                </div>
+
+                                <div style={{ ...card, marginTop: '1rem' }}>
+                                    <div style={cardHeader}>
+                                        <div style={iconBox('#0ea5e9', 'rgba(14,165,233,0.12)')}><Globe size={20} /></div>
+                                        <div style={{ flex: 1 }}>
+                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Website Status</h2>
+                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Public reachability for the staff portal and main website</p>
+                                        </div>
+                                        <button onClick={checkWebsiteStatus} disabled={websiteStatusLoading} style={{ padding: '0.5rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--hover-bg)', color: 'var(--text-primary)', cursor: websiteStatusLoading ? 'wait' : 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}>
+                                            <RefreshCw size={14} className={websiteStatusLoading ? 'animate-spin' : ''} /> {websiteStatusLoading ? 'Checking…' : 'Check websites'}
+                                        </button>
+                                    </div>
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem' }}>
+                                        {['staff-portal', 'main-website'].map(id => {
+                                            const site = websiteStatus?.sites?.find((item: any) => item.id === id);
+                                            const color = !site ? '#f59e0b' : site.status === 'online' ? '#10b981' : site.status === 'degraded' ? '#f59e0b' : '#ef4444';
+                                            return <div key={id} style={{ padding: '1rem', borderRadius: '10px', background: 'var(--input-bg)', border: '1px solid var(--border-color)' }}>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.4rem' }}><Globe size={15} color={color} /><strong style={{ fontSize: '0.88rem' }}>{site?.label || (id === 'staff-portal' ? 'Staff Portal' : 'Main Website')}</strong></div>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}><span style={{ width: 9, height: 9, borderRadius: '50%', background: color }} /><span style={{ fontWeight: 600, fontSize: '0.84rem' }}>{websiteStatusLoading ? 'Checking…' : site ? site.status[0].toUpperCase() + site.status.slice(1) : 'Not checked'}</span></div>
+                                                <p style={{ margin: '0.35rem 0 0', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{site ? `${site.statusCode ?? 'No response'} · ${site.responseTimeMs} ms` : 'Checks public HTTP availability only; it does not validate sign-in or database access.'}</p>
+                                            </div>;
+                                        })}
+                                    </div>
+                                    <p style={{ margin: '0.75rem 0 0', fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                                        {websiteStatus?.checkedAt ? `Last checked ${new Date(websiteStatus.checkedAt).toLocaleString()}. ` : ''}This check does not submit credentials or test portal database authentication.
+                                    </p>
                                 </div>
 
                                 {/* TrueNAS Server Connection Settings - Hidden unless Superadmin or Easter Egg Unlocked */}

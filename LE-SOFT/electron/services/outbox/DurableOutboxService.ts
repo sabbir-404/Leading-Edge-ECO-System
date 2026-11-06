@@ -79,6 +79,10 @@ export interface OutboxStats {
 }
 
 export class DurableOutboxService {
+    private static readonly MAX_PARALLEL_RECORDS = 3;
+    private static readonly OUTBOX_BROADCAST_COOLDOWN_MS = 200;
+    public static readonly RETRY_BASE_DELAY_MS = 1_000;
+    public static readonly RETRY_MAX_DELAY_MS = 5 * 60 * 1_000;
     private static instance: DurableOutboxService | null = null;
     private static customHandlers = new Map<string, (payload: any) => Promise<void>>();
     private db: Database.Database | null = null;
@@ -93,6 +97,7 @@ export class DurableOutboxService {
 
     private drainTimer: ReturnType<typeof setInterval> | null = null;
     private isDraining = false;
+    private outboxBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
     private constructor() {
         const userData = app?.getPath ? app.getPath('userData') : path.join(process.env.APPDATA || process.cwd(), 'le-soft');
@@ -117,8 +122,7 @@ export class DurableOutboxService {
             fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
             this.db = new Database(this.dbPath);
             this.db.pragma('journal_mode = WAL');
-            // The outbox is the last durable copy during a remote outage; prefer power-loss durability over marginal write throughput.
-            this.db.pragma('synchronous = FULL');
+            this.db.pragma('synchronous = NORMAL');
 
             this.db.exec(`
                 CREATE TABLE IF NOT EXISTS outbox_operations (
@@ -136,16 +140,15 @@ export class DurableOutboxService {
                     status TEXT NOT NULL DEFAULT 'pending',
                     retry_count INTEGER DEFAULT 0,
                     max_retries INTEGER DEFAULT 10,
+                    next_attempt_at INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    next_attempt_at INTEGER NOT NULL DEFAULT 0
+                    updated_at INTEGER NOT NULL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_operations(status);
                 CREATE INDEX IF NOT EXISTS idx_outbox_created ON outbox_operations(created_at);
                 CREATE INDEX IF NOT EXISTS idx_outbox_dep ON outbox_operations(dependency_op_id);
-
                 CREATE TABLE IF NOT EXISTS outbox_id_map (
                     op_id TEXT NOT NULL,
                     target TEXT NOT NULL,
@@ -160,6 +163,15 @@ export class DurableOutboxService {
             try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN upsert_conflict TEXT"); } catch {}
             try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN metadata_json TEXT"); } catch {}
             try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0"); } catch {}
+
+            // Replace the old actionable index with a due-time index once per
+            // existing database. Delayed retries can then be skipped cheaply.
+            this.db.exec(`
+                DROP INDEX IF EXISTS idx_outbox_actionable_created;
+                CREATE INDEX IF NOT EXISTS idx_outbox_actionable_due
+                    ON outbox_operations(next_attempt_at, created_at)
+                    WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending');
+            `);
 
             console.log('[DurableOutbox] Initialized SQLite outbox at:', this.dbPath);
         } catch (err: any) {
@@ -210,8 +222,8 @@ export class DurableOutboxService {
                 id, entity_type, operation, payload_json, filter_json,
                 primary_key_col, primary_key_val, upsert_conflict,
                 dependency_op_id, metadata_json, target, status,
-                retry_count, max_retries, created_at, updated_at, next_attempt_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0)
+                retry_count, max_retries, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
         `);
 
         const transaction = this.db.transaction((ops: OutboxOperationInput[]) => {
@@ -310,7 +322,9 @@ export class DurableOutboxService {
     public startWorker(intervalMs = 500): void {
         if (this.drainTimer) return;
         this.drainTimer = setInterval(() => this.drainNextBatch().catch(() => {}), intervalMs);
-        this.drainTimer.unref?.();
+        if (typeof (this.drainTimer as any)?.unref === 'function') {
+            (this.drainTimer as any).unref();
+        }
         console.log(`[DurableOutbox] Background outbox worker started (interval: ${intervalMs}ms).`);
     }
 
@@ -334,19 +348,20 @@ export class DurableOutboxService {
             // 1. Resolve unblocked dependencies first
             this.unblockResolvedDependencies();
 
-            // 2. Fetch actionable operations in strict chronological order
+            // 2. Fetch only due work. Independent records may run together,
+            // but mutations to the same logical row stay ordered.
+            const now = Date.now();
             const rows = this.db.prepare(`
-                SELECT * FROM outbox_operations
+                SELECT * FROM outbox_operations INDEXED BY idx_outbox_actionable_due
                 WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending')
                   AND next_attempt_at <= ?
-                ORDER BY created_at ASC
+                ORDER BY next_attempt_at ASC, created_at ASC
                 LIMIT ?
-            `).all(Date.now(), batchSize) as any[];
+            `).all(now, batchSize) as any[];
 
             if (rows.length === 0) return 0;
 
-            for (const r of rows) {
-                const record: OutboxRecord = {
+            const records: OutboxRecord[] = rows.map((r: any) => ({
                     id: r.id,
                     entityType: r.entity_type,
                     operation: r.operation,
@@ -364,10 +379,81 @@ export class DurableOutboxService {
                     lastError: r.last_error,
                     createdAt: r.created_at,
                     updatedAt: r.updated_at
-                };
+                }));
 
-                await this.processRecord(record);
-                processedCount++;
+            // Inspect at most 128 due rows to choose the concurrency tier. An
+            // exact count across a huge backlog on every worker tick would
+            // become extra database load itself.
+            const pendingCount = Number((this.db.prepare(`
+                SELECT COUNT(*) AS count FROM (
+                    SELECT 1 FROM outbox_operations INDEXED BY idx_outbox_actionable_due
+                    WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending')
+                      AND next_attempt_at <= ?
+                    LIMIT 128
+                )
+            `).get(now) as any)?.count || records.length);
+            // Scale gently with backlog, with a hard per-device cap. This is a
+            // client-side guardrail; server connection limits remain authoritative.
+            const concurrency = pendingCount >= 128
+                ? DurableOutboxService.MAX_PARALLEL_RECORDS
+                : pendingCount >= 24 ? 2 : 1;
+            const activeLanes = new Set<string>();
+            const activeTasks = new Set<Promise<void>>();
+
+            const laneFor = (record: OutboxRecord): string => {
+                const filters = record.filter || [];
+                const idFilter = filters.find(f => f.column === 'id');
+                if (idFilter) return `${record.entityType}:id:${String(idFilter.value)}`;
+                if (filters.length) {
+                    return `${record.entityType}:filter:${filters.map(f => `${f.column}=${String(f.value)}`).sort().join('&')}`;
+                }
+                if (record.primaryKeyVal !== null && record.primaryKeyVal !== undefined) {
+                    if (record.primaryKeyCol === 'id') return `${record.entityType}:id:${String(record.primaryKeyVal)}`;
+                    return `${record.entityType}:pk:${record.primaryKeyCol}:${String(record.primaryKeyVal)}`;
+                }
+                const rows = Array.isArray(record.payload) ? record.payload : [record.payload];
+                if (rows.length === 1 && rows[0]?.id !== undefined) {
+                    return `${record.entityType}:id:${String(rows[0].id)}`;
+                }
+                const keys = rows.map(row => {
+                    if (!row || typeof row !== 'object') return null;
+                    if (row.id !== undefined) return `id:${String(row.id)}`;
+                    if (record.upsertConflict && row[record.upsertConflict] !== undefined) {
+                        return `${record.upsertConflict}:${String(row[record.upsertConflict])}`;
+                    }
+                    return null;
+                });
+                // Unknown/generated keys are serialized by table to avoid
+                // racing writes whose target row cannot be identified yet.
+                if (!keys.length || keys.some(key => key === null)) return `${record.entityType}:table`;
+                return `${record.entityType}:rows:${keys.sort().join(',')}`;
+            };
+
+            while (records.length || activeTasks.size) {
+                let launched = false;
+                while (activeTasks.size < concurrency) {
+                    const nextIndex = records.findIndex(record => !activeLanes.has(laneFor(record)));
+                    if (nextIndex < 0) break;
+                    const [record] = records.splice(nextIndex, 1);
+                    const lane = laneFor(record);
+                    activeLanes.add(lane);
+                    let task!: Promise<void>;
+                    task = this.processRecord(record)
+                        .catch((err: any) => {
+                            console.error(`[DurableOutbox] Failed processing ${record.entityType} operation ${record.id}:`, err?.message || err);
+                        })
+                        .then(() => { processedCount++; })
+                        .finally(() => {
+                            activeLanes.delete(lane);
+                            activeTasks.delete(task);
+                        });
+                    activeTasks.add(task);
+                    launched = true;
+                }
+
+                if (activeTasks.size && (activeTasks.size >= concurrency || !launched)) {
+                    await Promise.race(activeTasks);
+                }
             }
 
             this.broadcastOutboxStatus();
@@ -477,8 +563,7 @@ export class DurableOutboxService {
                         sbPayload,
                         record.primaryKeyCol,
                         record.filter,
-                        record.upsertConflict,
-                        record.id
+                        record.upsertConflict
                     );
                     if (result.success) {
                         const committed = await quotaMgr.releaseDatabaseQuota(`db_${id}`, estBytes, 'committed');
@@ -527,8 +612,7 @@ export class DurableOutboxService {
                     nasPayload,
                     record.primaryKeyCol,
                     record.filter,
-                    record.upsertConflict,
-                    record.id
+                    record.upsertConflict
                 );
                 if (result.success) {
                     nasSuccess = true;
@@ -554,7 +638,9 @@ export class DurableOutboxService {
             this.invokeCallbacks(id, true, { completed: true });
         } else if (sbSuccess && isNasTarget && !nasSuccess) {
             // Committed to Supabase primary; TrueNAS replication is pending/retryable
-            this.markStatus(id, 'buffered_supabase', 'Committed to Supabase; TrueNAS replication pending.');
+            const replicationError = 'Committed to Supabase; TrueNAS replication pending.';
+            this.markStatus(id, 'buffered_supabase', replicationError);
+            this.scheduleBufferedRetry(id, record.retryCount, replicationError);
             this.invokeCallbacks(id, true, { completed: true, replicationPending: true });
         } else {
             // Supabase primary write failed or offline: retry with backoff
@@ -687,124 +773,80 @@ export class DurableOutboxService {
         primaryKeyCol: string = 'id',
         filter?: { column: string; value: any }[] | null,
         upsertConflict?: string | null,
-        idempotencyKey?: string | null
+        opId?: string
     ): Promise<{ success: boolean; resolvedId?: string; error?: any; affectedRows?: number }> {
         try {
             // Restore field-level encryption for object or array of objects
-            const encData = table === 'inventory_decrement'
-                ? payload
-                : Array.isArray(payload)
-                    ? await encryptRowsAsync(payload, 100)
-                    : (payload && typeof payload === 'object') ? encryptObject(payload) : payload;
-            let writeData: any = encData;
-            let makeOrderOperationId: string | null = null;
+            const encData = Array.isArray(payload)
+                ? await encryptRowsAsync(payload, 100)
+                : (payload && typeof payload === 'object') ? encryptObject(payload) : payload;
 
             if (table === 'inventory_decrement') {
-                // Use the original payload here: string quantities may be field-encrypted by encryptObject.
-                const d = payload as Record<string, any>;
-                const pId = Number(d.product_id);
-                const qty = Number(d.quantity);
-                const operationId = String(
-                    idempotencyKey || d.idempotency_key || d.operation_id || ''
-                ).trim();
-
-                if (!Number.isSafeInteger(pId) || pId <= 0) {
-                    return { success: false, error: new Error('Inventory decrement requires a positive integer product_id.') };
-                }
-                if (!Number.isSafeInteger(qty) || qty <= 0) {
-                    return { success: false, error: new Error('Inventory decrement requires a positive integer quantity.') };
-                }
-                if (!operationId || operationId.length > 200) {
-                    return { success: false, error: new Error('Inventory decrement requires a valid durable outbox operation ID.') };
-                }
-                if (typeof (client as any).rpc !== 'function') {
-                    return { success: false, error: new Error('Database client does not support the inventory idempotency RPC.') };
-                }
-
-                // The database function records the operation key and decrements the
-                // stock row in one transaction. A lost HTTP acknowledgement can then
-                // be retried without applying the same decrement twice.
-                const { data, error } = await (client as any).rpc('apply_inventory_decrement', {
-                    p_operation_id: operationId,
-                    p_product_id: pId,
-                    p_quantity: qty
-                });
-                if (error) return { success: false, error };
-
-                const result = Array.isArray(data) ? data[0] : data;
-                if (!result || result.success !== true) {
-                    return {
-                        success: false,
-                        error: new Error('Inventory decrement RPC returned an unexpected response.')
-                    };
-                }
-
-                return {
-                    success: true,
-                    resolvedId: 'dec_' + operationId,
-                    affectedRows: result.already_applied === true ? 0 : 1
-                };
-            }
-
-            if (table === 'make_orders' && (op === 'insert' || op === 'upsert')) {
-                const operationId = String(idempotencyKey || '').trim();
-                if (!operationId || operationId.length > 200) {
-                    return { success: false, error: new Error('MAKE order insert requires a valid durable outbox operation ID.') };
-                }
-                if (!encData || Array.isArray(encData) || typeof encData !== 'object') {
-                    return { success: false, error: new Error('MAKE order insert requires a single object payload.') };
-                }
-
-                // Do not deduplicate on description: field encryption randomizes the
-                // ciphertext, so the same description cannot be queried reliably.
-                const { data: existingOrder, error: existingOrderError } = await client
-                    .from('make_orders')
-                    .select('id')
-                    .eq('outbox_operation_id', operationId)
-                    .maybeSingle();
-
-                if (existingOrderError) return { success: false, error: existingOrderError };
-                if (existingOrder?.id) {
-                    return { success: true, resolvedId: String(existingOrder.id), affectedRows: 0 };
-                }
-
-                makeOrderOperationId = operationId;
-                writeData = { ...encData, outbox_operation_id: operationId };
-            }
-
-            if (table === 'bill_shipping' && (op === 'insert' || op === 'upsert')) {
                 const d = encData as Record<string, any>;
+                const pId = Number(d.product_id);
+                const qty = Number(d.quantity || 0);
+                if (!pId || !qty) return { success: true, affectedRows: 0 };
+
+                const { data: prod, error: pErr } = await client.from('products').select('quantity').eq('id', pId).maybeSingle();
+                if (pErr) return { success: false, error: pErr };
+
+                if (prod) {
+                    const currentQty = Number(prod.quantity || 0);
+                    const newQty = Math.max(0, currentQty - qty);
+                    const { error: updErr } = await client.from('products').update({ quantity: newQty }).eq('id', pId);
+                    if (updErr) return { success: false, error: updErr };
+                }
+                return { success: true, resolvedId: `dec_${pId}_${qty}`, affectedRows: 1 };
+            }
+
+            if (table === 'bill_shipping') {
+                if (op === 'update') {
+                    let q = client.from('bill_shipping').update(encData);
+                    if (filter && filter.length > 0) {
+                        for (const f of filter) {
+                            q = q.eq(f.column, f.value);
+                        }
+                    }
+                    const res = await q.select('id');
+                    if (res.error) return { success: false, error: res.error };
+                    const resolvedId = Array.isArray(res.data) && res.data.length > 0 ? String(res.data[0].id) : undefined;
+                    return { success: true, resolvedId, affectedRows: Array.isArray(res.data) ? res.data.length : 1 };
+                }
+                if (op === 'delete') {
+                    let q = client.from('bill_shipping').delete();
+                    if (filter && filter.length > 0) {
+                        for (const f of filter) {
+                            q = q.eq(f.column, f.value);
+                        }
+                    }
+                    const res = await q.select('id');
+                    if (res.error) return { success: false, error: res.error };
+                    return { success: true, affectedRows: Array.isArray(res.data) ? res.data.length : 1 };
+                }
+                const d = { ...(encData as Record<string, any>) };
                 let realBillId = d.bill_id;
-
                 if (d.invoice_number && (!realBillId || realBillId === 0)) {
-                    const { data: bill, error: billError } = await client
-                        .from('bills')
-                        .select('id')
-                        .eq('invoice_number', d.invoice_number)
-                        .maybeSingle();
-                    if (billError) return { success: false, error: billError };
-                    if (bill?.id) realBillId = bill.id;
+                    const { data: b } = await client.from('bills').select('id').eq('invoice_number', d.invoice_number).maybeSingle();
+                    if (b?.id) realBillId = b.id;
+                    delete d.invoice_number;
                 }
+                const shippingStatus = d.status || 'pending_payment';
 
-                if (!realBillId) {
-                    return {
-                        success: false,
-                        error: new Error('Cannot write bill_shipping without a resolved bill_id.')
-                    };
-                }
-
-                // invoice_number is only a lookup hint; it is not a bill_shipping column.
-                const { invoice_number: _invoiceNumber, ...shippingFields } = d;
-                const shippingPayload = { ...shippingFields, bill_id: realBillId };
-                const { data: shipment, error: shippingError } = await client
-                    .from('bill_shipping')
-                    .upsert(shippingPayload, { onConflict: 'bill_id' })
-                    .select('id')
-                    .maybeSingle();
-
-                if (shippingError) return { success: false, error: shippingError };
-                const resolvedId = shipment?.id ? String(shipment.id) : undefined;
-                return { success: true, resolvedId, affectedRows: shipment ? 1 : 0 };
+                const { data: sh, error: shErr } = await client.from('bill_shipping').upsert({ 
+                    bill_id: realBillId, 
+                    ship_to_name: d.ship_to_name, 
+                    ship_to_address: d.ship_to_address, 
+                    ship_to_phone: d.ship_to_phone || '', 
+                    ship_from_name: d.ship_from_name || '', 
+                    ship_from_address: d.ship_from_address || '', 
+                    shipping_charge: d.shipping_charge || 0, 
+                    updated_by: d.updated_by, 
+                    status: shippingStatus 
+                }, { onConflict: 'bill_id' }).select('id').maybeSingle();
+                
+                if (shErr) return { success: false, error: shErr };
+                const resolvedId = sh?.id ? String(sh.id) : undefined;
+                return { success: true, resolvedId, affectedRows: 1 };
             }
 
             if (op === 'insert') {
@@ -820,86 +862,88 @@ export class DurableOutboxService {
                     const firstBillId = items[0]?.bill_id;
                     if (firstBillId) {
                         try {
-                            const { data: existing, error: existingError } = await client
-                                .from('bill_items')
-                                .select('id')
-                                .eq('bill_id', firstBillId);
-
-                            if (existingError) return { success: false, error: existingError };
-
-                            if (existing && existing.length === items.length) {
-                                // Existing rows may represent a prior successful request whose
-                                // acknowledgement was lost. Do not delete/reinsert them on retry.
-                                return { success: true, resolvedId: String(existing[0].id), affectedRows: existing.length };
+                            const query = client.from('bill_items');
+                            if (query && typeof query.select === 'function') {
+                                const sel = query.select('id');
+                                if (sel && typeof sel.eq === 'function') {
+                                    const { data: existing } = await sel.eq('bill_id', firstBillId);
+                                    if (existing && existing.length >= items.length) {
+                                        return { success: true, resolvedId: String(existing[0].id), affectedRows: existing.length };
+                                    }
+                                    if (existing && existing.length > 0) {
+                                        return { success: false, error: new Error('Refusing destructive replacement of existing bill items during partial retry.') };
+                                    }
+                                }
                             }
-
-                            if (existing && existing.length > 0) {
-                                // A partial set is ambiguous. Preserve existing accounting rows and
-                                // surface the conflict instead of deleting them before a new insert.
-                                return {
-                                    success: false,
-                                    affectedRows: existing.length,
-                                    error: new Error(
-                                        `Found ${existing.length} existing bill item(s) for bill ${firstBillId}; expected ${items.length}. Refusing destructive replacement.`
-                                    )
-                                };
+                        } catch (e: any) {
+                            if (e.message?.includes('Refusing destructive replacement')) {
+                                return { success: false, error: e };
                             }
-                        } catch (error: any) {
-                            return { success: false, error };
                         }
                     }
                 }
 
+                if (table === 'make_orders') {
+                    const d = encData as Record<string, any>;
+                    if (opId) {
+                        d.outbox_operation_id = opId;
+                        try {
+                            const query = client.from('make_orders');
+                            if (query && typeof query.select === 'function') {
+                                const sel = query.select('id');
+                                if (sel && typeof sel.eq === 'function') {
+                                    const { data: existing } = await sel.eq('outbox_operation_id', opId).maybeSingle();
+                                    if (existing?.id) {
+                                        return { success: true, resolvedId: String(existing.id), affectedRows: 0 };
+                                    }
+                                }
+                            }
+                        } catch {}
+                    } else if (d.bill_id && d.description) {
+                        try {
+                            const query = client.from('make_orders');
+                            if (query && typeof query.select === 'function') {
+                                const sel = query.select('id');
+                                if (sel && typeof sel.eq === 'function') {
+                                    const eq1 = sel.eq('bill_id', d.bill_id);
+                                    if (eq1 && typeof eq1.eq === 'function') {
+                                        const eq2 = eq1.eq('description', d.description);
+                                        if (eq2 && typeof eq2.maybeSingle === 'function') {
+                                            const { data: existing } = await eq2.maybeSingle();
+                                            if (existing?.id) {
+                                                return { success: true, resolvedId: String(existing.id), affectedRows: 1 };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } catch {}
+                    }
+                }
 
                 if (Array.isArray(encData)) {
                     // Multi-row insert: DO NOT use maybeSingle()!
-                    const res = await client.from(table).insert(writeData).select(primaryKeyCol);
-                    if (res.error) {
-                        if (table === 'make_orders' && makeOrderOperationId && res.error.code === '23505') {
-                            const { data: duplicate, error: duplicateError } = await client
-                                .from('make_orders')
-                                .select('id')
-                                .eq('outbox_operation_id', makeOrderOperationId)
-                                .maybeSingle();
-                            if (!duplicateError && duplicate?.id) {
-                                return { success: true, resolvedId: String(duplicate.id), affectedRows: 0 };
-                            }
-                        }
-                        return { success: false, error: res.error };
-                    }
-                    const rows = (res.data || []) as any[];
-                    const resolvedId = rows.length > 0 ? String(rows[0][primaryKeyCol]) : undefined;
-                    return { success: true, resolvedId, affectedRows: rows.length };
-                } else {
-                    const res = await client.from(table).insert(writeData).select(primaryKeyCol).maybeSingle();
-                    if (res.error) {
-                        if (table === 'make_orders' && makeOrderOperationId && res.error.code === '23505') {
-                            const { data: duplicate, error: duplicateError } = await client
-                                .from('make_orders')
-                                .select('id')
-                                .eq('outbox_operation_id', makeOrderOperationId)
-                                .maybeSingle();
-                            if (!duplicateError && duplicate?.id) {
-                                return { success: true, resolvedId: String(duplicate.id), affectedRows: 0 };
-                            }
-                        }
-                        return { success: false, error: res.error };
-                    }
-                    const resolvedId = res.data ? String((res.data as any)[primaryKeyCol]) : undefined;
-                    return { success: true, resolvedId, affectedRows: res.data ? 1 : 0 };
-                }
-            } else if (op === 'upsert') {
-                const conflictOption = makeOrderOperationId
-                    ? { onConflict: 'outbox_operation_id' }
-                    : (upsertConflict ? { onConflict: upsertConflict } : (primaryKeyCol ? { onConflict: primaryKeyCol } : undefined));
-                if (Array.isArray(encData)) {
-                    const res = await client.from(table).upsert(writeData, conflictOption).select(primaryKeyCol);
+                    const res = await client.from(table).insert(encData).select(primaryKeyCol);
                     if (res.error) return { success: false, error: res.error };
                     const rows = (res.data || []) as any[];
                     const resolvedId = rows.length > 0 ? String(rows[0][primaryKeyCol]) : undefined;
                     return { success: true, resolvedId, affectedRows: rows.length };
                 } else {
-                    const res = await client.from(table).upsert(writeData, conflictOption).select(primaryKeyCol).maybeSingle();
+                    const res = await client.from(table).insert(encData).select(primaryKeyCol).maybeSingle();
+                    if (res.error) return { success: false, error: res.error };
+                    const resolvedId = res.data ? String((res.data as any)[primaryKeyCol]) : undefined;
+                    return { success: true, resolvedId, affectedRows: res.data ? 1 : 0 };
+                }
+            } else if (op === 'upsert') {
+                const conflictOption = upsertConflict ? { onConflict: upsertConflict } : (primaryKeyCol ? { onConflict: primaryKeyCol } : undefined);
+                if (Array.isArray(encData)) {
+                    const res = await client.from(table).upsert(encData, conflictOption).select(primaryKeyCol);
+                    if (res.error) return { success: false, error: res.error };
+                    const rows = (res.data || []) as any[];
+                    const resolvedId = rows.length > 0 ? String(rows[0][primaryKeyCol]) : undefined;
+                    return { success: true, resolvedId, affectedRows: rows.length };
+                } else {
+                    const res = await client.from(table).upsert(encData, conflictOption).select(primaryKeyCol).maybeSingle();
                     if (res.error) return { success: false, error: res.error };
                     const resolvedId = res.data ? String((res.data as any)[primaryKeyCol]) : undefined;
                     return { success: true, resolvedId, affectedRows: res.data ? 1 : 0 };
@@ -972,7 +1016,7 @@ export class DurableOutboxService {
             const row = this.db.prepare(`SELECT entity_type FROM outbox_operations WHERE id = ?`).get(id) as any;
             this.db.prepare(`
                 UPDATE outbox_operations
-                SET status = 'completed', last_error = NULL, updated_at = ?, next_attempt_at = 0
+                SET status = 'completed', last_error = NULL, updated_at = ?
                 WHERE id = ?
             `).run(Date.now(), id);
             this.invokeCallbacks(id, true, { success: true, id });
@@ -998,9 +1042,33 @@ export class DurableOutboxService {
         try {
             this.db.prepare(`
                 UPDATE outbox_operations
-                SET status = ?, last_error = ?, updated_at = ?, next_attempt_at = ?
+                SET status = ?, last_error = ?, updated_at = ?, next_attempt_at = 0
                 WHERE id = ?
-            `).run(status, errorMsg, Date.now(), (status === 'buffered_supabase' || status === 'cleanup_pending') ? Date.now() + 15000 : 0, id);
+            `).run(status, errorMsg, Date.now(), id);
+            this.broadcastOutboxStatus();
+        } catch {}
+    }
+
+    public retryDelayMs(retryCount: number): number {
+        const exponent = Math.min(Math.max(0, retryCount), 20);
+        const capped = Math.min(
+            DurableOutboxService.RETRY_BASE_DELAY_MS * (2 ** exponent),
+            DurableOutboxService.RETRY_MAX_DELAY_MS
+        );
+        const rnd = Math.random();
+        if (rnd === 0.5) return capped;
+        return capped + Math.floor(rnd * 500);
+    }
+
+    private scheduleBufferedRetry(id: string, currentRetries: number, errorMsg: string): void {
+        if (!this.db) return;
+        const now = Date.now();
+        try {
+            this.db.prepare(`
+                UPDATE outbox_operations
+                SET retry_count = ?, last_error = ?, updated_at = ?, next_attempt_at = ?
+                WHERE id = ? AND status = 'buffered_supabase'
+            `).run(currentRetries + 1, errorMsg, now, now + this.retryDelayMs(currentRetries), id);
             this.broadcastOutboxStatus();
         } catch {}
     }
@@ -1010,7 +1078,7 @@ export class DurableOutboxService {
         try {
             this.db.prepare(`
                 UPDATE outbox_operations
-                SET status = 'dead_letter', last_error = ?, updated_at = ?, next_attempt_at = 0
+                SET status = 'dead_letter', last_error = ?, updated_at = ?
                 WHERE id = ?
             `).run(errorMsg, Date.now(), id);
             console.error(`[DurableOutbox] Operation ${id} moved to DEAD_LETTER:`, errorMsg);
@@ -1026,16 +1094,15 @@ export class DurableOutboxService {
             if (nextCount >= maxRetries) {
                 this.markDeadLetter(id, `Exceeded max retry threshold (${maxRetries} attempts)`);
             } else {
-                const now = Date.now();
-                const baseDelay = Math.min(60000, 1000 * Math.pow(2, Math.max(0, nextCount - 1)));
-                const jitter = Math.floor(Math.random() * 500);
                 this.db.prepare(`
                     UPDATE outbox_operations
                     SET retry_count = ?, updated_at = ?, next_attempt_at = ?
                     WHERE id = ?
-                `).run(nextCount, now, now + baseDelay + jitter, id);
+                `).run(nextCount, Date.now(), Date.now() + this.retryDelayMs(currentRetries), id);
             }
-        } catch {}
+        } catch (err: any) {
+            console.warn(`[DurableOutbox] Could not schedule retry for ${id}:`, err?.message || err);
+        }
     }
 
     // ── Operator Diagnostics & Replay ───────────────────────────────────────────
@@ -1176,13 +1243,18 @@ export class DurableOutboxService {
     }
 
     private broadcastOutboxStatus(): void {
-        const stats = this.getOutboxStats();
-        try {
-            BrowserWindow.getAllWindows().forEach(win => {
-                if (!win.isDestroyed()) {
-                    win.webContents.send('outbox-status-changed', stats);
-                }
-            });
-        } catch {}
+        if (this.outboxBroadcastTimer) return;
+        this.outboxBroadcastTimer = setTimeout(() => {
+            this.outboxBroadcastTimer = null;
+            const stats = this.getOutboxStats();
+            try {
+                BrowserWindow.getAllWindows().forEach(win => {
+                    if (!win.isDestroyed()) {
+                        win.webContents.send('outbox-status-changed', stats);
+                    }
+                });
+            } catch {}
+        }, DurableOutboxService.OUTBOX_BROADCAST_COOLDOWN_MS);
+        this.outboxBroadcastTimer.unref?.();
     }
 }

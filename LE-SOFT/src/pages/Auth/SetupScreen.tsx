@@ -16,16 +16,21 @@ const SetupScreen: React.FC = () => {
     const [deviceId, setDeviceId] = useState('');
 
     useEffect(() => {
-        // If keys already exist, redirect to login
-        const existingToken = localStorage.getItem('supabase_admin_key');
+        localStorage.removeItem('supabase_admin_key');
         const existingLicense = localStorage.getItem('app_license_key');
-        if (existingToken && existingLicense) {
-            navigate('/login');
-        }
+        let active = true;
+        window.electron?.getRuntimeEnvironment?.().then((environment) => {
+            // Production setup is not part of isolated development; its account and
+            // license state are intentionally separate from installed production.
+            if (active && (environment === 'development' || existingLicense)) navigate('/login');
+        }).catch(() => {
+            if (active && existingLicense) navigate('/login');
+        });
 
         // Fetch Device ID
         // @ts-ignore
         window.electron?.getDeviceId?.().then((id: string) => setDeviceId(id)).catch(console.error);
+        return () => { active = false; };
     }, [navigate]);
 
     const handleSetup = async (e: React.FormEvent) => {
@@ -55,7 +60,6 @@ const SetupScreen: React.FC = () => {
             }
 
             // Success
-            localStorage.setItem('supabase_admin_key', serviceKey.trim());
             localStorage.setItem('app_license_key', licenseKey.trim());
             setSuccess(true);
             

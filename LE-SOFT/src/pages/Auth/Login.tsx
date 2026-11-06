@@ -22,16 +22,31 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [appVersion, setAppVersion] = useState('1.9.1');
 
   useEffect(() => {
-    const existingToken = localStorage.getItem('supabase_admin_key');
+    localStorage.removeItem('supabase_admin_key');
     const existingLicense = localStorage.getItem('app_license_key');
-    // BUG-19: Only redirect to /setup if setup keys are completely absent.
-    // Users with stale/expired keys see a login error, not an unexpected redirect.
-    if (!existingToken && !existingLicense) {
-        navigate('/setup');
-    }
+    let active = true;
+    window.electron?.getRuntimeEnvironment?.().then((environment) => {
+      // Local development uses the isolated per-user Supabase stack and generated
+      // development account; it must not require a production license or service key.
+      if (active && environment !== 'development' && !existingLicense) navigate('/setup');
+    }).catch(() => {
+      if (active && !existingLicense) navigate('/setup');
+    });
+    return () => { active = false; };
   }, [navigate]);
+
+  useEffect(() => {
+    let active = true;
+    window.electron?.getAppVersion?.()
+      .then((version) => {
+        if (active && version) setAppVersion(version);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -151,7 +166,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
         <div className="login-footer">
           <p>Protected by <strong>Leading Edge Security</strong></p>
-          <p className="version">v1.0.0 (Build 2026)</p>
+          <p className="version">v{appVersion}</p>
         </div>
       </motion.div>
     </div>

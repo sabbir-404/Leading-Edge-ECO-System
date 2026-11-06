@@ -68,7 +68,8 @@ describe('Smart NAS / Tailscale Database Access — Issue 2 Fixes', () => {
         engine.registerClients({
             nas: mockNasClient,
             supabase: mockSupabaseClient,
-            supabaseAdmin: mockSupabaseAdmin
+            supabaseAdmin: mockSupabaseAdmin,
+            makeGateway: mockSupabaseAdmin
         });
     });
 
@@ -419,7 +420,8 @@ describe('Smart NAS / Tailscale Database Access — Issue 2 Fixes', () => {
             engine.registerClients({
                 nas: mockNasClient,
                 supabase: mockSupabaseClient,
-                supabaseAdmin: mockSupabaseAdmin
+                supabaseAdmin: mockSupabaseAdmin,
+                makeGateway: mockSupabaseAdmin
             });
         });
 

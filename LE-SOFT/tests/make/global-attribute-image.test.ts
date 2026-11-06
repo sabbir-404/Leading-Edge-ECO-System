@@ -90,10 +90,10 @@ const designer: UserSession = {
 
 const unauthorized: UserSession = {
     userId: 99,
-    username: 'designer_no_perm',
-    role: 'furniture_designer',
+    username: 'salesperson_no_perm',
+    role: 'salesperson',
     fullName: 'No Perm',
-    permissions: { write_make_catalog: true },
+    permissions: { write_make_catalog: true, manage_global_product_attributes: false },
     authExpiresAt: Date.now() + 3600000
 };
 

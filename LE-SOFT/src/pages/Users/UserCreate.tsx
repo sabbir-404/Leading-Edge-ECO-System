@@ -69,7 +69,13 @@ const UserCreate: React.FC = () => {
                 setError(res?.error || 'Failed to create user');
                 return;
             }
-            showToast('User Created Successfully!', 'success');
+            if (res.websiteSync?.success === false) {
+                showToast(`User created in LE-SOFT, but portal sync failed: ${res.websiteSync.message || 'retry after the network is available.'}`, 'error');
+            } else if (res.websiteSync?.skipped) {
+                showToast('User created in LE-SOFT. Portal sync is disabled for this group.', 'success');
+            } else {
+                showToast('User created and synced to the staff portal.', 'success');
+            }
             navigate('/users');
         } catch (error: any) {
             setError(error?.message || 'Failed to create user');

@@ -281,7 +281,7 @@ describe('MAKE Feature Set — Product Catalog & Place Order Enhancements', () =
       expect(canManageGlobalProductAttributes()).toBe(true);
     });
 
-    it('furniture designer WITHOUT manage_global_product_attributes is denied', () => {
+    it('furniture designer can manage global attributes by default and can be explicitly revoked', () => {
       localStorage.setItem('user', JSON.stringify({
         id: 11,
         role: 'furniture_designer',
@@ -290,7 +290,12 @@ describe('MAKE Feature Set — Product Catalog & Place Order Enhancements', () =
           read_make: true
         }
       }));
-      // Note: write_make_catalog does NOT grant global attribute management!
+      expect(canManageGlobalProductAttributes()).toBe(true);
+      localStorage.setItem('user', JSON.stringify({
+        id: 11,
+        role: 'furniture_designer',
+        permissions: { write_make_catalog: true, manage_global_product_attributes: false }
+      }));
       expect(canManageGlobalProductAttributes()).toBe(false);
     });
 
@@ -306,13 +311,13 @@ describe('MAKE Feature Set — Product Catalog & Place Order Enhancements', () =
     it('enforces manage_global_product_attributes in Main Process IPC handlers', async () => {
       registerMakeHandlers();
 
-      // 1. Session with Furniture Designer lacking manage_global_product_attributes
+      // 1. Session with Furniture Designer whose global-attribute grant was revoked
       const unauthorizedSession: UserSession = {
         userId: 99,
         username: 'designer_no_perm',
         role: 'furniture_designer',
         fullName: 'Designer Bob',
-        permissions: { write_make_catalog: true },
+        permissions: { write_make_catalog: true, manage_global_product_attributes: false },
         authExpiresAt: Date.now() + 3600000
       };
 
@@ -367,7 +372,7 @@ describe('MAKE Feature Set — Product Catalog & Place Order Enhancements', () =
         username: 'designer_no_perm',
         role: 'furniture_designer',
         fullName: 'Designer Bob',
-        permissions: { write_make_catalog: true },
+        permissions: { write_make_catalog: true, manage_global_product_attributes: false },
         authExpiresAt: Date.now() + 3600000
       };
 
@@ -524,13 +529,13 @@ describe('MAKE Feature Set — Product Catalog & Place Order Enhancements', () =
         expect(resSales.success).toBe(false);
         expect(resSales.error).toContain('manage_global_product_attributes');
 
-        // 2. Designer WITHOUT manage_global_product_attributes permission
+        // 2. Designer with the global-attribute permission explicitly revoked
         vi.spyOn(SessionManager, 'getSession').mockReturnValue({
           userId: 201,
           username: 'designer_restricted',
           role: 'furniture_designer',
           fullName: 'Restricted Designer',
-          permissions: { write_make_catalog: true },
+          permissions: { write_make_catalog: true, manage_global_product_attributes: false },
           authExpiresAt: Date.now() + 3600000
         });
         const resDesignerRestricted = await saveGlobalAttrHandler({}, {

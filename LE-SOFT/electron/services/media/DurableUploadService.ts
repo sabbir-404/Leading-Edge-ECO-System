@@ -66,6 +66,8 @@ export interface StagedUploadRecord {
 }
 
 export class DurableUploadService {
+    private static readonly MAX_ACTIVE_UPLOADS = 3;
+    private static readonly MAX_BUFFERED_UPLOAD_BYTES = 64 * 1024 * 1024;
     private static instance: DurableUploadService | null = null;
     private db: Database.Database | null = null;
     private stagingDir: string;
@@ -78,6 +80,9 @@ export class DurableUploadService {
 
     private inFlightDispatches = new Map<string, Promise<{ success: boolean; url?: string; activeUrl?: string; durableKey?: string; status: UploadStatus; error?: string }>>();
     private pendingAssociations = new Map<string, UploadEntityMeta>();
+    private activeUploadCount = 0;
+    private activeUploadBytes = 0;
+    private uploadCapacityWaiters: Array<{ sizeBytes: number; resolve: () => void }> = [];
 
     private constructor() {
         const userData = app?.getPath ? app.getPath('userData') : path.join(process.env.APPDATA || process.cwd(), 'le-soft');
@@ -197,7 +202,7 @@ export class DurableUploadService {
 
         let buffer: Buffer;
         if (typeof source === 'string') {
-            buffer = fs.readFileSync(source);
+            buffer = await fs.promises.readFile(source);
         } else {
             buffer = source;
         }
@@ -226,9 +231,15 @@ export class DurableUploadService {
             }
         }
 
-        // Write directly to staging directory
-        fs.writeFileSync(targetPath, buffer);
-        const hash = crypto.createHash('sha256').update(buffer).digest('hex').toUpperCase();
+        // Large MAKE files can be tens of megabytes. Keep disk I/O and SHA-256
+        // digest work off Electron's main event loop so database waits/uploads do
+        // not freeze typing, navigation, or progress indicators.
+        await fs.promises.writeFile(targetPath, buffer);
+        const hashDigest = await crypto.webcrypto.subtle.digest(
+            'SHA-256',
+            new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+        );
+        const hash = Buffer.from(hashDigest).toString('hex').toUpperCase();
         const sizeBytes = buffer.length;
         const now = Date.now();
 
@@ -313,9 +324,9 @@ export class DurableUploadService {
                 LIMIT 5
             `).all() as any[];
 
-            for (const r of rows) {
-                await this.dispatchUpload(r.id);
-            }
+            // Dispatch the bounded batch together; the weighted semaphore below
+            // limits concurrent network buffers and lets large files run alone.
+            await Promise.allSettled(rows.map((r: any) => this.dispatchUpload(r.id)));
         } catch (err: any) {
             console.error('[DurableUpload] Worker batch exception:', err.message);
         } finally {
@@ -333,13 +344,64 @@ export class DurableUploadService {
             return await existingFlight;
         }
 
-        const dispatchPromise = this.executeDispatchUpload(uploadId);
+        const dispatchPromise = (async () => {
+            const row = this.db?.prepare(`SELECT size_bytes FROM durable_uploads WHERE id = ?`).get(uploadId) as any;
+            const releaseCapacity = await this.acquireUploadCapacity(Number(row?.size_bytes) || 1);
+            try {
+                return await this.executeDispatchUpload(uploadId);
+            } finally {
+                releaseCapacity();
+            }
+        })();
         this.inFlightDispatches.set(uploadId, dispatchPromise);
         try {
             return await dispatchPromise;
         } finally {
             this.inFlightDispatches.delete(uploadId);
         }
+    }
+
+    /**
+     * Apply FIFO backpressure before reading a staged file into memory. Three
+     * transfers may run together, within a 64 MiB aggregate buffer budget.
+     * A file larger than that budget is allowed only as the sole transfer.
+     */
+    private async acquireUploadCapacity(requestedBytes: number): Promise<() => void> {
+        const sizeBytes = Math.max(1, requestedBytes);
+        const canStart = () => this.activeUploadCount < DurableUploadService.MAX_ACTIVE_UPLOADS && (
+            this.activeUploadCount === 0 || this.activeUploadBytes + sizeBytes <= DurableUploadService.MAX_BUFFERED_UPLOAD_BYTES
+        );
+        const reserve = () => {
+            this.activeUploadCount++;
+            this.activeUploadBytes += sizeBytes;
+        };
+        const drainWaiters = () => {
+            while (this.uploadCapacityWaiters.length) {
+                const next = this.uploadCapacityWaiters[0];
+                if (this.activeUploadCount >= DurableUploadService.MAX_ACTIVE_UPLOADS || (
+                    this.activeUploadCount > 0 && this.activeUploadBytes + next.sizeBytes > DurableUploadService.MAX_BUFFERED_UPLOAD_BYTES
+                )) break;
+                this.uploadCapacityWaiters.shift();
+                this.activeUploadCount++;
+                this.activeUploadBytes += next.sizeBytes;
+                next.resolve();
+            }
+        };
+
+        if (!this.uploadCapacityWaiters.length && canStart()) {
+            reserve();
+        } else {
+            await new Promise<void>(resolve => this.uploadCapacityWaiters.push({ sizeBytes, resolve }));
+        }
+
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            this.activeUploadCount = Math.max(0, this.activeUploadCount - 1);
+            this.activeUploadBytes = Math.max(0, this.activeUploadBytes - sizeBytes);
+            drainWaiters();
+        };
     }
 
     private async executeDispatchUpload(uploadId: string): Promise<{ success: boolean; url?: string; activeUrl?: string; durableKey?: string; status: UploadStatus; error?: string }> {
@@ -391,7 +453,7 @@ export class DurableUploadService {
             }
         }
 
-        const buffer = fs.readFileSync(row.local_path);
+        const buffer = await fs.promises.readFile(row.local_path);
         const candidates = getNasStorageCandidates();
         const cfHeaders = getCfAccessHeaders();
         const cleanFileName = (row.file_name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -412,7 +474,7 @@ export class DurableUploadService {
                 try {
                     const { data: signedData } = await this.supabaseClient.storage
                         .from(cloudBucket)
-                        .createSignedUrl(cloudUrl, 3600);
+                        .createSignedUrl(cloudUrl, 900);
                     activeSignedUrl = signedData?.signedUrl || undefined;
                 } catch {}
             }
@@ -446,7 +508,7 @@ export class DurableUploadService {
                     try {
                         const { data: signedData } = await this.supabaseClient.storage
                             .from(cloudBucket)
-                            .createSignedUrl(cloudPath, 3600);
+                            .createSignedUrl(cloudPath, 900);
                         activeSignedUrl = signedData?.signedUrl || undefined;
                     } catch {}
 
@@ -983,7 +1045,11 @@ export class DurableUploadService {
 
             const arrayBuffer = await resp.arrayBuffer();
             const remoteBuf = Buffer.from(arrayBuffer);
-            const remoteHash = crypto.createHash('sha256').update(remoteBuf).digest('hex').toUpperCase();
+            const remoteDigest = await crypto.webcrypto.subtle.digest(
+                'SHA-256',
+                new Uint8Array(remoteBuf.buffer, remoteBuf.byteOffset, remoteBuf.byteLength)
+            );
+            const remoteHash = Buffer.from(remoteDigest).toString('hex').toUpperCase();
 
             if (expectedSha256 && remoteHash !== expectedSha256.toUpperCase()) {
                 return {

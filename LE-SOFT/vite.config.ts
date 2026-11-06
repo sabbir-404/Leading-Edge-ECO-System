@@ -10,7 +10,11 @@ export default defineConfig({
         emptyOutDir: true,
     },
     server: {
-        port: 5173,
+        // Match the launcher's port probe and Electron's dev URL. Binding
+        // explicitly avoids localhost resolving to IPv6 while the launcher
+        // checks IPv4, which could otherwise select an occupied port.
+        host: '127.0.0.1',
+        port: Number(process.env.VITE_PORT) || 5173,
         strictPort: true,
         watch: {
             ignored: ['**/release/**', '**/dist/**', '**/scratch/**']

@@ -17,6 +17,8 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { performance } from 'node:perf_hooks';
+import { DurableOutboxService } from '../../electron/services/outbox/DurableOutboxService';
 
 const isRealSqlite = process.env.TEST_REAL_SQLITE === 'true';
 
@@ -49,6 +51,7 @@ describe.runIf(isRealSqlite)('Real SQLite Outbox & Upload Integration Tests', ()
                 status TEXT NOT NULL DEFAULT 'pending',
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 max_retries INTEGER NOT NULL DEFAULT 8,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 metadata_json TEXT,
                 created_at INTEGER NOT NULL,
@@ -58,6 +61,9 @@ describe.runIf(isRealSqlite)('Real SQLite Outbox & Upload Integration Tests', ()
             CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_operations(status);
             CREATE INDEX IF NOT EXISTS idx_outbox_created ON outbox_operations(created_at);
             CREATE INDEX IF NOT EXISTS idx_outbox_dep ON outbox_operations(dependency_op_id);
+            CREATE INDEX IF NOT EXISTS idx_outbox_actionable_due
+                ON outbox_operations(next_attempt_at, created_at)
+                WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending');
 
             CREATE TABLE IF NOT EXISTS outbox_id_map (
                 op_id TEXT NOT NULL,
@@ -351,6 +357,63 @@ describe.runIf(isRealSqlite)('Real SQLite Outbox & Upload Integration Tests', ()
         const second = syncStock(syncKey, 101, 5);
         expect(second.skipped).toBe(true);
         expect(second.remaining).toBe(45); // Unchanged!
+    });
+
+    it('9. Sustains a 25,000-row durable backlog with bounded queue reads and WAL writes', () => {
+        const previousAppData = process.env.APPDATA;
+        process.env.APPDATA = tempDir;
+        const singleton = DurableOutboxService as any;
+        try { singleton.instance?.db?.close(); } catch {}
+        singleton.instance = null;
+
+        const service = DurableOutboxService.getInstance();
+        const operations = Array.from({ length: 25_000 }, (_, index) => ({
+            id: `stress_${index}`,
+            entityType: 'stress_rows',
+            operation: 'insert' as const,
+            payload: { id: index + 1, value: `payload-${index}` },
+            target: 'supabase' as const
+        }));
+
+        try {
+            const startedAt = performance.now();
+            service.enqueueBatch(operations);
+            const enqueueMs = performance.now() - startedAt;
+            const serviceDb = (service as any).db as Database;
+
+            serviceDb.prepare(`
+                UPDATE outbox_operations SET status = 'completed'
+                WHERE id IN (SELECT id FROM outbox_operations ORDER BY created_at DESC LIMIT 24000)
+            `).run();
+            const actionablePlan = serviceDb.prepare(`
+                EXPLAIN QUERY PLAN
+                SELECT id FROM outbox_operations INDEXED BY idx_outbox_actionable_due
+                WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending')
+                  AND next_attempt_at <= ?
+                ORDER BY next_attempt_at ASC, created_at ASC LIMIT 100
+            `).all(Date.now()).map((row: any) => String(row.detail)).join(' ');
+            const pendingRows = serviceDb.prepare(`
+                SELECT id FROM outbox_operations INDEXED BY idx_outbox_actionable_due
+                WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending')
+                  AND next_attempt_at <= ?
+                ORDER BY next_attempt_at ASC, created_at ASC LIMIT 100
+            `).all(Date.now());
+            const pendingCount = serviceDb.prepare(`
+                SELECT COUNT(*) AS count FROM outbox_operations
+                WHERE status IN ('pending', 'buffered_supabase', 'cleanup_pending')
+            `).get() as any;
+
+            console.info(`[SQLite pressure] committed 25,000 queued records in ${enqueueMs.toFixed(1)} ms`);
+            expect(enqueueMs).toBeLessThan(20_000);
+            expect(Number(pendingCount.count)).toBe(1_000);
+            expect(pendingRows).toHaveLength(100);
+            expect(actionablePlan).toContain('idx_outbox_actionable_due');
+        } finally {
+            try { (service as any).db?.close(); } catch {}
+            singleton.instance = null;
+            if (previousAppData === undefined) delete process.env.APPDATA;
+            else process.env.APPDATA = previousAppData;
+        }
     });
 });
 

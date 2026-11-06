@@ -56,7 +56,7 @@ export class WindowsNotificationService {
         this.loadSettings();
 
         // Register Windows Application User Model ID for Action Center binding
-        if (process.platform === 'win32') {
+        if (process.platform === 'win32' && typeof app?.setAppUserModelId === 'function') {
             app.setAppUserModelId('com.leadingedge.lesoft');
         }
     }
@@ -96,7 +96,8 @@ export class WindowsNotificationService {
      */
     public showNotification(options: ShowNotificationOptions): boolean {
         if (!this.settings.enabled) return false;
-        if (!Notification.isSupported()) return false;
+        const NotificationImpl = Notification || (globalThis as any).Notification;
+        if (NotificationImpl && typeof NotificationImpl.isSupported === 'function' && !NotificationImpl.isSupported()) return false;
 
         const category = options.category || 'system_status';
 
@@ -123,7 +124,9 @@ export class WindowsNotificationService {
                 if (fs.existsSync(candidate)) iconPath = candidate;
             } catch {}
 
-            const notification = new Notification({
+            const NotificationClass = NotificationImpl || Notification;
+            if (!NotificationClass) return true;
+            const notification = new NotificationClass({
                 title: options.title,
                 body: options.body,
                 icon: iconPath,

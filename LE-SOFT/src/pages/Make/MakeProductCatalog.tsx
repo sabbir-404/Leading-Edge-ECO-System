@@ -115,6 +115,7 @@ const MakeProductCatalog: React.FC = () => {
   const initialDraft = loadProductCatalogDraft();
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [search, setSearch] = useState(initialDraft.search || '');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
 
@@ -235,21 +236,31 @@ const MakeProductCatalog: React.FC = () => {
     const currentSeq = ++catalogSeqRef.current;
     const query = customSearch !== undefined ? customSearch : search;
     setLoading(true);
+    setCatalogError(null);
     try {
       // @ts-ignore
       const data = await window.electron.makeGetCatalogProducts({ search: query });
       if (currentSeq !== catalogSeqRef.current) return;
-      setProducts(data || []);
+      if (!Array.isArray(data)) {
+        const response = data as any;
+        const detail = response?.error || response?.message || 'The catalog service returned an invalid response.';
+        throw new Error(detail);
+      }
+      setProducts(data);
       if (selectedProduct) {
-        const updated = (data || []).find((p: any) => p.id === selectedProduct.id);
-        setSelectedProduct(updated || (data && data.length > 0 ? data[0] : null));
-      } else if (data && data.length > 0) {
+        const updated = data.find((p: any) => String(p.id) === String(selectedProduct.id));
+        setSelectedProduct(updated || (data.length > 0 ? data[0] : null));
+      } else if (data.length > 0) {
         setSelectedProduct(data[0]);
+      } else {
+        setSelectedProduct(null);
       }
     } catch (e: any) {
       if (currentSeq === catalogSeqRef.current) {
         console.error(e);
-        setMsg({ type: 'error', text: 'Failed to load product catalog' });
+        const detail = String(e?.message || e || 'Unknown database error');
+        setCatalogError(detail);
+        setMsg({ type: 'error', text: `Could not load product catalog: ${detail}` });
       }
     } finally {
       if (currentSeq === catalogSeqRef.current) {
@@ -840,7 +851,13 @@ const MakeProductCatalog: React.FC = () => {
             </div>
 
             <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '4px' }}>
-              {loading && products.length === 0 ? (
+              {catalogError && products.length === 0 ? (
+                <div role="alert" style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem', display: 'grid', justifyItems: 'center', gap: '0.75rem' }}>
+                  <span>Catalog data could not be loaded.</span>
+                  <span style={{ fontSize: '0.78rem', overflowWrap: 'anywhere' }}>{catalogError}</span>
+                  <button type="button" onClick={() => void fetchCatalog()} disabled={loading}>{loading ? 'Retrying…' : 'Retry catalog load'}</button>
+                </div>
+              ) : loading && products.length === 0 ? (
                 <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>Loading catalog...</div>
               ) : products.length === 0 ? (
                 <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem', fontSize: '0.85rem' }}>No products found</div>

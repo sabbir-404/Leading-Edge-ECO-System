@@ -21,15 +21,15 @@ export interface TutorialStep {
 
 export const MAKE_TUTORIAL_STEPS: TutorialStep[] = [
   {
-    id: 'dashboard',
+    id: 'make-workspace',
     stepNumber: 1,
-    route: '/make/dashboard',
-    target: '[data-tutorial="make-dashboard"]',
-    title: 'MAKE Dashboard Overview',
+    route: '/make/place-order',
+    target: '[data-tutorial="make-place-order"]',
+    title: 'MAKE Workspace & Place Order',
     badge: 'Step 1 of 8',
-    description: 'High-level executive overview of production metrics, order statuses, and recent manufacturing activity.',
-    details: 'View active orders, orders awaiting pricing, in-progress factory units, ready-to-ship items, and completed deliveries at a glance.',
-    tips: 'Use the Refresh button anytime to pull real-time factory data.'
+    description: 'Start in the order workspace to create a customer order and open the MAKE workflows.',
+    details: 'The order form is the default MAKE workspace. Catalog, requisitions, tracking, and the customer ledger are available from the sidebar.',
+    tips: 'Use the MAKE sidebar to move between order entry and the other production workflows.'
   },
   {
     id: 'product-catalog',
@@ -100,12 +100,12 @@ export const MAKE_TUTORIAL_STEPS: TutorialStep[] = [
   {
     id: 'customer-ledger',
     stepNumber: 8,
-    route: '/crm/ledger',
+    route: '/make/customer-ledger',
     target: '[data-tutorial="make-customer-ledger"]',
-    title: 'Customer Ledger Integration',
+    title: 'MAKE Customer Ledger',
     badge: 'Step 8 of 8',
-    description: 'Seamless financial integration connecting MAKE manufacturing orders with customer accounting ledgers.',
-    details: 'Review complete customer payment histories, outstanding balances, invoices, and credit terms directly linked to order delivery settlements.',
-    tips: 'Click on any customer to inspect line-by-line financial debit/credit statements.'
+    description: 'Review customer order totals and payment balances for MAKE orders.',
+    details: 'Search MAKE customers and inspect the orders, payments, and outstanding balance available to your role.',
+    tips: 'Open a customer to review the MAKE order ledger.'
   }
 ];

@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import { createHash } from 'crypto';
-import supabase from './supabase';
+import { supabaseClient } from './supabase';
 
 // ─── Machine ID (stable hardware fingerprint) ─────────────────────────────────
 function getMachineId(): string {
@@ -15,6 +15,7 @@ function getMachineId(): string {
     // Generate a stable ID from hostname + platform + username
     const raw = `${os.hostname()}-${os.platform()}-${os.userInfo().username}`;
     const id = createHash('sha256').update(raw).digest('hex').substring(0, 32);
+    fs.mkdirSync(path.dirname(idFile), { recursive: true });
     fs.writeFileSync(idFile, id, 'utf-8');
     return id;
 }
@@ -24,7 +25,7 @@ export const DEVICE_NAME = os.hostname();
 
 async function hasAuthenticatedSupabaseSession(): Promise<boolean> {
     try {
-        const { data, error } = await supabase.auth.getSession();
+        const { data, error } = await supabaseClient?.auth.getSession() || { data: null, error: new Error('Supabase client unavailable') };
         return !error && !!data.session?.access_token;
     } catch {
         return false;
@@ -47,7 +48,7 @@ function getLocalIP(): string {
 
 // ─── Register/update device session in Supabase ───────────────────────────────
 export async function registerDevice(username?: string): Promise<void> {
-    if (!(await hasAuthenticatedSupabaseSession())) return;
+    if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return;
     const { version } = JSON.parse(
         fs.readFileSync(path.join(app.getAppPath(), 'package.json'), 'utf-8')
     );
@@ -62,7 +63,7 @@ export async function registerDevice(username?: string): Promise<void> {
         ...(username ? { username } : {}),
     };
 
-    const { error } = await supabase
+    const { error } = await supabaseClient
         .from('device_sessions')
         .upsert(payload, { onConflict: 'device_id' });
 
@@ -75,8 +76,8 @@ export async function registerDevice(username?: string): Promise<void> {
 
 // ─── Set/unset this device as backup node ────────────────────────────────────
 export async function setBackupNode(isBackup: boolean): Promise<void> {
-    if (!(await hasAuthenticatedSupabaseSession())) return;
-    const { error } = await supabase
+    if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return;
+    const { error } = await supabaseClient
         .from('device_sessions')
         .update({ is_backup_node: isBackup })
         .eq('device_id', DEVICE_ID);
@@ -87,8 +88,8 @@ export async function setBackupNode(isBackup: boolean): Promise<void> {
 
 // ─── Get all connected devices ───────────────────────────────────────────────
 export async function getConnectedDevices(): Promise<any[]> {
-    if (!(await hasAuthenticatedSupabaseSession())) return [];
-    const { data, error } = await supabase
+    if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return [];
+    const { data, error } = await supabaseClient
         .from('device_sessions')
         .select('*')
         .order('last_seen', { ascending: false });
@@ -103,8 +104,8 @@ export async function getConnectedDevices(): Promise<any[]> {
 // ─── Heartbeat — keep session alive ──────────────────────────────────────────
 export function startHeartbeat(intervalMs = 60_000): NodeJS.Timeout {
     return setInterval(async () => {
-        if (!(await hasAuthenticatedSupabaseSession())) return;
-        await supabase
+        if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return;
+        await supabaseClient
             .from('device_sessions')
             .update({ last_seen: new Date().toISOString() })
             .eq('device_id', DEVICE_ID);
@@ -113,7 +114,8 @@ export function startHeartbeat(intervalMs = 60_000): NodeJS.Timeout {
 
 // ─── Listen for Global System Broadcasts ─────────────────────────────────────
 export function startBroadcastListener(): void {
-    supabase.channel('system_broadcasts')
+    if (!supabaseClient) return;
+    supabaseClient.channel('system_broadcasts')
         .on('broadcast', { event: 'force-update' }, () => {
             console.log('[DEVICE] Received Global Force Update Signal');
             try {

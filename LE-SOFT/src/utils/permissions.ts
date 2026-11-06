@@ -25,6 +25,8 @@ export const isSuperadmin = (roleOverride?: string): boolean => {
 };
 
 export const hasPerm = (key: string): boolean => {
+    // Quotation Builder is intentionally available to every authenticated staff account.
+    if (key === 'read_quotation' || key === 'write_quotation') return true;
     if (isSuperadmin()) return true;
     const u = getUser();
     const roleFromUser = (u.role || '').toLowerCase();
@@ -174,7 +176,10 @@ export const canViewProductCostPrice = canViewCostPrice;
 export const canEditCostPrice = (roleOverride?: string): boolean => {
     if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return true;
     if (isSalesperson(roleOverride) || isFactoryManager(roleOverride)) return false;
-    return isFurnitureDesigner(roleOverride) || hasPerm('set_make_cost_price');
+    const u = getUser();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    if (perms['set_make_cost_price'] !== undefined) return !!perms['set_make_cost_price'];
+    return isFurnitureDesigner(roleOverride);
 };
 
 /**
@@ -235,7 +240,10 @@ export const canViewProductMaxDiscount = (roleOverride?: string): boolean => {
 export const canEditSalePrice = (roleOverride?: string): boolean => {
     if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return true;
     if (isSalesperson(roleOverride) || isFactoryManager(roleOverride)) return false;
-    return isFurnitureDesigner(roleOverride) || hasPerm('set_make_sale_price');
+    const u = getUser();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    if (perms['set_make_sale_price'] !== undefined) return !!perms['set_make_sale_price'];
+    return isFurnitureDesigner(roleOverride);
 };
 
 /**
@@ -358,7 +366,8 @@ export const canManageGlobalProductAttributes = (): boolean => {
     if (isFactoryManager() || isSalesperson()) return false;
     const u = getUser();
     const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
-    return !!perms['manage_global_product_attributes'];
+    if (perms['manage_global_product_attributes'] !== undefined) return !!perms['manage_global_product_attributes'];
+    return isFurnitureDesigner();
 };
 
 /**

@@ -9,6 +9,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
+import https from 'https';
 import bcrypt from 'bcryptjs';
 let sharpModule: any = null;
 try {
@@ -17,7 +18,7 @@ try {
     console.warn('[IPC] sharp native module not loaded:', err);
 }
 
-import supabase, { supabaseAdmin, nasClient, isNasOnline, decryptEmbeddedCredentials, bootstrapPublicClientConfig, reinitSupabaseClients, getNasStorageUrl, getNasStorageCandidates, getCfAccessHeaders, getNasStorageAuthHeaders, loadConfig, saveSupabaseConfig, getDbClients } from './supabase';
+import supabase, { supabaseAdmin, supabaseClient, nasClient, isNasOnline, decryptEmbeddedCredentials, bootstrapPublicClientConfig, reinitSupabaseClients, getNasStorageUrl, getNasStorageCandidates, getCfAccessHeaders, getNasStorageAuthHeaders, loadConfig, saveSupabaseConfig, getDbClients } from './supabase';
 import { DurableOutboxService } from './services/outbox/DurableOutboxService';
 import { DurableUploadService } from './services/media/DurableUploadService';
 import { SupabaseQuotaManager } from './services/quota/SupabaseQuotaManager';
@@ -35,17 +36,48 @@ import { LocalEntityCache } from './local-cache';
 import { BackgroundSyncEngine } from './sync-engine';
 import { SessionManager, UserSession } from './session-manager';
 import { registerMakeHandlers } from './ipc/handlers/make';
+import { resolveUsernameEmail } from './services/auth/username-email-resolver';
+import { resolveAuthenticatedProfile } from './services/auth/authenticated-profile-resolver';
+import { isAuthenticationConnectivityError, isAuthenticationServiceUnavailable } from './services/auth/auth-error-classification';
 import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { MakeCadService } from './services/make/MakeCadService';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
 import { WatchdogService } from './services/WatchdogService';
 import { generateLicenseForMachine } from './services/license-generation';
-import { isNonProductionEnvironment } from './runtime-environment';
+import { getRuntimeEnvironment, isLoopbackEndpoint, isNonProductionEnvironment } from './runtime-environment';
 
 const BCRYPT_ROUNDS = 12;
 const HOSTINGER_UPLOAD_URL = process.env.HOSTINGER_UPLOAD_URL || 'https://leadingedge.com.bd/api/upload_image.php';
 const HOSTINGER_UPLOAD_SECRET = process.env.HOSTINGER_UPLOAD_SECRET || '';
 const MAX_IMAGE_UPLOAD_BYTES = 500 * 1024;
+
+function isAuthenticationDatabaseAccessError(error: any): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const code = String(error.code || '').toUpperCase();
+    const status = Number(error.status || error.statusCode || 0);
+    const message = String(error.message || '').toLowerCase();
+    return ['PGRST301', '42501'].includes(code)
+        || status === 401 || status === 403
+        || /database authorization rejected|postgrest authentication error|invalid database jwt|permission denied/.test(message);
+}
+
+function isAuthenticationApplicationAccessError(error: any): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const status = Number(error.status || error.statusCode || 0);
+    const message = String(error.message || '').toLowerCase();
+    const invalidCredentials = /invalid login credentials|invalid email or password/.test(message);
+    return (!invalidCredentials && status === 401)
+        || /invalid api key|no api key found|publishable key is invalid/.test(message);
+}
+
+function getAuthenticationUnavailableMessage(): string {
+    const config = loadConfig();
+    const environment = getRuntimeEnvironment();
+    if (environment === 'development' && isLoopbackEndpoint(config.url)) {
+        return `The isolated development authentication service is unavailable at ${config.url}. Install or open Docker Desktop and wait until its engine is running, then start LE-SOFT with "npm run electron:dev" so the launcher can start and verify local Supabase Auth. If you start the app directly with Electron, the local authentication service will not be prepared. Provision a development account in the local Supabase stack; production accounts are not copied into development. Use the installed production release for your production account. Your credentials were not checked.`;
+    }
+    return `The ${environment} authentication service is unavailable. Your credentials were not checked; verify that this environment's database and authentication services are running, then retry.`;
+}
 
 async function optimizeImageBuffer(buffer: Buffer): Promise<Buffer> {
     if (!sharpModule) return buffer;
@@ -256,10 +288,16 @@ function generateFirstTimePassword(): string {
 async function checkAndSeedSuperAdmin() {
     if (!supabaseAdmin) return;
     try {
+        const db = supabaseAdmin;
+        const isDevelopment = getRuntimeEnvironment() === 'development';
+        const devPasswordAckPath = path.join(app.getPath('userData'), '.dev-superadmin-password-saved');
         // ── Step 1: Ensure the Super Admin permission group exists ───────────────
-        // The group name is stored as plaintext (structural lookup key — not sensitive).
-        let { data: grp } = await supabase.from('user_groups').select('id').eq('name', 'Super Admin').maybeSingle();
-        let groupId: number;
+        // Use the privileged main-process client; anon RLS is intentionally
+        // restricted and cannot create or repair administrator records.
+        const { data: grp, error: groupLookupError } = await db.from('user_groups')
+            .select('id').eq('name', 'Super Admin').maybeSingle();
+        if (groupLookupError) throw groupLookupError;
+        let groupId = grp?.id;
         if (!grp) {
             // All permissions granted to Super Admin
             const allPerms = {
@@ -273,120 +311,97 @@ async function checkAndSeedSuperAdmin() {
                 read_product_ledger: true, manage_product_attributes: true, manage_product_model_rules: true,
                 create_imported_products: true, edit_product_information: true,
             };
-            const { data: newGrp } = await supabase.from('user_groups')
-                .insert({ name: 'Super Admin', description: 'Full administrative access to all features. Super Admin only.', permissions: allPerms })
+            const { data: newGrp, error: groupInsertError } = await db.from('user_groups')
+                .upsert({ name: 'Super Admin', description: 'Full administrative access to all features. Super Admin only.', permissions: allPerms }, { onConflict: 'name' })
                 .select('id').single();
+            if (groupInsertError) throw groupInsertError;
             groupId = newGrp?.id;
-        } else {
-            groupId = grp.id;
         }
+        if (!groupId) throw new Error('Super Admin permission group could not be resolved.');
 
         // ── Step 2: Check if the superadmin user already exists ──────────────────
         // username 'sabbirsuperadmin' is the fixed structural identifier for this account.
-        const { data: existing } = await supabase
-            .from('users').select('id,password_hash').eq('username', 'sabbirsuperadmin').maybeSingle();
+        const { data: existing, error: userLookupError } = await db.from('users')
+            .select('id,password_hash,auth_id,email')
+            .eq('username', 'sabbirsuperadmin')
+            .maybeSingle();
+        if (userLookupError) throw userLookupError;
 
-        if (!existing) {
-            // ── FIRST LAUNCH: Create the superadmin account with a random password ──
-            // We generate a random strong password — never hardcoded in source.
-            // The password is shown once in a native dialog and written to app.log.
-            const generatedPassword = generateFirstTimePassword();
-            const generatedHash = await bcrypt.hash(generatedPassword, BCRYPT_ROUNDS);
+        const acknowledgedLocalPassword = !isDevelopment || fs.existsSync(devPasswordAckPath);
+        const passwordHashHealthy = Boolean(existing?.password_hash?.startsWith('$2'));
+        if (existing && passwordHashHealthy && acknowledgedLocalPassword) return;
 
-            // Write the generated password to app.log for the admin's reference
-            const logPath = path.join(app.getPath('userData'), 'app.log');
-            fs.appendFileSync(logPath, `[${new Date().toISOString()}] [SEED] FIRST LAUNCH — Super Admin generated password: ${generatedPassword}\n`);
-            fs.appendFileSync(logPath, `[${new Date().toISOString()}] [SEED] Please change this password immediately after first login.\n`);
+        // Create or repair both sides of the account. Supabase Auth's signup
+        // trigger may create the profile row first; the service-role upsert
+        // below then fills all app fields despite anon RLS restrictions.
+        const generatedPassword = generateFirstTimePassword();
+        const generatedHash = await bcrypt.hash(generatedPassword, BCRYPT_ROUNDS);
+        const email = 'sabbirsuperadmin@lesoft.local';
+        let authUserId = existing?.auth_id || null;
 
-            const email = 'sabbirsuperadmin@lesoft.local';
-            const { data: authUser, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+        if (authUserId) {
+            const { error: authUpdateError } = await db.auth.admin.updateUserById(authUserId, { password: generatedPassword });
+            if (authUpdateError) throw authUpdateError;
+        } else {
+            const { data: authUser, error: authCreateError } = await db.auth.admin.createUser({
                 email,
-                password: generatedPassword,       // Supabase Auth uses this for the Auth session
+                password: generatedPassword,
                 email_confirm: true,
-                user_metadata: { username: 'sabbirsuperadmin', full_name: 'Super Admin', role: 'superadmin' }
+                user_metadata: { username: 'sabbirsuperadmin', full_name: 'Super Admin', role: 'superadmin' },
             });
-
-            if (!authErr && authUser?.user) {
-                // Encrypt all personal profile fields before writing to Supabase
-                const encryptedProfile = encryptObject({
-                    full_name: 'Super Administrator',
-                    email: email,
-                    phone: '',
-                });
-                await supabase.from('users').update({
-                    role: 'superadmin',                // Structural field — not encrypted
-                    group_id: groupId,
-                    password_hash: generatedHash,      // bcrypt hash — stored as-is (already hashed)
-                    is_active: true,
-                    ...encryptedProfile,
-                }).eq('auth_id', authUser.user.id);
-
-                console.log('[SEED] Super Admin account created with random password and encrypted profile.');
-
-                // Show the generated password in a one-time Electron dialog.
-                // This is the ONLY time the plaintext password will ever be visible.
-                // After the admin logs in and changes the password, this is irrelevant.
-                const allWindows = BrowserWindow.getAllWindows();
-                const targetWindow = allWindows.length > 0 ? allWindows[0] : undefined;
-                dialog.showMessageBoxSync(targetWindow || {} as any, {
-                    type: 'info',
-                    title: '🔐 LE-SOFT — First Launch Setup',
-                    message: 'Super Admin Account Created',
-                    detail: [
-                        'A secure random password has been generated for your superadmin account.',
-                        '',
-                        `Username: sabbirsuperadmin`,
-                        `Password: ${generatedPassword}`,
-                        '',
-                        '⚠️  This password is shown ONCE. Please write it down and change it immediately after logging in.',
-                        '',
-                        'The password has also been saved to: userData/app.log'
-                    ].join('\n'),
-                    buttons: ['I have saved my password — Continue'],
-                    defaultId: 0,
-                    noLink: true,
-                });
+            if (!authCreateError && authUser?.user) {
+                authUserId = authUser.user.id;
+            } else {
+                const { data: authList, error: authListError } = await db.auth.admin.listUsers({ page: 1, perPage: 1000 });
+                if (authListError) throw authCreateError || authListError;
+                const matchingAuthUser = authList.users.find((candidate) => candidate.email?.toLowerCase() === email.toLowerCase());
+                if (!matchingAuthUser) throw authCreateError || new Error('Super Admin Auth account could not be resolved.');
+                const { error: authUpdateError } = await db.auth.admin.updateUserById(matchingAuthUser.id, { password: generatedPassword });
+                if (authUpdateError) throw authUpdateError;
+                authUserId = matchingAuthUser.id;
             }
-
-        } else if (!existing.password_hash || !existing.password_hash.startsWith('$2')) {
-            // ── REPAIR: Existing account has a missing or broken bcrypt hash ────────
-            // This can happen if the account was created before password hashing was
-            // implemented, or if the DB was corrupted. Generate a new random password.
-            const repairedPassword = generateFirstTimePassword();
-            const repairedHash = await bcrypt.hash(repairedPassword, BCRYPT_ROUNDS);
-
-            const logPath = path.join(app.getPath('userData'), 'app.log');
-            fs.appendFileSync(logPath, `[${new Date().toISOString()}] [SEED] Password hash repaired. New password: ${repairedPassword}\n`);
-
-            await supabase.from('users').update({
-                password_hash: repairedHash,
-                group_id: groupId,
-                role: 'superadmin',
-            }).eq('id', existing.id);
-            // Note: this only repairs the bcrypt hash in the users table.
-            // The Supabase Auth password is a separate record — if needed,
-            // use the superadmin panel → Settings to reset it via supabaseAdmin.auth.admin.updateUserById()
-
-            console.log('[SEED] Super Admin password hash repaired with a new random password. Check app.log.');
-
-            dialog.showMessageBoxSync({} as any, {
-                type: 'warning',
-                title: '⚠️  LE-SOFT — Account Repair',
-                message: 'Super Admin Password Reset',
-                detail: [
-                    'Your superadmin account had a missing or invalid password hash.',
-                    'A new random password has been generated.',
-                    '',
-                    `New Password: ${repairedPassword}`,
-                    '',
-                    'Please log in with this password and change it immediately.',
-                    'The password has also been saved to: userData/app.log'
-                ].join('\n'),
-                buttons: ['OK'],
-                noLink: true,
-            });
         }
-        // If existing.password_hash starts with '$2', the account is healthy — skip entirely.
+
+        const encryptedProfile = encryptObject({
+            full_name: 'Super Administrator',
+            email,
+            phone: '',
+        });
+        const { error: profileError } = await db.from('users').upsert({
+            auth_id: authUserId,
+            username: 'sabbirsuperadmin',
+            role: 'superadmin',
+            group_id: groupId,
+            password_hash: generatedHash,
+            is_active: 1,
+            ...encryptedProfile,
+        }, { onConflict: 'username' });
+        if (profileError) throw profileError;
+
+        console.log(existing ? '[SEED] Super Admin Auth and profile credentials repaired.' : '[SEED] Super Admin account created with encrypted profile.');
+        const allWindows = BrowserWindow.getAllWindows();
+        const targetWindow = allWindows.length > 0 ? allWindows[0] : undefined;
+        const result = await dialog.showMessageBox(targetWindow || {} as any, {
+            type: existing ? 'warning' : 'info',
+            title: existing ? 'LE-SOFT — Development Account Recovery' : 'LE-SOFT — First Launch Setup',
+            message: existing ? 'Local Super Admin Password Refreshed' : 'Super Admin Account Created',
+            detail: [
+                isDevelopment
+                    ? 'This account belongs only to the isolated local development database.'
+                    : 'A secure random password has been generated for the superadmin account.',
+                '',
+                'Username: sabbirsuperadmin',
+                `Password: ${generatedPassword}`,
+                '',
+                'Save the password securely before continuing. It is not written to application logs.',
+            ].join('\n'),
+            buttons: ['I have saved my password — Continue'],
+            defaultId: 0,
+            noLink: true,
+        });
+        if (isDevelopment && result.response === 0) {
+            fs.writeFileSync(devPasswordAckPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+        }
     } catch (e: any) {
         console.warn('[SEED] Super Admin seeder skipped:', e.message);
     }
@@ -584,12 +599,48 @@ export function registerHandlers() {
     // ═══ DATABASE HEALTH ═════════════════════════════════════════════════════
     ipcMain.handle('ping-supabase', async () => {
         try {
+            const { data: authState, error: authError } = await supabase.auth.getSession();
+            if (authError || !authState.session?.access_token) {
+                return { connected: false, error: 'Sign in to verify private Supabase database access.' };
+            }
             const { error } = await supabase.from('users').select('id').limit(1);
             if (error) return { connected: false, error: error.message };
             return { connected: true };
         } catch (e: any) {
             return { connected: false, error: e.message };
         }
+    });
+
+    ipcMain.handle('check-website-status', async () => {
+        const targets = [
+            { id: 'staff-portal', label: 'Staff Portal', url: 'https://portal.leadingedge.com.bd/' },
+            { id: 'main-website', label: 'Main Website', url: 'https://leadingedge.com.bd/' },
+        ];
+
+        const check = (target: typeof targets[number]) => new Promise((resolve) => {
+            const startedAt = Date.now();
+            const req = https.request(target.url, { method: 'GET', timeout: 8000, headers: { 'User-Agent': 'LE-SOFT-Website-Health/1.0' } }, (res) => {
+                const statusCode = res.statusCode || null;
+                res.resume();
+                resolve({
+                    ...target,
+                    status: statusCode !== null && statusCode < 400 ? 'online' : 'degraded',
+                    statusCode,
+                    responseTimeMs: Date.now() - startedAt,
+                });
+            });
+            req.on('timeout', () => req.destroy(new Error('Website check timed out')));
+            req.on('error', () => resolve({
+                ...target,
+                status: 'offline',
+                statusCode: null,
+                responseTimeMs: Date.now() - startedAt,
+            }));
+            req.end();
+        });
+
+        const sites = await Promise.all(targets.map(check));
+        return { checkedAt: new Date().toISOString(), sites };
     });
 
     // ═══ CACHE & PERFORMANCE ════════════════════════════════════════════════
@@ -1271,6 +1322,7 @@ export function registerHandlers() {
     // ═══ COMPANIES ════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-companies', async () => {
+        requireSession();
         const { data, error } = await supabase.from('companies').select('*').order('name');
         if (error) throw error;
         return decryptRows(data || []);
@@ -3132,8 +3184,9 @@ export function registerHandlers() {
         const newPassword = typeof data?.newPassword === 'string' ? data.newPassword : '';
         if (!id || !currentPassword || newPassword.length < 4) return { success: false, error: 'New password must be at least 4 characters' };
 
-        // 1. Fetch user to see if they are managed by Auth or have a local hash
-        const { data: row } = await supabase.from('users').select('id, password_hash, email, username').eq('id', id).maybeSingle();
+        // 1. Fetch user using privileged backend client if available (bypassing column-level restrictions on password_hash)
+        const privilegedDb = supabaseAdmin || supabase;
+        const { data: row } = await privilegedDb.from('users').select('id, password_hash, email, username').eq('id', id).maybeSingle();
         if (!row) return { success: false, error: 'User not found' };
 
         const stored = row.password_hash || '';
@@ -3159,14 +3212,13 @@ export function registerHandlers() {
         // 2. Hash new password and update BOTH local profile and Auth
         const newHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
         
-        // Update local users table (RLS might block if not using Admin client, but ipc handlers usually use it for sensitive ops if needed)
-        // Update active database (TrueNAS)
-        const { error: dbErr } = await supabase.from('users').update({ password_hash: newHash }).eq('id', id);
+        // Update users table using privileged client
+        const { error: dbErr } = await privilegedDb.from('users').update({ password_hash: newHash }).eq('id', id);
         if (dbErr) throw dbErr;
 
         // Sync to Auth if auth_id exists
         try {
-            const { data: prof } = await supabase.from('users').select('auth_id').eq('id', id).single();
+            const { data: prof } = await privilegedDb.from('users').select('auth_id').eq('id', id).single();
             if (prof?.auth_id && supabaseAdmin) {
                 await supabaseAdmin.auth.admin.updateUserById(prof.auth_id, { password: newPassword });
             }
@@ -3174,7 +3226,14 @@ export function registerHandlers() {
             console.error("Auth password sync failed during profile change-password", e);
         }
 
-        return { success: true };
+        const websiteSync = await publishUserToWebsite({
+            operation: 'update',
+            softwareUserId: id,
+            username: row.username,
+            password: newPassword,
+        });
+
+        return { success: true, websiteSync };
     });
 
     // Seed superadmin on first load (non-blocking)
@@ -3188,7 +3247,8 @@ export function registerHandlers() {
     });
 
     // Helper to asynchronously publish created/updated users to the WordPress website database
-    const publishUserToWebsite = (userPayload: {
+    const publishUserToWebsite = async (userPayload: {
+        operation: 'create' | 'update' | 'delete' | 'sync-group';
         softwareUserId?: number;
         username: string;
         password?: string;
@@ -3197,40 +3257,63 @@ export function registerHandlers() {
         email?: string;
         phone?: string;
         groupId?: number | null;
-    }) => {
+        groupName?: string;
+        previousGroupName?: string;
+    }): Promise<{ success: boolean; message?: string; skipped?: boolean; details?: any }> => {
         try {
-            const https = require('https');
+            const { data: authState, error: authError } = await supabase.auth.getSession();
+            const accessToken = authState?.session?.access_token;
+            if (authError || !accessToken) {
+                return { success: false, message: 'No active Supabase staff session is available for secure website sync.' };
+            }
+
             const postData = JSON.stringify(userPayload);
-            const req = https.request({
-                hostname: 'leadingedge.com.bd',
-                port: 443,
-                path: '/wp-json/le-make/v1/publish-user',
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(postData),
-                    'User-Agent': 'LE-SOFT-Desktop'
-                },
-                timeout: 6000
-            }, (res: any) => {
-                let body = '';
-                res.on('data', (c: any) => { body += c; });
-                res.on('end', () => {
-                    console.log('[PUBLISH USER TO WEBSITE] HTTP', res.statusCode, body);
+            return await new Promise((resolve) => {
+                const req = https.request({
+                    hostname: 'portal.leadingedge.com.bd',
+                    port: 443,
+                    path: userPayload.operation === 'sync-group'
+                        ? '/wp-json/le-make/v1/sync-group-users'
+                        : '/wp-json/le-make/v1/publish-user',
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Content-Length': Buffer.byteLength(postData),
+                        'Authorization': `Bearer ${accessToken}`,
+                        'User-Agent': 'LE-SOFT-Desktop'
+                    },
+                    timeout: 10000
+                }, (res: any) => {
+                    let body = '';
+                    res.on('data', (c: any) => { body += c; });
+                    res.on('end', () => {
+                        let response: any = {};
+                        try { response = JSON.parse(body || '{}'); } catch {}
+                        const success = res.statusCode >= 200 && res.statusCode < 300 && response.success !== false;
+                        if (!success) console.warn('[PUBLISH USER TO WEBSITE] Sync rejected; HTTP', res.statusCode);
+                        resolve({
+                            success,
+                            skipped: response.skipped === true,
+                            message: response.message || (success ? undefined : (response.error || 'Website user sync failed.')),
+                            details: response.result || response.errors || undefined,
+                        });
+                    });
                 });
-            });
 
-            req.on('error', (e: any) => {
-                console.warn('[PUBLISH USER TO WEBSITE] Non-blocking network notice:', e.message);
-            });
-            req.on('timeout', () => {
-                req.destroy();
-            });
+                req.on('error', (e: any) => {
+                    console.warn('[PUBLISH USER TO WEBSITE] Network sync failed:', e.message);
+                    resolve({ success: false, message: 'Website user sync could not connect.' });
+                });
+                req.on('timeout', () => {
+                    req.destroy(new Error('Website user sync timed out.'));
+                });
 
-            req.write(postData);
-            req.end();
+                req.write(postData);
+                req.end();
+            });
         } catch (err: any) {
-            console.warn('[PUBLISH USER TO WEBSITE] Exception:', err?.message);
+            console.warn('[PUBLISH USER TO WEBSITE] Sync error:', err?.message);
+            return { success: false, message: 'Website user sync failed.' };
         }
     };
 
@@ -3304,14 +3387,25 @@ export function registerHandlers() {
                         const { data: sbGrp } = await supabaseAdmin.from('user_groups').select('id').eq('name', groupName).maybeSingle();
                         if (sbGrp?.id) sbGroupId = sbGrp.id;
                     }
-                    const { error: sbUpdateErr } = await supabaseAdmin.from('users').update({
+                    const cloudProfilePayload = {
+                        auth_id: authUserId,
                         group_id: sbGroupId,
                         phone: phone || '',
                         email: emailToUse,
                         role: role || 'operator',
                         full_name: fullName || cleanUsername,
+                        password_hash: 'managed_by_supabase_auth',
                         is_active: 1
-                    }).eq('auth_id', authUserId);
+                    };
+                    let { data: cloudProfile } = await supabaseAdmin.from('users').select('id').eq('auth_id', authUserId).maybeSingle();
+                    if (!cloudProfile) {
+                        const byEmail = await supabaseAdmin.from('users').select('id').ilike('email', emailToUse).maybeSingle();
+                        cloudProfile = byEmail.data;
+                    }
+                    const profileWrite = cloudProfile
+                        ? await supabaseAdmin.from('users').update(cloudProfilePayload).eq('id', cloudProfile.id)
+                        : await supabaseAdmin.from('users').insert(cloudProfilePayload);
+                    const sbUpdateErr = profileWrite.error;
 
                     if (sbUpdateErr) {
                         console.warn('[CREATE USER] Supabase Cloud public profile update warning:', sbUpdateErr.message);
@@ -3377,7 +3471,8 @@ export function registerHandlers() {
         }
 
         // 4. Automatically publish newly created user to the Website database (WordPress)
-        publishUserToWebsite({
+        const websiteSync = await publishUserToWebsite({
+            operation: 'create',
             softwareUserId: finalUserId,
             username: cleanUsername,
             password: password,
@@ -3400,25 +3495,44 @@ export function registerHandlers() {
             performed_by: actorName
         });
 
-        return { success: true, id: finalUserId };
+        return { success: true, id: finalUserId, websiteSync };
     });
 
     ipcMain.handle('update-user', async (_e, user) => {
-        const { id, username, fullName, role, email, phone, isActive, password, groupId } = user;
+        const { id, username, fullName, role, email, phone, isActive, password, groupId } = user || {};
         const session = requireSession();
         const reqRole = (session.role || '').toLowerCase();
         const isAdminOrSuper = reqRole === 'superadmin' || reqRole === 'admin';
-        const canEdit = isAdminOrSuper || session.userId === id || !!session.permissions?.['can_edit_user'];
+        const targetUserId = Number(id);
+        const isSelf = Number(session.userId) === targetUserId;
+        const canEdit = isAdminOrSuper || isSelf || !!session.permissions?.['can_edit_user'];
 
+        if (!Number.isInteger(targetUserId) || targetUserId < 1) {
+            throw new Error('Invalid user ID.');
+        }
         if (!canEdit) {
             throw new Error('Unauthorized: You do not have permission to update this user.');
+        }
+
+        // A profile screen may only update the signed-in user's display name.
+        // Never trust renderer-supplied IDs or permit self-service role, access,
+        // password, username, group, or activation changes.
+        if (isSelf && !isAdminOrSuper) {
+            const elevatedFields = [username, role, email, phone, isActive, password, groupId];
+            if (elevatedFields.some(value => value !== undefined)) {
+                throw new Error('Unauthorized: Self-service profile edits are limited to the display name.');
+            }
+            if (typeof fullName !== 'string' || !fullName.trim() || fullName.trim().length > 120) {
+                throw new Error('Display name must contain 1 to 120 characters.');
+            }
         }
 
         // Coerce isActive to integer (0 or 1) for Postgres compatibility
         const isActiveValue = (isActive === undefined || isActive === null) ? 1 : (Number(isActive) ? 1 : 0);
         
         // Fetch current user from ACTIVE DB (TrueNAS)
-        const { data: currentUser } = await supabase.from('users').select('role, auth_id, group_id, username').eq('id', id).maybeSingle();
+        const { data: currentUser } = await supabase.from('users').select('role, auth_id, group_id, username, email, phone').eq('id', targetUserId).maybeSingle();
+        if (!currentUser) throw new Error('User account could not be found in the active database.');
         
         if (role && role === 'superadmin' && currentUser?.role !== 'superadmin' && reqRole !== 'superadmin') {
             throw new Error('Only Super Administrators can assign the Super Admin role.');
@@ -3426,12 +3540,11 @@ export function registerHandlers() {
         
         const parsedGroupId = (groupId !== undefined && groupId !== null && groupId !== '') ? parseInt(groupId as any) : null;
 
-        const updatePayload: any = {
-            full_name: fullName,
-            email: email || '',
-            phone: phone || '',
-            is_active: isActiveValue
-        };
+        const updatePayload: any = {};
+        if (fullName !== undefined) updatePayload.full_name = String(fullName).trim();
+        if (email !== undefined) updatePayload.email = email || '';
+        if (phone !== undefined) updatePayload.phone = phone || '';
+        if (isAdminOrSuper || !isSelf) updatePayload.is_active = isActiveValue;
 
         if (role) updatePayload.role = role;
         if (username) updatePayload.username = username;
@@ -3442,7 +3555,7 @@ export function registerHandlers() {
         }
 
         // 1. Update ACTIVE DB (TrueNAS)
-        const { error } = await supabase.from('users').update(updatePayload).eq('id', id);
+        const { error } = await supabase.from('users').update(updatePayload).eq('id', targetUserId);
         if (error) throw error;
 
         // 2. Sync to Supabase Auth & Cloud if auth_id is known
@@ -3475,35 +3588,40 @@ export function registerHandlers() {
                     } catch {}
                 }
 
-                const sbUpdatePayload: any = {
-                    full_name: fullName,
-                    email: email || '',
-                    phone: phone || '',
-                    is_active: isActiveValue,
-                    group_id: sbGroupId
-                };
+                const sbUpdatePayload: any = {};
+                if (fullName !== undefined) sbUpdatePayload.full_name = String(fullName).trim();
+                if (email !== undefined) sbUpdatePayload.email = email || '';
+                if (phone !== undefined) sbUpdatePayload.phone = phone || '';
+                if (isAdminOrSuper || !isSelf) {
+                    sbUpdatePayload.is_active = isActiveValue;
+                    sbUpdatePayload.group_id = sbGroupId;
+                }
                 if (role) sbUpdatePayload.role = role;
                 if (username) sbUpdatePayload.username = username;
 
-                await supabaseAdmin.from('users').update(sbUpdatePayload).eq('auth_id', currentUser.auth_id);
+                if (Object.keys(sbUpdatePayload).length) {
+                    const { error: cloudUpdateError } = await supabaseAdmin.from('users').update(sbUpdatePayload).eq('auth_id', currentUser.auth_id);
+                    if (cloudUpdateError) throw cloudUpdateError;
+                }
             } catch(e: any) {
                 console.warn("[UPDATE USER] Could not sync user to Supabase Auth/Cloud:", e.message);
             }
         }
 
         // 3. Automatically publish updated user to the Website database (WordPress)
-        publishUserToWebsite({
-            softwareUserId: id,
+        const websiteSync = await publishUserToWebsite({
+            operation: 'update',
+            softwareUserId: targetUserId,
             username: username || currentUser?.username,
             password: (password && password.trim() !== '') ? password : undefined,
-            fullName: fullName,
+            fullName: fullName !== undefined ? String(fullName).trim() : undefined,
             role: role || currentUser?.role,
-            email: email,
-            phone: phone,
-            groupId: parsedGroupId
+            email: email !== undefined ? email : currentUser?.email,
+            phone: phone !== undefined ? phone : currentUser?.phone,
+            groupId: groupId !== undefined ? parsedGroupId : currentUser?.group_id
         });
 
-        return { success: true };
+        return { success: true, websiteSync };
     });
 
     ipcMain.handle('delete-user', async (_e, id: number) => {
@@ -3566,7 +3684,11 @@ export function registerHandlers() {
             }
         }
 
-        return { success: true };
+        const websiteSync = row?.username
+            ? await publishUserToWebsite({ operation: 'delete', softwareUserId: id, username: row.username })
+            : { success: false, message: 'The deleted account username was unavailable for website sync.' };
+
+        return { success: true, websiteSync };
     });
 
     ipcMain.handle('authenticate-user', async (_e, credentials) => {
@@ -3577,25 +3699,22 @@ export function registerHandlers() {
         const bf = checkBruteForce(username);
         if (bf.locked) return { success: false, error: `Too many failed attempts. Try again in ${bf.remaining} minute(s).` };
 
-        // 1. Format username to dummy email if no @ present
-        let emailToUse = username.includes('@') ? username : `${username}@lesoft.local`;
-        // Users provisioned with a real email must be able to sign in using their
-        // username as well. Resolve the configured email before trying Supabase Auth.
-        if (!username.includes('@')) {
-            try {
-                const profileDb = isNasOnline && nasClient ? nasClient : supabase;
-                const { data: loginProfile } = await profileDb.from('users').select('email').ilike('username', username).eq('is_active', 1).maybeSingle();
-                if (typeof loginProfile?.email === 'string' && loginProfile.email.includes('@')) emailToUse = loginProfile.email.trim();
-            } catch (profileLookupError: any) {
-                console.warn('[AUTH] Username email lookup failed; trying the legacy username address:', profileLookupError?.message || profileLookupError);
-            }
-        }
+        // Never query Supabase's private users table anonymously to resolve a
+        // username. Supabase RLS correctly rejects that request. NAS username
+        // lookup uses its dedicated database JWT; otherwise try the established
+        // username@lesoft.local Auth identity without probing private cloud data.
+        const usernameIdentity = await resolveUsernameEmail(
+            username,
+            nasClient,
+            getRuntimeEnvironment() !== 'development' && Boolean(nasClient),
+        );
+        let emailToUse = usernameIdentity.email;
+        const usernameProfileLookupError = usernameIdentity.error;
 
         // --- PRIMARY: Supabase Auth Login ---
         // Older installations may have provisioned Auth under the legacy local
         // username address even after a real email was added to the user profile.
-        // Try both addresses with the same password before falling back to local
-        // bcrypt authentication so users remain able to sign in after migration.
+        // Try both addresses with the same password to preserve that migration.
         const authEmails = Array.from(new Set([
             emailToUse,
             ...(!username.includes('@') ? [`${username}@lesoft.local`] : [])
@@ -3603,7 +3722,13 @@ export function registerHandlers() {
         let authData: any = null;
         let authError: any = null;
         for (const authEmail of authEmails) {
-            const attempt = await supabase.auth.signInWithPassword({ email: authEmail, password });
+            let attempt: any;
+            try {
+                attempt = await supabase.auth.signInWithPassword({ email: authEmail, password });
+            } catch (requestError: any) {
+                authError = requestError;
+                break;
+            }
             if (!attempt.error && attempt.data.user) {
                 authData = attempt.data;
                 emailToUse = authEmail;
@@ -3612,86 +3737,59 @@ export function registerHandlers() {
             }
             authError = attempt.error;
             // A network outage makes another Auth request unlikely to help.
-            const message = String(attempt.error?.message || '').toLowerCase();
-            if (message.includes('fetch') || message.includes('network') || message.includes('offline')) break;
+            if (isAuthenticationConnectivityError(attempt.error)) break;
         }
 
         if (!authError && authData?.user) {
-            // Auth succeeded — fetch user profile
-            let { data: row, error: dbErr } = await supabase.from('users').select(`*, user_groups (permissions,is_active)`).eq('auth_id', authData.user.id).maybeSingle();
-
-            // If user has not had auth_id linked yet, find by username or email and link it now
-            if (!row && !dbErr) {
-                const { data: userByCreds, error: matchErr } = await supabase.from('users')
-                    .select(`*, user_groups (permissions,is_active)`)
-                    .or(`username.eq.${username},email.eq.${emailToUse}`)
-                    .maybeSingle();
-
-                if (userByCreds) {
-                    await supabase.from('users').update({ auth_id: authData.user.id }).eq('id', userByCreds.id);
-                    row = { ...userByCreds, auth_id: authData.user.id };
-                } else if (!matchErr) {
-                    // Authenticated via Supabase Auth, provision user profile on active DB
-                    const metaRole = authData.user.user_metadata?.role;
-                    const roleToSet = metaRole || (username.toLowerCase().includes('superadmin') ? 'superadmin' : (username.toLowerCase() === 'admin' ? 'admin' : 'operator'));
-                    const fullName = authData.user.user_metadata?.full_name || username;
-
-                    let targetGroupId = 1;
-                    if (roleToSet === 'superadmin') {
-                        const { data: grp } = await supabase.from('user_groups').select('id').or('name.eq.Super Admin,name.eq.Admin Full Access').order('id', { ascending: false }).limit(1).maybeSingle();
-                        if (grp) targetGroupId = grp.id;
-                    }
-
-                    const { data: newUser, error: insertErr } = await supabase.from('users').insert({
-                        auth_id: authData.user.id,
-                        username: username,
-                        email: emailToUse,
-                        full_name: fullName,
-                        role: roleToSet,
-                        group_id: targetGroupId,
-                        password_hash: 'managed_by_supabase_auth',
-                        is_active: 1
-                    }).select(`*, user_groups (permissions,is_active)`).maybeSingle();
-
-                    if (newUser) {
-                        row = newUser;
-                    } else if (insertErr) {
-                        dbErr = insertErr;
-                    }
-                } else {
-                    dbErr = matchErr;
-                }
+            // Authentication and application identity are authoritative in
+            // Supabase. NAS user-directory grants intentionally hide auth_id
+            // and password_hash, so profile resolution must never be routed
+            // through the NAS/failover client or request select('*').
+            const loginProfileDb = supabaseClient;
+            if (!loginProfileDb) {
+                await supabase.auth.signOut();
+                return { success: false, error: 'Supabase authentication is not configured. Your application profile could not be checked.' };
             }
+            const { profile: row, error: dbErr } = await resolveAuthenticatedProfile(
+                loginProfileDb,
+                authData.user.id,
+                username,
+                emailToUse,
+            );
 
             if (dbErr) {
-                console.error('[SUPABASE] DB error fetching user profile keys:', Object.keys(dbErr));
-                console.error('[SUPABASE] DB error fetching user profile raw:', dbErr);
-                console.error('[SUPABASE] DB error fetching user profile string:', String(dbErr));
+                console.error('[AUTH] Authenticated application profile could not be read:', dbErr?.code || dbErr?.message || 'unknown profile error');
                 await supabase.auth.signOut();
-                return { success: false, error: `Database error: ${dbErr.message || String(dbErr)}` };
+                return { success: false, error: 'Supabase Auth accepted the account, but the staff profile could not be read. Verify the authenticated users-table access and username-to-profile mapping.' };
             }
 
             if (!row) {
                 await supabase.auth.signOut();
-                return { success: false, error: 'User profile mapping not found in database.' };
+                return { success: false, error: dbErr
+                    ? `User profile could not be read from the active database: ${dbErr.message || String(dbErr)}`
+                    : 'User profile mapping not found in the active database.' };
             }
 
-            if (row.is_active === 0) {
+            if (row.is_active === false || Number(row.is_active) === 0) {
                 await supabase.auth.signOut();
                 return { success: false, error: 'Your account has been disabled.' };
             }
+            if (row.user_groups?.is_active === false || row.user_groups?.is_active === 0 || row.user_groups?.is_active === '0') {
+                await supabase.auth.signOut();
+                return { success: false, error: 'Your user group has been disabled. Ask an administrator to reactivate it.' };
+            }
 
-            const { data: lic } = await supabase.from('app_license').select('*').single();
+            const { data: lic } = await loginProfileDb.from('app_license').select('*').single();
             let licenseWarning = null;
             if (lic) {
                 if (!lic.bound_user_id) {
-                    await supabase.from('app_license').update({ bound_user_id: row.id }).eq('id', lic.id);
+                    await loginProfileDb.from('app_license').update({ bound_user_id: row.id }).eq('id', lic.id);
                 } else if (lic.bound_user_id !== row.id) {
                     licenseWarning = 'WARNING: This software is licensed to another user. Contact your Administrator.';
                 }
             }
 
-            await supabase.from('users').update({ is_online: true, device_type: 'PC' }).eq('id', row.id);
+            await loginProfileDb.from('users').update({ is_online: true, device_type: 'PC' }).eq('id', row.id);
 
             // Register trusted reconciliation identity if user holds authorized role
             const userAppRole = authData.user?.app_metadata?.role;
@@ -3714,9 +3812,7 @@ export function registerHandlers() {
         }
 
         // --- FALLBACK 1: Offline/Network error → encrypted vault ---
-        const isOffline = authError?.message?.toLowerCase().includes('fetch') ||
-                          authError?.message?.toLowerCase().includes('network') ||
-                          authError?.message?.toLowerCase().includes('offline');
+        const isOffline = isAuthenticationServiceUnavailable(authError);
 
         if (isOffline) {
             const vaultRes = await loadSession({ username, password });
@@ -3727,67 +3823,25 @@ export function registerHandlers() {
             }
         }
 
-        // --- FALLBACK 2: Local bcrypt login for users NOT in Supabase Auth ---
-        // (e.g. employees imported in bulk who only have a local DB row with password_hash)
-        // IMPORTANT: Use nasClient directly when NAS is online. The proxy routes to cloud Supabase
-        // when NAS is offline, which may be paused/broken. NAS must be tried first.
-        try {
-            const dbForLocalLogin = (isNasOnline && nasClient) ? nasClient : supabase;
-            const { data: localRow } = await dbForLocalLogin
-                .from('users')
-                .select(`*, user_groups (permissions,is_active)`)
-                .or(`username.eq.${username},email.eq.${emailToUse}`)
-                .eq('is_active', 1)
-                .maybeSingle();
-
-            if (localRow && localRow.password_hash && localRow.password_hash !== 'managed_by_supabase_auth') {
-                const stored = localRow.password_hash;
-                const bcryptMatch = (stored.startsWith('$2b$') || stored.startsWith('$2a$'))
-                    ? await bcrypt.compare(password, stored)
-                    : stored === password;
-
-                if (bcryptMatch) {
-                    // Promote user to Supabase Auth if supabaseAdmin is available
-                    if (supabaseAdmin) {
-                        try {
-                            const { data: authCreateData } = await supabaseAdmin.auth.admin.createUser({
-                                email: emailToUse,
-                                password: password,
-                                email_confirm: true,
-                                user_metadata: { username, full_name: localRow.full_name, role: localRow.role }
-                            });
-                            if (authCreateData?.user?.id) {
-                                await supabaseAdmin.from('users').update({ auth_id: authCreateData.user.id }).eq('id', localRow.id);
-                            }
-                        } catch (promoteErr) {
-                            // Non-fatal: user can still log in locally
-                            console.warn('[AUTH] Could not promote user to Supabase Auth:', promoteErr);
-                        }
-                    }
-
-                    const { data: lic } = await dbForLocalLogin.from('app_license').select('*').single();
-                    let licenseWarning = null;
-                    if (lic) {
-                        if (!lic.bound_user_id) {
-                            await dbForLocalLogin.from('app_license').update({ bound_user_id: localRow.id }).eq('id', lic.id);
-                        } else if (lic.bound_user_id !== localRow.id) {
-                            licenseWarning = 'WARNING: This software is licensed to another user. Contact your Administrator.';
-                        }
-                    }
-
-                    await dbForLocalLogin.from('users').update({ is_online: true, device_type: 'PC' }).eq('id', localRow.id);
-
-                    const { password_hash: _omit2, user_groups, ...safeUser } = localRow;
-                    safeUser.permissions = user_groups?.is_active === false ? {} : (user_groups?.permissions || {});
-
-                    resetLoginAttempts(username);
-                    await saveSession(localRow);
-                    SessionManager.setSession(safeUser);
-                    return { success: true, user: safeUser, licenseWarning, offlineMode: false };
-                }
+        if (isAuthenticationServiceUnavailable(authError)) {
+            return { success: false, error: getAuthenticationUnavailableMessage() };
+        }
+        if (isAuthenticationApplicationAccessError(authError)) {
+            const environment = getRuntimeEnvironment();
+            return {
+                success: false,
+                error: environment === 'development'
+                    ? 'The local Supabase service rejected the development app key. Your credentials were not checked. Start the isolated stack with `npx supabase start`, then restart LE-SOFT.'
+                    : 'Supabase Auth rejected this application’s API access. Your credentials were not checked. Verify the Supabase project URL and publishable key in Database & API settings.',
+            };
+        }
+        if (isAuthenticationDatabaseAccessError(usernameProfileLookupError)) {
+            const authRejectedPassword = Number(authError?.status || authError?.statusCode || 0) === 400
+                && /invalid login credentials|invalid email or password/i.test(String(authError?.message || ''));
+            if (authRejectedPassword) {
+                return { success: false, error: 'The username lookup was denied by the NAS. Try signing in with the account email, or ask an administrator to verify the NAS database JWT.' };
             }
-        } catch (localErr) {
-            console.warn('[AUTH] Local bcrypt fallback error:', localErr);
+            return { success: false, error: 'Database access was rejected before the user profile could be verified. An administrator should check the NAS database JWT and database access settings.' };
         }
 
         recordFailedLogin(username);
@@ -3851,6 +3905,7 @@ export function registerHandlers() {
 
     // ═══ SETTINGS ═════════════════════════════════════════════════════════════
     ipcMain.handle('get-settings', async () => {
+        requireSession();
         const { data } = await supabase.from('companies').select('*').eq('id', 1).maybeSingle();
         return data || {};
     });
@@ -3964,6 +4019,7 @@ export function registerHandlers() {
 
     // ═══ POLICY ════════════════════════════════════════════════════════════════
     ipcMain.handle('get-policy', async () => {
+        requireSession();
         const { data } = await supabase.from('companies').select('max_price_adjustment').eq('id', 1).maybeSingle();
         return { maxPriceAdjustment: Number(data?.max_price_adjustment ?? 0) };
     });
@@ -3990,6 +4046,7 @@ export function registerHandlers() {
             nasAuthorizationError: status.nasAuthorizationError,
             activeTarget: status.activeTarget,
             circuitState: status.circuitState,
+            supabaseAdminConfigured: status.supabaseAdminConfigured,
             pendingReconciliationCount: status.pendingReconciliationCount,
             metrics: status.metrics
         };
@@ -4056,13 +4113,25 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('save-supabase-config', async (_e, newConfig) => {
-        const session = requireSession();
-        if (!isSessionSuperadmin(session)) {
+        const session = SessionManager.getSession();
+        const configToSave = { ...(newConfig || {}) };
+        const existingConfig = loadConfig();
+        const initialLicensedServerKeySetup = !session
+            && !existingConfig.serviceRoleKey
+            && licenseManager.isLicensed().valid
+            && Object.keys(configToSave).length === 1
+            && Object.keys(configToSave)[0] === 'serviceRoleKey'
+            && typeof configToSave.serviceRoleKey === 'string'
+            && configToSave.serviceRoleKey.trim().length > 0;
+        if (!isSessionSuperadmin(session) && !initialLicensedServerKeySetup) {
             throw new Error('Unauthorized: Superadmin access required.');
         }
         try {
             // If the renderer passed back the masked secret placeholder, do not overwrite the real secret
-            const configToSave = { ...newConfig };
+            if (configToSave.serviceRoleKey !== undefined
+                && (typeof configToSave.serviceRoleKey !== 'string' || configToSave.serviceRoleKey.length > 8192)) {
+                throw new Error('Supabase server credential must be a valid key.');
+            }
             if (configToSave.cfAccessClientSecret === '••••••••••••••••••••••••••••••••') {
                 delete configToSave.cfAccessClientSecret;
             }
@@ -4084,6 +4153,20 @@ export function registerHandlers() {
     });
 
     // ═══ USER GROUPS ══════════════════════════════════════════════════════════
+    const portalSyncPermissionKey = '_le_portal_sync_enabled';
+    const asPermissionObject = (value: any): Record<string, any> => {
+        if (typeof value === 'string') {
+            try { value = JSON.parse(value || '{}'); } catch { value = {}; }
+        }
+        return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+    };
+    const isEnabledFlag = (value: any, fallback: boolean): boolean => {
+        if (value === undefined || value === null) return fallback;
+        return ![false, 0, '0', 'false', 'no', 'off', ''].includes(
+            typeof value === 'string' ? value.trim().toLowerCase() : value,
+        );
+    };
+
     ipcMain.handle('get-user-groups', async () => {
         const { data, error } = await supabase.from('user_groups').select('*').order('id');
         if (error) throw error;
@@ -4091,7 +4174,14 @@ export function registerHandlers() {
         // Determine if requesting user is superadmin
         const isSuperAdmin = isSessionSuperadmin();
 
-        const groups = (data || []).map((group: any) => decryptObject(group));
+        const groups = (data || []).map((group: any) => {
+            const normalized = decryptObject(group);
+            const permissions = typeof normalized.permissions === 'string'
+                ? (() => { try { return JSON.parse(normalized.permissions); } catch { return {}; } })()
+                : { ...(normalized.permissions || {}) };
+            normalized.permissions = { ...permissions, read_quotation: true, write_quotation: true };
+            return normalized;
+        });
 
         // Filter out the Super Admin group from non-superadmin users
         const filtered = groups.filter(g => isSuperAdmin || g.name !== 'Super Admin');
@@ -4103,28 +4193,47 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required to manage user groups.');
         }
+        const groupPermissions = asPermissionObject(group.permissions);
+        groupPermissions[portalSyncPermissionKey] = isEnabledFlag(
+            group.portalSyncEnabled ?? group.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey],
+            false,
+        );
+        groupPermissions.read_quotation = true;
+        groupPermissions.write_quotation = true;
         const { data, error } = await supabase.from('user_groups').insert({
             name: group.name,
             description: group.description || '',
-            permissions: group.permissions || {},
+            permissions: groupPermissions,
             is_active: group.is_active ?? true
         }).select('id').single();
         if (error) throw error;
 
+        let cloudSync: { success: boolean; message?: string } = { success: true };
         if (supabaseAdmin) {
             try {
-                await supabaseAdmin.from('user_groups').upsert({
+                const { error: cloudError } = await supabaseAdmin.from('user_groups').upsert({
                     name: group.name,
                     description: group.description || '',
-                    permissions: group.permissions || {},
+                    permissions: groupPermissions,
                     is_active: group.is_active ?? true
                 }, { onConflict: 'name' });
+                if (cloudError) throw cloudError;
             } catch (err: any) {
                 console.warn('[USER GROUP] Could not sync group to Supabase Cloud:', err.message);
+                cloudSync = { success: false, message: err.message || 'Supabase group mirror update failed.' };
             }
         }
 
-        return { success: true, id: data.id };
+        const websiteSync = groupPermissions[portalSyncPermissionKey]
+            ? await publishUserToWebsite({
+                operation: 'sync-group',
+                username: '',
+                groupId: Number(data.id),
+                groupName: String(group.name || ''),
+            })
+            : { success: true, skipped: true, message: 'Portal sync is disabled for this group.' };
+
+        return { success: true, id: data.id, cloudSync, websiteSync };
     });
 
     ipcMain.handle('update-user-group', async (_e, group) => {
@@ -4132,27 +4241,54 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required to manage user groups.');
         }
+        const { data: existingGroup, error: existingGroupError } = await supabase
+            .from('user_groups')
+            .select('name, permissions')
+            .eq('id', group.id)
+            .maybeSingle();
+        if (existingGroupError) throw existingGroupError;
+
+        const groupPermissions = asPermissionObject(group.permissions);
+        const currentPermissions = asPermissionObject(existingGroup?.permissions);
+        const requestedPortalSync = group.portalSyncEnabled ?? group.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey];
+        groupPermissions[portalSyncPermissionKey] = isEnabledFlag(
+            requestedPortalSync,
+            isEnabledFlag(currentPermissions[portalSyncPermissionKey], true),
+        );
+        groupPermissions.read_quotation = true;
+        groupPermissions.write_quotation = true;
         const { error } = await supabase.from('user_groups').update({
             name: group.name,
             description: group.description || '',
-            permissions: group.permissions || {},
+            permissions: groupPermissions,
             is_active: group.is_active ?? true
         }).eq('id', group.id);
         if (error) throw error;
 
+        let cloudSync: { success: boolean; message?: string } = { success: true };
         if (supabaseAdmin) {
             try {
-                await supabaseAdmin.from('user_groups').update({
+                const { error: cloudError } = await supabaseAdmin.from('user_groups').update({
+                    name: group.name,
                     description: group.description || '',
-                    permissions: group.permissions || {},
+                    permissions: groupPermissions,
                     is_active: group.is_active ?? true
-                }).eq('name', group.name);
+                }).eq('name', existingGroup?.name || group.name);
+                if (cloudError) throw cloudError;
             } catch (err: any) {
                 console.warn('[USER GROUP] Could not sync group update to Supabase Cloud:', err.message);
+                cloudSync = { success: false, message: err.message || 'Supabase group mirror update failed.' };
             }
         }
 
-        return { success: true };
+        const websiteSync = await publishUserToWebsite({
+            operation: 'sync-group',
+            username: '',
+            groupId: Number(group.id),
+            groupName: String(group.name || ''),
+            previousGroupName: String(existingGroup?.name || ''),
+        });
+        return { success: true, websiteSync, cloudSync };
     });
 
     ipcMain.handle('delete-user-group', async (_e, id: number) => {
@@ -5938,7 +6074,9 @@ export function registerHandlers() {
 
     // ═══ NATIVE WINDOW CONTROLS ═══════════════════════════════════════════════════
     ipcMain.handle('set-theme', (event, theme: string) => {
-        requireSession();
+        // Theme only affects this renderer's native titlebar and is also used
+        // on the unauthenticated login/setup screens.
+        if (theme !== 'dark' && theme !== 'light') return;
         const win = BrowserWindow.fromWebContents(event.sender);
         if (!win) return;
 
@@ -7194,7 +7332,10 @@ export function registerHandlers() {
 
     ipcMain.handle('get-admin-error-reports', async (_e, params: any) => {
         const session = SessionManager.getSession();
-        if (session && !isSessionAdminOrSuper(session)) {
+        if (!session) {
+            return { success: false, error: 'Unauthorized: Authentication required.' };
+        }
+        if (!isSessionAdminOrSuper(session)) {
             return { success: false, error: 'Unauthorized: Admin or Superadmin role required.' };
         }
         try {
@@ -7207,7 +7348,10 @@ export function registerHandlers() {
 
     ipcMain.handle('prune-remote-reports', async (_e, params: any) => {
         const session = SessionManager.getSession();
-        if (session && !isSessionAdminOrSuper(session)) {
+        if (!session) {
+            return { success: false, error: 'Unauthorized: Authentication required.' };
+        }
+        if (!isSessionAdminOrSuper(session)) {
             return { success: false, error: 'Unauthorized: Admin or Superadmin role required.' };
         }
         try {
@@ -7237,40 +7381,23 @@ export function registerHandlers() {
     ipcMain.handle('resolve-image-src', (event, imagePath: string) => {
         if (!imagePath || typeof imagePath !== 'string') return '';
         const trimmed = imagePath.trim();
-        const isLocalPath = /^[a-zA-Z]:[\\\/]/i.test(trimmed) || /^\//.test(trimmed) || /^file:\/\//i.test(trimmed);
-        if (isLocalPath) {
-            try {
-                const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-                const grant = MediaProtocolService.getInstance().grantLocalMediaAccess(trimmed, event?.sender?.id ?? null);
-                return grant.url;
-            } catch {
-                return '';
-            }
+        if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://') && !trimmed.startsWith('data:') && !trimmed.startsWith('app-media://')) {
+            const cleanPath = trimmed.startsWith('file://') ? trimmed.replace(/^file:\/\//, '') : trimmed;
+            const { MediaProtocolService } = require('./services/media/MediaProtocolService');
+            const grant = MediaProtocolService.grantLocalMediaAccess(cleanPath, event.sender.id);
+            if (grant.success && grant.src) return grant.src;
         }
-        try {
-            const { resolveImageSrc } = require('../src/utils/imageSrc');
-            return resolveImageSrc(trimmed);
-        } catch {
-            return trimmed;
-        }
+        return trimmed;
     });
 
     ipcMain.handle('grant-local-media-access', (event, filePath: string, ttlMs?: number) => {
-        try {
-            const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-            return MediaProtocolService.getInstance().grantLocalMediaAccess(filePath, event?.sender?.id ?? null, ttlMs);
-        } catch (e: any) {
-            return { error: e.message };
-        }
+        const { MediaProtocolService } = require('./services/media/MediaProtocolService');
+        return MediaProtocolService.grantLocalMediaAccess(filePath, event.sender.id, ttlMs);
     });
 
-    ipcMain.handle('revoke-local-media-access', (_e, token: string) => {
-        try {
-            const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-            return MediaProtocolService.getInstance().revokeGrant(token);
-        } catch {
-            return false;
-        }
+    ipcMain.handle('revoke-local-media-access', (_event, token: string) => {
+        const { MediaProtocolService } = require('./services/media/MediaProtocolService');
+        return MediaProtocolService.revokeGrant(token);
     });
 
     // ─── NAS SMART CONNECTION MANAGER ───

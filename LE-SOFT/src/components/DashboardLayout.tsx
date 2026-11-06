@@ -21,10 +21,10 @@ import {
   Mail,
   History,
   Clock,
+  Loader2,
   User,
   Lock,
   Shield,
-  Camera,
   Edit,
   Bell,
   Hammer,
@@ -59,13 +59,15 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
   const location = useLocation();
   const { theme } = useTheme();
   const { isOnline } = useNetwork();
-  const [isSidebarOpen, setSidebarOpen] = useState(true);
+  const [isMobileViewport, setIsMobileViewport] = useState(() => typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px)').matches);
+  const [isSidebarOpen, setSidebarOpen] = useState(() => !(typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px)').matches));
   const [expandedMenus, setExpandedMenus] = useState<string[]>([]);
   const [currentTime, setCurrentTime] = useState(new Date());
+  const [appActivity, setAppActivity] = useState<{ pendingCount: number; label: string; startedAt: number | null }>({ pendingCount: 0, label: '', startedAt: null });
+  const [showAppActivity, setShowAppActivity] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
-  const [showProfileModal, setShowProfileModal] = useState(false);
-  const [profileModalTab, setProfileModalTab] = useState<'name' | 'password' | 'picture'>('name');
   const profileRef = useRef<HTMLDivElement>(null);
+  const profileTriggerRef = useRef<HTMLButtonElement>(null);
 
   const rawRole = (localStorage.getItem('user_role') || '').trim();
   const userRole = (!rawRole || rawRole === 'undefined' || rawRole === 'null') ? 'admin' : rawRole.toLowerCase();
@@ -97,11 +99,51 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
 
   const unreadCount = notifications.filter((n: any) => !n.is_read).length;
 
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(max-width: 768px)');
+    const updateViewport = (event: MediaQueryListEvent | MediaQueryList) => {
+      setIsMobileViewport(event.matches);
+      setSidebarOpen(!event.matches);
+    };
+    updateViewport(media);
+    media.addEventListener?.('change', updateViewport as (event: MediaQueryListEvent) => void);
+    return () => media.removeEventListener?.('change', updateViewport as (event: MediaQueryListEvent) => void);
+  }, []);
+
   // Live clock
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  // Escape closes the notification preview and account menu. The dropdown
+  // retains its original outside-click close behavior.
+  useEffect(() => {
+    if (!selectedNotification && !showProfileMenu) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      if (selectedNotification) setSelectedNotification(null);
+      else setShowProfileMenu(false);
+      if (selectedNotification) notifRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+      else profileTriggerRef.current?.focus();
+    };
+    window.addEventListener('keydown', handleEscape, true);
+    return () => window.removeEventListener('keydown', handleEscape, true);
+  }, [selectedNotification, showProfileMenu]);
+
+  useEffect(() => window.electron?.onAppActivity?.(setAppActivity), []);
+  useEffect(() => {
+    if (!appActivity.pendingCount || !appActivity.startedAt) {
+      setShowAppActivity(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowAppActivity(true), Math.max(0, 220 - (Date.now() - appActivity.startedAt)));
+    return () => window.clearTimeout(timer);
+  }, [appActivity.pendingCount, appActivity.startedAt]);
 
   // Close profile dropdown on outside click
   useEffect(() => {
@@ -158,7 +200,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
   }, [location.pathname]);
 
   const handleLogout = useCallback(() => {
-    const keepKeys = ['app_license_key', 'supabase_admin_key', 'barcode_sticker_size', 'barcode_printer', 'auto_logout_enabled', 'auto_logout_minutes', 'theme'];
+    const keepKeys = ['app_license_key', 'barcode_sticker_size', 'barcode_printer', 'auto_logout_enabled', 'auto_logout_minutes', 'theme'];
     const keysToKeep = Object.keys(localStorage).filter((key) => keepKeys.includes(key) || key.startsWith('print_page_size_')).reduce((acc, key) => {
       const val = localStorage.getItem(key);
       if (val !== null) acc[key] = val;
@@ -189,7 +231,6 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         ...(hasPermission('read_bill') ? [{ icon: <History size={18} />, label: 'Bill History', path: '/billing/history' }] : []),
         ...(hasPermission('alter_bill') ? [{ icon: <Edit size={18} />, label: 'Alter Bill', path: '/billing/alter' }] : []),
         ...(hasPermission('approve_bill') ? [{ icon: <ClipboardCheck size={18} />, label: 'Pending Approvals', path: '/billing/pending-approvals' }] : []),
-        ...(hasPermission('read_quotation') || hasPermission('write_quotation') ? [{ icon: <FileText size={18} />, label: 'Quotations', path: '/quotations' }] : []),
         ...(hasPermission('view_customer_ledger') ? [{ icon: <FileText size={18} />, label: 'Customer Ledger', path: '/crm/ledger' }] : []),
         ...(hasPermission('initiate_exchange') ? [{ icon: <ArrowLeftRight size={18} />, label: 'Exchanges', path: '/crm/exchanges' }] : []),
         ...(hasPermission('read_customer') || hasPermission('write_customer') ? [
@@ -198,6 +239,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         ] : []),
       ]
     }] : []),
+    { icon: <FileText size={20} />, label: 'Quotations', path: '/quotations' },
     ...(hasPermission('read_group') || hasPermission('read_ledger') || hasPermission('read_stock_items') || hasPermission('read_purchase_requisition') ? [{
       icon: <Database size={20} />,
       label: 'Masters',
@@ -243,22 +285,23 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         { icon: <Calendar size={18} />, label: 'Holidays', path: '/hrm/holidays' },
       ]
     }] : []),
-    ...(hasPermission('read_make') || hasPermission('write_make') || hasPermission('read_make_catalog') ? [{ 
+    ...(['read_make', 'write_make', 'read_make_catalog', 'write_make_catalog', 'read_make_costing_requests', 'read_all_make_costing_requests', 'create_make_costing_request', 'price_make_costing_request', 'create_make_orders', 'approve_make_order', 'update_production_status', 'view_customer_ledger'].some(permission => hasPermission(permission)) ? [{
       icon: <Hammer size={20} />, 
       label: 'MAKE', 
       path: '/make',
       subItems: [
         { icon: <LayoutDashboard size={18} />, label: 'Overview', path: '/make/dashboard' },
+        ...(hasPermission('write_make') ? [{ icon: <ClipboardList size={18} />, label: 'Place Order', path: '/make/place-order', subItems: [
+          { icon: <ClipboardList size={18} />, label: 'New Order', path: '/make/place-order' },
+          { icon: <FolderOpen size={18} />, label: 'Drafts', path: '/make/place-order/drafts' }
+        ] }] : []),
         ...(hasPermission('read_make_catalog') || hasPermission('write_make_catalog') ? [{ icon: <Package size={18} />, label: 'Product Catalog', path: '/make/products' }] : []),
         ...((hasPermission('read_make') || hasPermission('write_make') || hasPermission('read_make_catalog') || hasPermission('read_make_costing_requests') || hasPermission('create_make_costing_request')) ? [{ icon: <FileText size={18} />, label: 'Requestion', path: '/make/requestion', subItems: [
           { icon: <FileText size={18} />, label: 'Requestions', path: '/make/requestion' },
           ...(hasPermission('write_make_catalog') ? [{ icon: <Clock size={18} />, label: 'Requests to Process', path: '/make/requestion/process' }] : [])
         ] }] : []),
-        ...(hasPermission('write_make') ? [{ icon: <ClipboardList size={18} />, label: 'Place Order', path: '/make/place-order', subItems: [
-          { icon: <ClipboardList size={18} />, label: 'New Order', path: '/make/place-order' },
-          { icon: <FolderOpen size={18} />, label: 'Drafts', path: '/make/place-order/drafts' }
-        ] }] : []),
-        { icon: <Clock size={18} />, label: 'Track Orders', path: '/make/track' },
+        ...(['read_make', 'write_make', 'create_make_orders', 'approve_make_order', 'update_production_status'].some(permission => hasPermission(permission)) ? [{ icon: <Clock size={18} />, label: 'Track Orders', path: '/make/track' }] : []),
+        ...(hasPermission('view_customer_ledger') ? [{ icon: <FileText size={18} />, label: 'Customer Ledger', path: '/make/customer-ledger' }] : []),
       ]
     }] : []),
     ...(hasPermission('read_email') || hasPermission('write_email') ? [{
@@ -306,65 +349,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
     } else {
       navigate(item.path);
     }
-  };
-
-  // Profile modal save handlers
-  const [profileForm, setProfileForm] = useState({ name: userName, currentPassword: '', newPassword: '', confirmPassword: '' });
-
-  const handleSaveName = async () => {
-    const newName = profileForm.name.trim();
-    if (!newName) return alert('Name cannot be empty.');
-    try {
-      // Persist name to database via IPC
-      // @ts-ignore
-      await window.electron.updateUser({ id: userId, fullName: newName, requestingUserRole: userRole });
-      localStorage.setItem('user_name', newName);
-      // Update the stored user JSON too
-      try {
-        const stored = JSON.parse(localStorage.getItem('user') || '{}');
-        localStorage.setItem('user', JSON.stringify({ ...stored, full_name: newName }));
-      } catch { /* ignore */ }
-      alert('Name updated successfully!');
-      setShowProfileModal(false);
-    } catch (e) {
-      alert('Failed to update name. Please try again.');
-    }
-  };
-
-  const handleSavePassword = async () => {
-    if (profileForm.newPassword !== profileForm.confirmPassword) {
-      return alert('New passwords do not match.');
-    }
-    if (profileForm.newPassword.length < 4) {
-      return alert('Password must be at least 4 characters.');
-    }
-    try {
-      // @ts-ignore
-      const result = await window.electron.changePassword({
-        id: userId,
-        currentPassword: profileForm.currentPassword,
-        newPassword: profileForm.newPassword,
-      });
-      if (result?.success) {
-        alert('Password updated successfully!');
-        setShowProfileModal(false);
-        setProfileForm(prev => ({ ...prev, currentPassword: '', newPassword: '', confirmPassword: '' }));
-      } else {
-        alert(result?.error || 'Failed to update password.');
-      }
-    } catch (e) {
-      alert('Failed to update password. Please try again.');
-    }
-  };
-
-  const handlePickProfilePicture = async () => {
-    try {
-      // @ts-ignore
-      const filePath = await window.electron.pickImage();
-      if (filePath) {
-        alert('Profile picture feature coming soon. Image selected: ' + filePath);
-      }
-    } catch { /* ignore */ }
+    if (isMobileViewport) setSidebarOpen(false);
   };
 
   const formatTime = (date: Date) => {
@@ -375,21 +360,11 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
     return date.toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
   };
 
-  const inputStyle: React.CSSProperties = {
-    width: '100%',
-    padding: '0.7rem 0.85rem',
-    background: '#fff',
-    border: '1px solid var(--border-color)',
-    borderRadius: '8px',
-    fontSize: '0.9rem',
-    color: 'var(--text-primary)',
-  };
-
   return (
     <div className={`dashboard-container ${theme}`}>
       {/* Mobile Overlay */}
       <AnimatePresence>
-        {isSidebarOpen && (
+        {isMobileViewport && isSidebarOpen && (
           <motion.div
             className="sidebar-overlay"
             initial={{ opacity: 0 }}
@@ -403,8 +378,8 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
       {/* Sidebar */}
       <motion.div
         className={`sidebar ${isSidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`}
-        animate={{ width: isSidebarOpen ? 240 : 80 }}
-        transition={{ duration: 0.3, type: 'spring', bounce: 0, damping: 20 }}
+        animate={{ width: isSidebarOpen ? 256 : 80 }}
+        transition={{ duration: 0.22, ease: 'easeOut' }}
       >
         <div className="sidebar-header">
           {isSidebarOpen ? (
@@ -429,7 +404,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
             const isExpanded = expandedMenus.includes(item.label);
             
             return (
-              <div key={index}>
+                <div key={index} className={item.label === 'Settings' ? 'nav-group-settings' : undefined}>
                 <div
                   className={`nav-item ${isActive && !item.subItems ? 'active' : ''}`}
                   onClick={() => handleNavClick(item)}
@@ -504,7 +479,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         <header className="top-bar">
           {/* Left Side: Title */}
           <div className="top-bar-left" style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', minWidth: 0, flex: 1, overflow: 'hidden', WebkitAppRegion: 'no-drag' } as any}>
-            <button className="mobile-menu-btn" onClick={() => setSidebarOpen(!isSidebarOpen)} style={{ flexShrink: 0 }}>
+                <button className="mobile-menu-btn" onClick={() => setSidebarOpen(!isSidebarOpen)} aria-label={isSidebarOpen ? 'Close navigation menu' : 'Open navigation menu'} aria-expanded={isSidebarOpen} style={{ flexShrink: 0 }}>
               <Menu size={22} />
             </button>
             <div className="page-title" style={{ minWidth: 0, flex: 1, overflow: 'hidden', WebkitAppRegion: 'drag' } as any}>
@@ -585,13 +560,16 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
             </div>
             <div className="user-profile" ref={profileRef} style={{ position: 'relative' }}>
               <span className="profile-username">{userName}</span>
-              <div 
+              <button
+                type="button"
+                aria-label="Open account menu"
+                aria-expanded={showProfileMenu}
+                ref={profileTriggerRef}
                 className="avatar"
                 onClick={() => setShowProfileMenu(!showProfileMenu)}
-                style={{ cursor: 'pointer', position: 'relative' }}
               >
                 {userName.charAt(0)}
-              </div>
+              </button>
 
               {/* Profile Dropdown */}
               <AnimatePresence>
@@ -611,19 +589,13 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
                       </div>
                     </div>
                     <div className="profile-dropdown-divider" />
-                    <div className="profile-dropdown-item" onClick={() => { setProfileModalTab('name'); setShowProfileModal(true); setShowProfileMenu(false); }}>
-                      <Edit size={16} /> Change Name
-                    </div>
-                    <div className="profile-dropdown-item" onClick={() => { setProfileModalTab('password'); setShowProfileModal(true); setShowProfileMenu(false); }}>
-                      <Lock size={16} /> Change Password
-                    </div>
-                    <div className="profile-dropdown-item" onClick={() => { setProfileModalTab('picture'); setShowProfileModal(true); setShowProfileMenu(false); }}>
-                      <Camera size={16} /> Profile Picture
-                    </div>
+                    <button type="button" className="profile-dropdown-item" onClick={() => { navigate('/settings'); setShowProfileMenu(false); }}>
+                      <Settings size={16} /> Account settings
+                    </button>
                     <div className="profile-dropdown-divider" />
-                    <div className="profile-dropdown-item profile-dropdown-logout" onClick={handleLogout}>
+                    <button type="button" className="profile-dropdown-item profile-dropdown-logout" onClick={handleLogout}>
                       <LogOut size={16} /> Logout
-                    </div>
+                    </button>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -631,18 +603,26 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
           </div>
         </header>
 
+        {showAppActivity && appActivity.pendingCount > 0 && <div
+          role="status"
+          aria-live="polite"
+          style={{ position: 'fixed', top: 76, right: 18, zIndex: 1100, display: 'inline-flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderRadius: 999, border: '1px solid var(--border-color)', background: 'var(--card-bg)', color: 'var(--text-primary)', boxShadow: '0 6px 20px rgba(15,23,42,.14)', fontSize: 12, fontWeight: 600, pointerEvents: 'none' }}
+        >
+          <Loader2 size={15} className="upload-spinner" />{appActivity.label || 'Working in the background…'}{appActivity.pendingCount > 1 ? ` · ${appActivity.pendingCount} tasks` : ''}
+        </div>}
+
         {licenseWarning && (
             <div style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#ef4444', borderBottom: '1px solid rgba(239,68,68,0.3)', padding: '12px 24px', fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', zIndex: 10, fontSize: '0.9rem' }}>
                 <Lock size={18} /> {licenseWarning}
             </div>
         )}
 
-        <main className="content-area">
+        <motion.main className="content-area" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.16 }}>
           {children}
-        </main>
+        </motion.main>
       </div>
 
-      {/* Profile Settings Modal */}
+      {/* Notification preview */}
       <AnimatePresence>
         {selectedNotification && (
           <div className="profile-modal-overlay" onClick={() => setSelectedNotification(null)}>
@@ -675,132 +655,6 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         )}
       </AnimatePresence>
 
-      {/* Profile Settings Modal */}
-      <AnimatePresence>
-        {showProfileModal && (
-          <div className="profile-modal-overlay" onClick={() => setShowProfileModal(false)}>
-            <motion.div
-              className="profile-modal"
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              onClick={e => e.stopPropagation()}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
-                <h2 style={{ fontSize: '1.2rem', fontWeight: 700, margin: 0 }}>Profile Settings</h2>
-                <button onClick={() => setShowProfileModal(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px' }}>
-                  <X size={20} />
-                </button>
-              </div>
-
-              {/* Tabs */}
-              <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>
-                {[
-                  { key: 'name' as const, label: 'Name', icon: <User size={14} /> },
-                  { key: 'password' as const, label: 'Password', icon: <Lock size={14} /> },
-                  { key: 'picture' as const, label: 'Picture', icon: <Camera size={14} /> },
-                ].map(tab => (
-                  <button
-                    key={tab.key}
-                    onClick={() => setProfileModalTab(tab.key)}
-                    style={{
-                      display: 'flex', alignItems: 'center', gap: '6px',
-                      padding: '0.5rem 1rem', border: 'none', borderRadius: '6px',
-                      background: profileModalTab === tab.key ? 'var(--accent-color)' : 'transparent',
-                      color: profileModalTab === tab.key ? '#fff' : 'var(--text-primary)',
-                      cursor: 'pointer', fontWeight: 500, fontSize: '0.85rem',
-                      transition: 'all 0.2s'
-                    }}
-                  >
-                    {tab.icon} {tab.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Tab Content */}
-              {profileModalTab === 'name' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem', color: 'var(--text-secondary)' }}>Display Name</label>
-                    <input
-                      style={inputStyle}
-                      value={profileForm.name}
-                      onChange={e => setProfileForm(p => ({ ...p, name: e.target.value }))}
-                      placeholder="Your display name"
-                    />
-                  </div>
-                  <button onClick={handleSaveName} style={{ padding: '0.7rem', background: 'var(--accent-color)', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 600, cursor: 'pointer' }}>
-                    Save Name
-                  </button>
-                </div>
-              )}
-
-              {profileModalTab === 'password' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem', color: 'var(--text-secondary)' }}>Current Password</label>
-                    <input
-                      style={inputStyle}
-                      type="password"
-                      value={profileForm.currentPassword}
-                      onChange={e => setProfileForm(p => ({ ...p, currentPassword: e.target.value }))}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem', color: 'var(--text-secondary)' }}>New Password</label>
-                    <input
-                      style={inputStyle}
-                      type="password"
-                      value={profileForm.newPassword}
-                      onChange={e => setProfileForm(p => ({ ...p, newPassword: e.target.value }))}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.3rem', color: 'var(--text-secondary)' }}>Confirm New Password</label>
-                    <input
-                      style={inputStyle}
-                      type="password"
-                      value={profileForm.confirmPassword}
-                      onChange={e => setProfileForm(p => ({ ...p, confirmPassword: e.target.value }))}
-                    />
-                  </div>
-                  <button onClick={handleSavePassword} style={{ padding: '0.7rem', background: 'var(--accent-color)', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 600, cursor: 'pointer' }}>
-                    Update Password
-                  </button>
-                </div>
-              )}
-
-              {profileModalTab === 'picture' && (
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1.5rem', padding: '1rem 0' }}>
-                  <div style={{
-                    width: '100px', height: '100px', borderRadius: '50%', background: 'var(--accent-color)', color: '#fff',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '2.5rem', fontWeight: 700,
-                    border: '3px solid var(--border-color)', position: 'relative'
-                  }}>
-                    {userName.charAt(0)}
-                    <div
-                      onClick={handlePickProfilePicture}
-                      style={{
-                        position: 'absolute', bottom: 0, right: 0, width: '30px', height: '30px',
-                        borderRadius: '50%', background: '#fff', border: '2px solid var(--border-color)',
-                        display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer'
-                      }}>
-                      <Camera size={14} color="var(--accent-color)" />
-                    </div>
-                  </div>
-                  <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', textAlign: 'center' }}>
-                    Click the camera icon to upload a new profile picture.<br />
-                    <em>Supported formats: JPG, PNG (max 2MB)</em>
-                  </p>
-                  <button onClick={handlePickProfilePicture} style={{ padding: '0.7rem 1.5rem', background: 'var(--accent-color)', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 600, cursor: 'pointer' }}>
-                    Upload Picture
-                  </button>
-                </div>
-              )}
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
     </div>
   );
 };

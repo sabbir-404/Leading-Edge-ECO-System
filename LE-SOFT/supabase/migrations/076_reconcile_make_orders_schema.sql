@@ -40,8 +40,10 @@ CREATE INDEX IF NOT EXISTS idx_make_orders_factory_manager
     ON public.make_orders(factory_manager_id)
     WHERE factory_manager_id IS NOT NULL;
 
--- 4. Grant table access to standard application roles
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.make_orders TO authenticated;
+-- 4. Maintain service-role backend boundary for cloud failover
+-- Access to make_* tables on Supabase is strictly via service_role (edge function gateway).
+-- Direct public, anon, and authenticated access remains revoked.
+REVOKE ALL PRIVILEGES ON TABLE public.make_orders FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.make_orders TO service_role;
 
 -- 5. Signal PostgREST schema cache reload

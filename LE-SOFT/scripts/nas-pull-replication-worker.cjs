@@ -683,7 +683,8 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
             isExistingOnTarget = false;
         }
     } else {
-        isExistingOnTarget = true;
+        const existCheck = await pgClient.query('SELECT 1 FROM make_orders WHERE id = $1', [targetId]);
+        isExistingOnTarget = (existCheck.rows && existCheck.rows.length > 0);
     }
 
     if (isExistingOnTarget && targetId) {
@@ -692,18 +693,24 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
             UPDATE make_orders SET
                 order_number = $1,
                 furniture_name = $2,
-                total_price = $3,
-                sale_price = $4,
-                current_stage = $5,
-                status = $6,
-                invoice_attachment_urls = $7,
-                current_stage_photo = $8,
-                updated_at = $9
-            WHERE id = $10;
+                customer_name = COALESCE($3, customer_name),
+                designer_name = COALESCE($4, designer_name),
+                salesman_id = COALESCE($5, salesman_id),
+                total_price = $6,
+                sale_price = $7,
+                current_stage = $8,
+                status = $9,
+                invoice_attachment_urls = $10,
+                current_stage_photo = $11,
+                updated_at = $12
+            WHERE id = $13;
         `;
         await pgClient.query(updateSql, [
             ordNumber,
             ord.furniture_name || '',
+            ord.customer_name || null,
+            ord.designer_name || 'System',
+            ord.salesman_id || null,
             ord.total_price || ord.sale_price || 0,
             ord.sale_price || ord.total_price || 0,
             ord.current_stage || ord.stage || 'Draft',
@@ -717,15 +724,19 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
         // Free ID match: insert with explicit ID and advance sequence if needed
         const insertSql = `
             INSERT INTO make_orders (
-                id, order_number, furniture_name, total_price, sale_price, current_stage, status,
+                id, order_number, furniture_name, customer_name, designer_name, salesman_id,
+                total_price, sale_price, current_stage, status,
                 invoice_attachment_urls, current_stage_photo, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14);
         `;
         await pgClient.query(insertSql, [
             targetId,
             ordNumber,
             ord.furniture_name || '',
+            ord.customer_name || 'Customer',
+            ord.designer_name || 'System',
+            ord.salesman_id || null,
             ord.total_price || ord.sale_price || 0,
             ord.sale_price || ord.total_price || 0,
             ord.current_stage || ord.stage || 'Draft',
@@ -746,15 +757,19 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
         // Target ID was null because of collision: insert using sequence DEFAULT
         const insertGenSql = `
             INSERT INTO make_orders (
-                order_number, furniture_name, total_price, sale_price, current_stage, status,
+                order_number, furniture_name, customer_name, designer_name, salesman_id,
+                total_price, sale_price, current_stage, status,
                 invoice_attachment_urls, current_stage_photo, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING id;
         `;
         const insRes = await pgClient.query(insertGenSql, [
             ordNumber,
             ord.furniture_name || '',
+            ord.customer_name || 'Customer',
+            ord.designer_name || 'System',
+            ord.salesman_id || null,
             ord.total_price || ord.sale_price || 0,
             ord.sale_price || ord.total_price || 0,
             ord.current_stage || ord.stage || 'Draft',
@@ -842,7 +857,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
             isExistingOnTarget = false;
         }
     } else {
-        isExistingOnTarget = true;
+        const existCheck = await pgClient.query('SELECT 1 FROM make_products WHERE id = $1', [targetId]);
+        isExistingOnTarget = (existCheck.rows && existCheck.rows.length > 0);
     }
 
     const prodUpdatedAt = prod.updated_at || prod.created_at || new Date().toISOString();
@@ -1229,7 +1245,8 @@ async function upsertSpecificationRecord(pgClient, supabaseClient, sp, logger = 
             }
         }
     } else {
-        isExistingOnTarget = true;
+        const existCheck = await pgClient.query('SELECT 1 FROM make_product_specifications WHERE id = $1', [targetSpecId]);
+        isExistingOnTarget = (existCheck.rows && existCheck.rows.length > 0);
     }
 
     const spUpdatedAt = sp.updated_at || sp.created_at || new Date().toISOString();
@@ -1383,7 +1400,8 @@ async function upsertColorRecord(pgClient, supabaseClient, cl, logger = console)
             }
         }
     } else {
-        isExistingOnTarget = true;
+        const existCheck = await pgClient.query('SELECT 1 FROM make_product_colors WHERE id = $1', [targetColorId]);
+        isExistingOnTarget = (existCheck.rows && existCheck.rows.length > 0);
     }
 
     const clUpdatedAt = cl.updated_at || cl.created_at || new Date().toISOString();
@@ -3215,6 +3233,252 @@ async function runReplicationCycle(options = {}) {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Failover Recovery Records Drain & Validation (Directives 4 & 5)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const APPROVED_RECOVERY_ENTITIES = new Set([
+    'make_orders', 'make_order_items', 'make_order_parts', 'make_order_updates',
+    'make_order_payments', 'make_order_approvals', 'make_order_versions', 'make_order_alteration_log',
+    'make_costing_requests', 'make_costing_request_items',
+    'make_products', 'make_product_categories', 'make_product_specifications',
+    'make_product_sizes', 'make_product_colors'
+]);
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const ENTITY_TOPOLOGICAL_ORDER = {
+    'make_product_categories': 10,
+    'make_products': 20,
+    'make_product_specifications': 30,
+    'make_product_sizes': 40,
+    'make_product_colors': 50,
+    'make_costing_requests': 60,
+    'make_costing_request_items': 70,
+    'make_orders': 80,
+    'make_order_items': 90,
+    'make_order_parts': 100,
+    'make_order_updates': 110,
+    'make_order_payments': 120,
+    'make_order_approvals': 130,
+    'make_order_versions': 140,
+    'make_order_alteration_log': 150
+};
+
+function validateFailoverRecord(record, expectedEpoch) {
+    if (!record || typeof record !== 'object') {
+        return { valid: false, reason: 'Record payload is not an object' };
+    }
+    if (!record.operation_id || !UUID_REGEX.test(String(record.operation_id))) {
+        return { valid: false, reason: `Invalid operation_id format: ${record.operation_id}` };
+    }
+    const epoch = Number(record.failover_epoch);
+    if (!Number.isInteger(epoch) || epoch <= 0) {
+        return { valid: false, reason: `Invalid failover_epoch: ${record.failover_epoch}` };
+    }
+    if (expectedEpoch !== undefined && expectedEpoch !== null && epoch !== Number(expectedEpoch)) {
+        return { valid: false, reason: `Epoch mismatch: record epoch ${epoch} != expected epoch ${expectedEpoch}` };
+    }
+    if (!record.origin_client_id || typeof record.origin_client_id !== 'string' || !record.origin_client_id.trim()) {
+        return { valid: false, reason: 'Missing or empty origin_client_id' };
+    }
+    if (!APPROVED_RECOVERY_ENTITIES.has(record.entity_type)) {
+        return { valid: false, reason: `Unapproved entity_type: ${record.entity_type}` };
+    }
+    if (!record.natural_key || typeof record.natural_key !== 'string' || !record.natural_key.trim()) {
+        return { valid: false, reason: 'Missing natural_key' };
+    }
+    const version = Number(record.record_version);
+    if (!Number.isInteger(version) || version <= 0) {
+        return { valid: false, reason: `Invalid record_version: ${record.record_version}` };
+    }
+    if (!['insert', 'update', 'upsert', 'delete'].includes(record.operation)) {
+        return { valid: false, reason: `Invalid operation: ${record.operation}` };
+    }
+    if (!record.payload || typeof record.payload !== 'object' || Array.isArray(record.payload)) {
+        return { valid: false, reason: 'Missing or invalid JSON payload object' };
+    }
+    return { valid: true };
+}
+
+async function drainFailoverRecoveryRecords({ supabaseClient, pgClient, failoverEpoch, batchSize = 100 }) {
+    if (!supabaseClient || !pgClient) {
+        throw new Error('drainFailoverRecoveryRecords requires both supabaseClient and pgClient');
+    }
+
+    let query = supabaseClient
+        .from('failover_recovery_records')
+        .select('*')
+        .eq('recovery_status', 'staged');
+
+    if (failoverEpoch) {
+        query = query.eq('failover_epoch', failoverEpoch);
+    }
+
+    const { data: records, error } = await query
+        .order('created_at', { ascending: true })
+        .limit(batchSize);
+
+    if (error) {
+        console.error('[NAS-Recovery] Failed to fetch staged records:', error.message);
+        throw new Error(`Failed to fetch staged failover recovery records: ${error.message}`);
+    }
+
+    if (!records || records.length === 0) {
+        return { totalProcessed: 0, appliedCount: 0, quarantinedCount: 0, errors: [] };
+    }
+
+    const sorted = [...records].sort((a, b) => {
+        const orderA = ENTITY_TOPOLOGICAL_ORDER[a.entity_type] || 999;
+        const orderB = ENTITY_TOPOLOGICAL_ORDER[b.entity_type] || 999;
+        if (orderA !== orderB) return orderA - orderB;
+        if (a.record_version !== b.record_version) return a.record_version - b.record_version;
+        return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+    });
+
+    let appliedCount = 0;
+    let quarantinedCount = 0;
+    const errors = [];
+
+    for (const record of sorted) {
+        const validation = validateFailoverRecord(record, failoverEpoch);
+        if (!validation.valid) {
+            console.warn(`[NAS-Recovery] Quarantining record ${record.operation_id}: ${validation.reason}`);
+            await supabaseClient
+                .from('failover_recovery_records')
+                .update({
+                    recovery_status: 'quarantined',
+                    quarantine_reason: validation.reason,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('operation_id', record.operation_id);
+            quarantinedCount++;
+            continue;
+        }
+
+        try {
+            await pgClient.query('ROLLBACK').catch(() => {});
+            await pgClient.query('BEGIN');
+            await pgClient.query('SET LOCAL ROLE nas_replicator');
+
+            if (record.entity_type === 'make_orders') {
+                const existing = await pgClient.query(
+                    'SELECT id, updated_at FROM make_orders WHERE id = $1',
+                    [record.payload.id || -1]
+                );
+                if (existing.rows.length > 0 && record.operation === 'update') {
+                    const existingTime = new Date(existing.rows[0].updated_at).getTime();
+                    const recordTime = new Date(record.payload.updated_at || record.created_at).getTime();
+                    if (existingTime > recordTime) {
+                        await pgClient.query('ROLLBACK');
+                        await supabaseClient
+                            .from('failover_recovery_records')
+                            .update({
+                                recovery_status: 'quarantined',
+                                quarantine_reason: `CONFLICT_DETECTED: Target order ${existing.rows[0].id} has newer timestamp (${existing.rows[0].updated_at}) than failover record (${record.created_at})`,
+                                updated_at: new Date().toISOString()
+                            })
+                            .eq('operation_id', record.operation_id);
+                        quarantinedCount++;
+                        continue;
+                    }
+                }
+            }
+
+            if (record.entity_type === 'make_orders') {
+                await upsertOrderRecord(pgClient, supabaseClient, record.payload);
+            } else if (record.entity_type === 'make_products') {
+                await upsertProductRecord(pgClient, supabaseClient, record.payload);
+            } else if (record.entity_type === 'make_order_updates') {
+                const targetOrderId = await resolveTargetOrderId(pgClient, supabaseClient, record.payload.order_id);
+                const updatePayload = { ...record.payload, order_id: targetOrderId };
+                await pgClient.query(`
+                    INSERT INTO make_order_updates (order_id, stage, status, updated_by, actor_name, actor_role, note, photo_url, photo_urls, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                `, [
+                    updatePayload.order_id,
+                    updatePayload.stage || 'In Progress',
+                    updatePayload.status || 'In Progress',
+                    updatePayload.updated_by || 'System',
+                    updatePayload.actor_name || null,
+                    updatePayload.actor_role || null,
+                    updatePayload.note || updatePayload.notes || null,
+                    updatePayload.photo_url || null,
+                    updatePayload.photo_urls || [],
+                    updatePayload.created_at || new Date().toISOString()
+                ]);
+            } else {
+                const keys = Object.keys(record.payload);
+                const values = Object.values(record.payload);
+                const placeholders = keys.map((_, i) => `$${i + 1}`).join(', ');
+                const quotedKeys = keys.map(k => `"${k}"`).join(', ');
+                await pgClient.query(
+                    `INSERT INTO "${record.entity_type}" (${quotedKeys}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`,
+                    values
+                );
+            }
+
+            if (record.payload.id) {
+                await recordIdMapping(pgClient, record.entity_type, String(record.payload.id), Number(record.payload.id), record.natural_key);
+            }
+
+            await pgClient.query('COMMIT');
+
+            await supabaseClient
+                .from('failover_recovery_records')
+                .update({
+                    recovery_status: 'applied',
+                    applied_at: new Date().toISOString(),
+                    updated_at: new Date().toISOString()
+                })
+                .eq('operation_id', record.operation_id);
+
+            appliedCount++;
+        } catch (err) {
+            await pgClient.query('ROLLBACK').catch(() => {});
+            console.error(`[NAS-Recovery] Error applying record ${record.operation_id}:`, err.message);
+            errors.push({ operation_id: record.operation_id, error: err.message });
+            await supabaseClient
+                .from('failover_recovery_records')
+                .update({
+                    recovery_status: 'quarantined',
+                    quarantine_reason: `APPLICATION_ERROR: ${err.message}`,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('operation_id', record.operation_id);
+            quarantinedCount++;
+        }
+    }
+
+    return {
+        totalProcessed: sorted.length,
+        appliedCount,
+        quarantinedCount,
+        errors
+    };
+}
+
+async function verifyRecoveryDrainComplete({ supabaseClient, failoverEpoch }) {
+    let query = supabaseClient
+        .from('failover_recovery_records')
+        .select('operation_id', { count: 'exact', head: true })
+        .eq('recovery_status', 'staged');
+
+    if (failoverEpoch) {
+        query = query.eq('failover_epoch', failoverEpoch);
+    }
+
+    const { count, error } = await query;
+    if (error) {
+        throw new Error(`Failed to verify recovery drain: ${error.message}`);
+    }
+
+    return {
+        complete: count === 0,
+        stagedRemaining: count || 0
+    };
+}
+
 // Standalone Daemon Entry Point
 if (require.main === module) {
     const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
@@ -3271,6 +3535,9 @@ module.exports = {
     pullBusinessData,
     pullAttachments,
     runReplicationCycle,
+    validateFailoverRecord,
+    drainFailoverRecoveryRecords,
+    verifyRecoveryDrainComplete,
     schemaCapabilityCache,
     getSchemaCapabilityCache,
     clearSchemaCapabilityCache

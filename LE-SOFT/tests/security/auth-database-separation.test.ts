@@ -126,6 +126,8 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
         expect(activeClient).toBeDefined();
 
         const contactedEndpoints: string[] = [];
+        (failoverEngine as any).activeTarget = 'nas';
+        (failoverEngine as any).circuitState = 'healthy';
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
             const urlStr = typeof input === 'string' ? input : input.toString();
             contactedEndpoints.push(urlStr);
@@ -165,14 +167,18 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
             const urlStr = typeof input === 'string' ? input : input.toString();
             contactedUrls.push(urlStr);
 
+            if (urlStr.includes('/auth/v1/user')) {
+                return new Response(JSON.stringify(validSupabaseSession.user), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+
             // NAS connection fails
             if (urlStr.includes(':3001')) {
                 throw new Error('connect ECONNREFUSED 100.88.85.6:3001');
             }
 
-            // Supabase Cloud database fallback succeeds
-            if (urlStr.startsWith(TEST_SUPABASE_URL)) {
-                return new Response(JSON.stringify([{ id: 201, model_code: 'CLOUD-FALLBACK-CHAIR' }]), {
+            // Supabase cloud fallback goes through the signed-in server gateway.
+            if (urlStr.includes('/functions/v1/make-data-gateway')) {
+                return new Response(JSON.stringify({ data: [{ id: 201, model_code: 'CLOUD-FALLBACK-CHAIR' }] }), {
                     status: 200,
                     headers: { 'Content-Type': 'application/json' }
                 });
@@ -180,6 +186,10 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
 
             return new Response('Not found', { status: 404 });
         });
+
+        await getAuthClient().auth.setSession({ access_token: mockAccessToken, refresh_token: mockRefreshToken });
+        (failoverEngine as any).activeTarget = 'supabase';
+        (failoverEngine as any).circuitState = 'degraded';
 
         // 3. Make database query during NAS outage
         const res = await supabase.from('make_products').select('*');
@@ -204,32 +214,24 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
             permissions: {}
         });
 
-        // Simulate PostgREST 401 on NAS
-        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
-            const urlStr = typeof input === 'string' ? input : input.toString();
+        // Simulate a PostgREST authorization rejection and a working authenticated gateway.
+        const unauthorizedQuery = { select: vi.fn().mockResolvedValue({ data: null, error: { code: 'PGRST301', status: 401, message: 'JWSInvalidSignature' } }) };
+        const gatewayQuery = { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        const testNasClient = { from: vi.fn(() => unauthorizedQuery) } as any;
+        const testGateway = { from: vi.fn(() => gatewayQuery) } as any;
+        failoverEngine.registerClients({ nas: testNasClient, supabase: supabaseClient, supabaseAdmin: null, makeGateway: testGateway });
+        (failoverEngine as any).activeTarget = 'nas';
+        (failoverEngine as any).circuitState = 'healthy';
 
-            if (urlStr.includes(':3001')) {
-                return new Response(JSON.stringify({
-                    code: 'PGRST301',
-                    message: 'JWSError JWSInvalidSignature'
-                }), {
-                    status: 401,
-                    statusText: 'Unauthorized',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
-            // Cloud fallback succeeds
-            return new Response(JSON.stringify([]), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' }
-            });
-        });
-
-        // Executing query
-        await supabase.from('make_products').select('*');
+        const result = await failoverEngine.executeRead(
+            async client => await client.from('make_products').select('*'),
+            'nas-authorization-fallback',
+            { useServiceRoleForCloudFallback: true }
+        );
 
         // User must remain logged in
+        expect(result.error).toBeNull();
+        expect(result.databaseUsed).toBe('supabase');
         expect(SessionManager.getSession()?.username).toBe('sales_user');
     });
 
@@ -261,6 +263,8 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
         expect(authErr).toBeDefined();
 
         // NAS DB query continues to work independently
+        (failoverEngine as any).activeTarget = 'nas';
+        (failoverEngine as any).circuitState = 'healthy';
         const { data: dbData, error: dbErr } = await supabase.from('make_products').select('*');
         expect(dbErr).toBeNull();
         expect(dbData).toBeDefined();
@@ -317,6 +321,13 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
                 });
             }
 
+            if (urlStr.includes('/functions/v1/make-data-gateway')) {
+                return new Response(JSON.stringify({ data: [{ id: 1, name: 'Executive Desk', code: 'ED-01' }] }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' }
+                });
+            }
+
             if (urlStr.includes(':3001/make_products') || urlStr.includes('/make_products')) {
                 return new Response(JSON.stringify([
                     { id: 1, name: 'Executive Desk', code: 'ED-01' }
@@ -337,6 +348,9 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
 
         expect(authError).toBeNull();
         expect(authData.session).toBeDefined();
+
+        (failoverEngine as any).activeTarget = 'supabase';
+        (failoverEngine as any).circuitState = 'degraded';
 
         SessionManager.setSession({
             id: 1,

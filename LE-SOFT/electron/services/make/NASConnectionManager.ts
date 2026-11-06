@@ -177,7 +177,9 @@ export class NASConnectionManager {
                 this.performHeartbeat();
             }
         }, this.HEARTBEAT_INTERVAL_MS);
-        this.heartbeatTimer.unref?.();
+        if (typeof (this.heartbeatTimer as any)?.unref === 'function') {
+            (this.heartbeatTimer as any).unref();
+        }
     }
 
     /**
@@ -323,7 +325,9 @@ export class NASConnectionManager {
             this.isReconnecting = false;
             await this.performHeartbeat();
         }, totalDelay);
-        this.reconnectTimer.unref?.();
+        if (typeof (this.reconnectTimer as any)?.unref === 'function') {
+            (this.reconnectTimer as any).unref();
+        }
     }
 
     /**

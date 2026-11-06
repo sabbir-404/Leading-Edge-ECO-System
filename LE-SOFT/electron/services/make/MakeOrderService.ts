@@ -783,7 +783,7 @@ export class MakeOrderService {
      */
     public static async approveOrder(params: {
         orderId: number;
-        actorSession: { userId: number; username: string; fullName: string; role: string };
+        actorSession: { userId: number; username: string; fullName: string; role: string; permissions?: Record<string, boolean> };
         override?: PricingOverride | null;
         notes?: string;
     }): Promise<{ success: boolean; error?: string }> {
@@ -918,7 +918,7 @@ export class MakeOrderService {
         costPrice?: number;
         salePrice?: number | null;
         items?: any[];
-        actorSession: { userId: number; username: string; fullName: string; role: string };
+        actorSession: { userId: number; username: string; fullName: string; role: string; permissions?: Record<string, boolean> };
         modificationReason?: string;
     }): Promise<{ success: boolean; version?: number; totalCostPrice?: number; totalSalePrice?: number | null; error?: string }> {
         const { orderId, costPrice, salePrice, items, actorSession, modificationReason } = params;
@@ -932,6 +932,25 @@ export class MakeOrderService {
 
         if (fetchErr) return { success: false, error: `Failed to load order: ${fetchErr.message}` };
         if (!current) return { success: false, error: 'Order not found' };
+
+        const role = String(actorSession.role || '').toLowerCase();
+        const permissions = actorSession.permissions || {};
+        const isAdminActor = ['admin', 'superadmin', 'manager'].includes(role);
+        const protectedPriceRole = ['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role);
+        const canEditCost = isAdminActor || (!protectedPriceRole && (Object.prototype.hasOwnProperty.call(permissions, 'set_make_cost_price')
+            ? !!permissions.set_make_cost_price
+            : ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)));
+        const canEditSale = isAdminActor || (!protectedPriceRole && (Object.prototype.hasOwnProperty.call(permissions, 'set_make_sale_price')
+            ? !!permissions.set_make_sale_price
+            : ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)));
+        const comparablePrice = (value: unknown): number | null => value === undefined || value === null || value === '' ? null : Number(value);
+
+        if (!canEditCost && costPrice !== undefined && comparablePrice(costPrice) !== comparablePrice(current.cost_price)) {
+            return { success: false, error: 'Your user group cannot edit order cost prices.' };
+        }
+        if (!canEditSale && salePrice !== undefined && comparablePrice(salePrice) !== comparablePrice(current.sale_price)) {
+            return { success: false, error: 'Your user group cannot edit order sale prices.' };
+        }
 
         let calcCostPrice = 0;
         let calcSalePrice = 0;
@@ -963,13 +982,25 @@ export class MakeOrderService {
         if (finalCostPrice <= 0) {
             return { success: false, error: 'Cost price must be greater than 0.' };
         }
+        if (Array.isArray(items) && items.some(item => !item?.id)) {
+            return { success: false, error: 'Every edited order item must include its current item ID. Refresh Track Orders and try again.' };
+        }
+        if (Array.isArray(items) && new Set(items.map(item => String(item.id))).size !== items.length) {
+            return { success: false, error: 'Duplicate order items were submitted. Refresh Track Orders and try again.' };
+        }
+        if (!canEditCost && comparablePrice(finalCostPrice) !== comparablePrice(current.cost_price)) {
+            return { success: false, error: 'Your user group cannot change the order cost total.' };
+        }
+        if (!canEditSale && comparablePrice(finalSalePrice) !== comparablePrice(current.sale_price)) {
+            return { success: false, error: 'Your user group cannot change the order sale total.' };
+        }
 
         // Do not accept an item id from another order (or stale UI state).
         if (itemUpdates.length > 0) {
             const itemIds = itemUpdates.map(({ item }) => String(item.id));
             const { data: ownedItems, error: ownedItemsErr } = await supabase
                 .from('make_order_items')
-                .select('id')
+                .select('id,item_cost_price,item_sale_price,quantity')
                 .eq('order_id', orderId)
                 .in('id', itemIds);
             if (ownedItemsErr) {
@@ -979,6 +1010,19 @@ export class MakeOrderService {
             const missingId = itemIds.find(id => !ownedIds.has(id));
             if (missingId) {
                 return { success: false, error: `Order item ${missingId} is no longer part of this order. Refresh Track Orders and try again.` };
+            }
+            const currentById = new Map((ownedItems || []).map((row: any) => [String(row.id), row]));
+            for (const { item } of itemUpdates) {
+                const existing = currentById.get(String(item.id)) as any;
+                if (!canEditCost && comparablePrice(item.item_cost_price) !== comparablePrice(existing.item_cost_price)) {
+                    return { success: false, error: 'Your user group cannot edit order item cost prices.' };
+                }
+                if (!canEditSale && comparablePrice(item.item_sale_price) !== comparablePrice(existing.item_sale_price)) {
+                    return { success: false, error: 'Your user group cannot edit order item sale prices.' };
+                }
+                if (!canEditCost && comparablePrice(item.quantity) !== comparablePrice(existing.quantity)) {
+                    return { success: false, error: 'Your user group cannot change item quantities through designer pricing.' };
+                }
             }
         }
 

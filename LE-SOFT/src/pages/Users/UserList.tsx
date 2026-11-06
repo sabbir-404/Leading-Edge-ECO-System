@@ -51,8 +51,12 @@ const UserList: React.FC = () => {
         if (!confirm('Delete this user? This action cannot be undone.')) return;
         try {
             // @ts-ignore
-            await window.electron.deleteUser(id);
-            showToast('User deleted successfully.', 'success');
+            const result = await window.electron.deleteUser(id);
+            if (result?.websiteSync?.success === false) {
+                showToast(`User deleted in LE-SOFT, but portal access could not be revoked: ${result.websiteSync.message || 'sync retry is needed.'}`, 'error');
+            } else {
+                showToast('User deleted and portal access revoked.', 'success');
+            }
             fetchData();
         } catch (error) {
             showToast('Failed to delete user.', 'error');
@@ -62,7 +66,7 @@ const UserList: React.FC = () => {
     const toggleActive = async (user: any) => {
         try {
             // @ts-ignore
-            await window.electron.updateUser({
+            const result = await window.electron.updateUser({
                 id: user.id,
                 fullName: user.full_name,
                 role: user.role,
@@ -71,7 +75,13 @@ const UserList: React.FC = () => {
                 isActive: user.is_active ? 0 : 1,
                 requestingUserRole: isSuperAdmin ? 'superadmin' : (userRole || 'admin')
             });
-            showToast(`User ${user.is_active ? 'disabled' : 'enabled'} successfully.`, 'success');
+            if (result?.websiteSync?.success === false) {
+                showToast(`User status changed in LE-SOFT, but portal sync failed: ${result.websiteSync.message || 'retry after the network is available.'}`, 'error');
+            } else if (result?.websiteSync?.skipped) {
+                showToast(`User ${user.is_active ? 'disabled' : 'enabled'} in LE-SOFT. Portal sync is disabled for this group.`, 'success');
+            } else {
+                showToast(`User ${user.is_active ? 'disabled' : 'enabled'} and synced to the staff portal.`, 'success');
+            }
             fetchData();
         } catch (error) {
             showToast('Failed to update user status.', 'error');
@@ -117,7 +127,7 @@ const UserList: React.FC = () => {
         }
         try {
             // @ts-ignore
-            await window.electron.updateUser({
+            const result = await window.electron.updateUser({
                 id: editingUser.id,
                 fullName: editingUser.full_name,
                 role: editingUser.role,
@@ -129,7 +139,13 @@ const UserList: React.FC = () => {
                 requestingUserRole: isSuperAdmin ? 'superadmin' : (userRole || 'admin'),
                 ...(editingUser.new_username?.trim() ? { username: editingUser.new_username.trim() } : {})
             });
-            showToast('User updated successfully.', 'success');
+            if (result?.websiteSync?.success === false) {
+                showToast(`User updated in LE-SOFT, but portal sync failed: ${result.websiteSync.message || 'retry after the network is available.'}`, 'error');
+            } else if (result?.websiteSync?.skipped) {
+                showToast('User updated in LE-SOFT. Portal sync is disabled for this group.', 'success');
+            } else {
+                showToast('User updated and synced to the staff portal.', 'success');
+            }
             setEditingUser(null);
             setUsernameError('');
             fetchData();

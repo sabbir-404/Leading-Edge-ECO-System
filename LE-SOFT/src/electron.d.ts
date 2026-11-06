@@ -1,4 +1,5 @@
 export interface ElectronAPI {
+    onAppActivity?: (callback: (activity: { pendingCount: number; label: string; startedAt: number | null }) => void) => () => void;
     // Groups
     getGroups: () => Promise<any[]>;
     createGroup: (group: any) => Promise<any>;
@@ -325,6 +326,7 @@ export interface ElectronAPI {
 
     // Database Health
     pingSupabase: () => Promise<any>;
+    checkWebsiteStatus: () => Promise<{ checkedAt: string; sites: Array<{ id: string; label: string; url: string; status: 'online' | 'degraded' | 'offline'; statusCode: number | null; responseTimeMs: number }> }>;
 
     // Printing & Printers
     getPrinters: () => Promise<any[]>;
@@ -380,6 +382,7 @@ export interface ElectronAPI {
     downloadUpdate: () => Promise<any>;
     installUpdate: () => Promise<any>;
     getAppVersion: () => Promise<string>;
+    getRuntimeEnvironment: () => Promise<'development' | 'staging' | 'production'>;
     onUpdateStatus: (callback: (data: any) => void) => () => void;
 
     // AI Market Analysis
@@ -460,6 +463,7 @@ export interface ElectronAPI {
     makeGetCostingRequests?: () => Promise<any>;
     makeUploadCostingRequestFile?: (data: { requestId: number }) => Promise<any>;
     makeUploadCostingRequestItemFile?: (data: { requestId: number; itemId: number }) => Promise<any>;
+    makeRemoveCostingRequestAttachment?: (data: { requestId: number; itemId?: number; fileRef: string; fieldName?: string }) => Promise<any>;
     makePickCostingProductAsset?: (data: { kind: 'image' | 'blueprint' | 'product_drawing'; requestId: number; itemId: number }) => Promise<any>;
     makeCompleteCostingRequestItem?: (data: any) => Promise<any>;
     makeDeleteCostingRequest?: (data: { requestId: number }) => Promise<any>;
@@ -471,8 +475,8 @@ export interface ElectronAPI {
     // Media & Image Diagnostics
     diagnoseImage?: (rawSrc: string) => Promise<any>;
     resolveImageSrc?: (imagePath: string) => Promise<string>;
-    grantLocalMediaAccess?: (filePath: string, ttlMs?: number) => Promise<{ token: string; url: string; expiresAt: number } | { error: string }>;
-    revokeLocalMediaAccess?: (token: string) => Promise<boolean>;
+    grantLocalMediaAccess?: (filePath: string, ttlMs?: number) => Promise<{ success: boolean; src?: string; token?: string; error?: string }>;
+    revokeLocalMediaAccess?: (token: string) => Promise<{ success: boolean; error?: string }>;
 
     // NAS Smart Connection Manager
     getNasConnectionStatus?: () => Promise<{ status: 'Connected' | 'Reconnecting' | 'Degraded' | 'Offline'; lastSync: number; isNasOnline: boolean }>;

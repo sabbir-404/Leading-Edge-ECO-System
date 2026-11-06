@@ -40,6 +40,11 @@ const PERMISSION_KEYS = [
     'purchase_requisition', 'receive_purchase_requisition', 'complete_purchase_requisition', 'alter_purchase_requisition',
     'view_purchase_requisition_pricing', 'view_purchase_requisition_audit'
 ];
+const PORTAL_SYNC_PERMISSION_KEY = '_le_portal_sync_enabled';
+const isPortalSyncEnabled = (value: any, fallback = true) => {
+    if (value === undefined || value === null) return fallback;
+    return ![false, 0, '0', 'false', 'no', 'off', ''].includes(typeof value === 'string' ? value.trim().toLowerCase() : value);
+};
 
 const UserGroupList: React.FC = () => {
     const navigate = useNavigate();
@@ -48,13 +53,20 @@ const UserGroupList: React.FC = () => {
     const [editingId, setEditingId] = useState<number | null>(null);
     const [editPerms, setEditPerms] = useState<any>({});
     const [editDescription, setEditDescription] = useState('');
+    const [editPortalSyncEnabled, setEditPortalSyncEnabled] = useState(true);
     const [permSearch, setPermSearch] = useState('');
+    const [syncNotice, setSyncNotice] = useState('');
 
     const fetchGroups = async () => {
         const requestingUserId = parseInt(localStorage.getItem('user_id') || '0');
         // @ts-ignore
         const data = await window.electron.getUserGroups({ requestingUserId });
-        setGroups(data || []);
+        setGroups((data || []).map((group: any) => {
+            const permissions = typeof group.permissions === 'string'
+                ? (() => { try { return JSON.parse(group.permissions || '{}'); } catch { return {}; } })()
+                : { ...(group.permissions || {}) };
+            return { ...group, permissions: { ...permissions, read_quotation: true, write_quotation: true } };
+        }));
     };
     useEffect(() => { fetchGroups(); }, []);
 
@@ -82,21 +94,35 @@ const UserGroupList: React.FC = () => {
     const startEdit = (group: any) => {
         setEditingId(group.id);
         const p = group.permissions;
-        setEditPerms(typeof p === 'object' && p !== null ? p : (typeof p === 'string' ? JSON.parse(p || '{}') : {}));
+        let parsed: any = {};
+        if (typeof p === 'object' && p !== null) parsed = p;
+        else if (typeof p === 'string') { try { parsed = JSON.parse(p || '{}'); } catch { parsed = {}; } }
+        setEditPerms({ ...parsed, read_quotation: true, write_quotation: true });
+        setEditPortalSyncEnabled(isPortalSyncEnabled(parsed[PORTAL_SYNC_PERMISSION_KEY], true));
         setEditDescription(group.description || '');
         setPermSearch('');
     };
 
     const saveEdit = async (group: any) => {
-        // @ts-ignore
-        await window.electron.updateUserGroup({ ...group, description: editDescription.trim(), permissions: editPerms });
-        setEditingId(null);
-        setEditDescription('');
-        setPermSearch('');
-        fetchGroups();
+        try {
+            // @ts-ignore
+            const result = await window.electron.updateUserGroup({ ...group, description: editDescription.trim(), permissions: { ...editPerms, [PORTAL_SYNC_PERMISSION_KEY]: editPortalSyncEnabled } });
+            setEditingId(null);
+            setEditDescription('');
+            setPermSearch('');
+            const issues = [
+                result?.websiteSync?.success === false ? `portal: ${result.websiteSync.message || 'retry after the network is available'}` : '',
+                result?.cloudSync?.success === false ? `Supabase: ${result.cloudSync.message || 'mirror update failed'}` : '',
+            ].filter(Boolean);
+            setSyncNotice(issues.length ? `Group saved in the active database, but synchronization needs attention (${issues.join('; ')}).` : (result?.websiteSync?.message || 'Group settings saved and portal members synchronized.'));
+            fetchGroups();
+        } catch (error: any) {
+            setSyncNotice(`Group was not saved: ${error?.message || 'database update failed.'}`);
+        }
     };
 
     const togglePerm = (key: string) => {
+        if (key === 'read_quotation' || key === 'write_quotation') return;
         setEditPerms((prev: any) => ({ ...prev, [key]: !prev[key] }));
     };
 
@@ -105,7 +131,7 @@ const UserGroupList: React.FC = () => {
         let perms: any = {};
         if (typeof pRaw === 'object' && pRaw !== null) perms = pRaw;
         else if (typeof pRaw === 'string') { try { perms = JSON.parse(pRaw || '{}'); } catch {} }
-        return Object.keys(perms).filter(key => perms[key]);
+        return Object.keys(perms).filter(key => key !== PORTAL_SYNC_PERMISSION_KEY && perms[key]);
     };
 
     return (
@@ -127,6 +153,8 @@ const UserGroupList: React.FC = () => {
                     </div>
                 </motion.div>
 
+                {syncNotice && <div role="status" style={{ margin: '0 0 1rem', padding: '0.85rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--card-bg)', color: 'var(--text-primary)' }}>{syncNotice}</div>}
+
                 <motion.div className="groups-grid" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.1 }}>
                     {filtered.map((group, i) => {
                         const activePerms = getPermEntries(group.permissions);
@@ -142,15 +170,27 @@ const UserGroupList: React.FC = () => {
                                             <span className={`group-status ${group.is_active === false ? 'inactive' : 'active'}`}>
                                                 {group.is_active === false ? 'Disabled' : 'Active'}
                                             </span>
+                                            <span className={`group-status ${isPortalSyncEnabled(group.permissions?.[PORTAL_SYNC_PERMISSION_KEY], true) ? 'active' : 'inactive'}`}>
+                                                {isPortalSyncEnabled(group.permissions?.[PORTAL_SYNC_PERMISSION_KEY], true) ? 'Portal sync on' : 'Portal sync off'}
+                                            </span>
                                         </div>
                                         {isEditing ? (
-                                            <textarea
-                                                className="group-description-input"
-                                                value={editDescription}
-                                                onChange={e => setEditDescription(e.target.value)}
-                                                placeholder="Describe this user group..."
-                                                rows={3}
-                                            />
+                                            <>
+                                                <textarea
+                                                    className="group-description-input"
+                                                    value={editDescription}
+                                                    onChange={e => setEditDescription(e.target.value)}
+                                                    placeholder="Describe this user group..."
+                                                    rows={3}
+                                                />
+                                                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.6rem', marginTop: '0.75rem', color: 'var(--text-primary)', cursor: 'pointer' }}>
+                                                    <input type="checkbox" checked={editPortalSyncEnabled} onChange={e => setEditPortalSyncEnabled(e.target.checked)} style={{ marginTop: '0.2rem', accentColor: 'var(--accent-color)' }} />
+                                                    <span>
+                                                        <strong>Sync group members to the staff portal</strong>
+                                                        <small style={{ display: 'block', marginTop: '0.2rem', color: 'var(--text-secondary)' }}>Turning this off preserves portal accounts and quotations, but disables members' portal access.</small>
+                                                    </span>
+                                                </label>
+                                            </>
                                         ) : (
                                             <p className="group-description">{group.description || 'No description provided.'}</p>
                                         )}
@@ -197,9 +237,9 @@ const UserGroupList: React.FC = () => {
                                             {PERMISSION_KEYS.filter(key => key.toLowerCase().includes(permSearch.toLowerCase().trim())).map(key => {
                                                 const enabled = !!editPerms[key];
                                                 return (
-                                                    <div key={key} className={`permission-toggle ${enabled ? 'enabled' : ''}`} onClick={() => togglePerm(key)}>
+                                                    <div key={key} className={`permission-toggle ${enabled ? 'enabled' : ''}`} onClick={() => togglePerm(key)} title={key.includes('quotation') ? 'Enabled for all active staff groups' : undefined}>
                                                         {enabled ? <Check size={14} /> : <X size={14} />}
-                                                        <span>{key}</span>
+                                                        <span>{key}{key.includes('quotation') ? ' · all active staff' : ''}</span>
                                                     </div>
                                                 );
                                             })}

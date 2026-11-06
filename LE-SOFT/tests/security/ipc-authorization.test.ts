@@ -7,6 +7,32 @@ import { isSuperadmin } from '../../src/utils/permissions';
 // Capture handlers registered via ipcMain.handle
 const ipcHandlers = new Map<string, Function>();
 
+vi.mock('electron', () => ({
+    ipcMain: {
+        handle: vi.fn((channel: string, listener: Function) => {
+            ipcHandlers.set(channel, listener);
+        }),
+        on: vi.fn(),
+        emit: vi.fn(),
+        removeHandler: vi.fn(),
+    },
+    BrowserWindow: {
+        getFocusedWindow: vi.fn(() => null),
+        getAllWindows: vi.fn(() => []),
+    },
+    app: {
+        getPath: vi.fn(() => process.cwd()),
+        isPackaged: false,
+        getName: vi.fn().mockReturnValue('LE-SOFT'),
+        getVersion: vi.fn().mockReturnValue('1.8.11'),
+    },
+    dialog: {
+        showOpenDialog: vi.fn(),
+        showSaveDialog: vi.fn(),
+        showMessageBox: vi.fn(),
+    },
+}));
+
 vi.mock('../../electron/supabase', () => {
     const mockQueryBuilder = {
         select: vi.fn().mockReturnThis(),

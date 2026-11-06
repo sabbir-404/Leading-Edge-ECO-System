@@ -16,6 +16,7 @@ import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
 import { WatchdogService } from './services/WatchdogService';
 import { getManualUpdateFeedUrl, selectManualUpdateRelease, type GitHubReleaseLike } from './services/updater/versionCompare';
+import { getRuntimeEnvironment } from './runtime-environment';
 
 // Register privileged custom scheme for secure media loading before app is ready
 MediaProtocolService.registerSchemeAsPrivileged();
@@ -185,8 +186,6 @@ function setupAutoUpdater() {
         }
     });
     
-    ipcMain.handle('get-app-version', () => app.getVersion());
-
     // Check for updates 5 s after launch
     if (app.isPackaged) {
         setTimeout(() => {
@@ -378,7 +377,8 @@ function createWindow() {
     } else {
         // In dev mode, retry if the Vite dev server is not yet ready
         const tryLoad = (retries = 10) => {
-            win.loadURL('http://localhost:5173').catch(() => {
+            const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+            win.loadURL(devServerUrl).catch(() => {
                 if (retries > 0) {
                     console.log(`[Main] Dev server not ready, retrying in 1s... (${retries} left)`);
                     setTimeout(() => tryLoad(retries - 1), 1000);
@@ -560,6 +560,11 @@ app.whenReady().then(() => {
     }
 
     log('App starting...');
+
+    // Version reads are used by the login screen before other page handlers;
+    // register this independently of the optional auto-updater setup.
+    ipcMain.handle('get-app-version', () => app.getVersion());
+    ipcMain.handle('get-runtime-environment', () => getRuntimeEnvironment());
     
     // Register IPC handlers early to ensure renderer calls before background init succeed
     // This avoids a race where the renderer invokes `ipcRenderer.invoke(...)` before handlers

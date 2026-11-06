@@ -1050,7 +1050,22 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
                 <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
                   ASSIGN COLORS ({selectedColorIds.length} selected)
                 </label>
-                {canManageGlobal && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {!!attrs?.colors?.length && <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--accent-color)', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all colors"
+                      checked={attrs.colors.every((color: any) => selectedColorIds.includes(color.id))}
+                      onChange={event => {
+                        const next = event.target.checked ? attrs.colors.map((color: any) => color.id) : [];
+                        setSelectedColorIds(next);
+                        notifyDraftUpdate(formData, selectedCategoryIds, selectedSpecIds, selectedSizeIds, next);
+                      }}
+                      style={{ accentColor: 'var(--accent-color)', margin: 0 }}
+                    />
+                    Select all
+                  </label>}
+                  {canManageGlobal && (
                   <button
                     type="button"
                     onClick={() => { setInlineNewAttrType('color'); setInlineAttrName(''); setInlineAttrExtra('#000000'); }}
@@ -1058,7 +1073,8 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
                   >
                     <Plus size={12} /> Add New Color
                   </button>
-                )}
+                  )}
+                </div>
               </div>
 
               {inlineNewAttrType === 'color' && (

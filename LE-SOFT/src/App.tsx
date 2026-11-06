@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { MotionConfig } from 'framer-motion';
 import ProtectedRoute from './components/ProtectedRoute';
 const Login = lazy(() => import('./pages/Auth/Login'));
 const SetupScreen = lazy(() => import('./pages/Auth/SetupScreen'));
@@ -82,6 +83,7 @@ const ShippingDashboard = lazy(() => import('./pages/Shipping/ShippingDashboard'
 const PlaceOrder = lazy(() => import('./pages/Make/PlaceOrder'));
 const TrackOrders = lazy(() => import('./pages/Make/TrackOrders'));
 const MakeDashboard = lazy(() => import('./pages/Make/MakeDashboard'));
+const MakeCustomerLedger = lazy(() => import('./pages/Make/MakeCustomerLedger'));
 const MakeProductCatalog = lazy(() => import('./pages/Make/MakeProductCatalog'));
 const MakeCostingRequests = lazy(() => import('./pages/Make/MakeCostingRequests'));
 
@@ -173,6 +175,13 @@ function App() {
 
   const [isAppReady, setIsAppReady] = useState(false);
 
+  useEffect(() => {
+    // Older builds persisted the Supabase server key in renderer localStorage.
+    // The main process already stores it with OS-backed encryption; remove the
+    // legacy copy and never preserve it across logout/idle cleanup.
+    localStorage.removeItem('supabase_admin_key');
+  }, []);
+
   useKeyboardShortcuts({
     'Escape': () => {
       // If we're at /dashboard or /, don't go back further
@@ -190,7 +199,7 @@ function App() {
 
   // Auto-logout on idle — clears ALL session keys to prevent stale state (BUG-02 fix)
   const handleAutoLogout = () => {
-    const keepKeys = ['app_license_key', 'supabase_admin_key', 'barcode_sticker_size', 'barcode_printer', 'auto_logout_enabled', 'auto_logout_minutes', 'theme'];
+    const keepKeys = ['app_license_key', 'barcode_sticker_size', 'barcode_printer', 'auto_logout_enabled', 'auto_logout_minutes', 'theme'];
     const keysToKeep = Object.keys(localStorage).filter((key) => keepKeys.includes(key) || key.startsWith('print_page_size_')).reduce((acc, key) => {
       const val = localStorage.getItem(key);
       if (val !== null) acc[key] = val;
@@ -270,6 +279,7 @@ function App() {
     <ErrorBoundary>
       <ToastProvider>
         <NetworkProvider>
+        <MotionConfig reducedMotion="user">
         <UpdateBanner />
         <IdleWarningModal show={showWarning} countdown={countdown} onStay={stayLoggedIn} />
         
@@ -352,12 +362,13 @@ function App() {
         <Route path="/website" element={<ProtectedRoute><WebsiteDashboard /></ProtectedRoute>} />
 
         {/* MAKE Module */}
-        <Route path="/make" element={<Navigate to="/make/dashboard" replace />} />
+        <Route path="/make" element={<Navigate to="/make/place-order" replace />} />
         <Route path="/make/dashboard" element={<ProtectedRoute><MakeDashboard /></ProtectedRoute>} />
         <Route path="/make/products" element={<ProtectedRoute><MakeProductCatalog /></ProtectedRoute>} />
         <Route path="/make/place-order" element={<ProtectedRoute><PlaceOrder /></ProtectedRoute>} />
         <Route path="/make/place-order/drafts" element={<ProtectedRoute><PlaceOrder /></ProtectedRoute>} />
         <Route path="/make/track" element={<ProtectedRoute><TrackOrders /></ProtectedRoute>} />
+        <Route path="/make/customer-ledger" element={<ProtectedRoute><MakeCustomerLedger /></ProtectedRoute>} />
         <Route path="/make/requestion" element={<ProtectedRoute><MakeCostingRequests /></ProtectedRoute>} />
         <Route path="/make/requestion/process" element={<ProtectedRoute><MakeCostingRequests /></ProtectedRoute>} />
 
@@ -415,6 +426,7 @@ function App() {
       </Routes>
         </Suspense>
       <MakeTutorial />
+        </MotionConfig>
       </NetworkProvider>
     </ToastProvider>
     </ErrorBoundary>

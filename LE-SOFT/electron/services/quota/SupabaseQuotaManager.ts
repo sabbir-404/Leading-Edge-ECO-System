@@ -293,7 +293,12 @@ export class SupabaseQuotaManager {
     }
 
     public async pruneConfirmedStorage(reservationId: string, bytesPruned: number, callerClientId?: string): Promise<boolean> {
-        const activeClient = this.reconciliationClient || this.client;
+        // A regular authenticated desktop client must not send a prune RPC:
+        // the database intentionally reserves that transition for the trusted
+        // reconciliation worker. Avoid noisy, guaranteed-denied requests and
+        // leave the committed reservation for that worker to reconcile.
+        if (this.client && !this.reconciliationClient) return false;
+        const activeClient = this.reconciliationClient;
         if (activeClient) {
             try {
                 const authoritativeClientId = await this.resolveAuthoritativeClientId(activeClient, callerClientId);
@@ -416,7 +421,11 @@ export class SupabaseQuotaManager {
     }
 
     public async pruneConfirmedDatabase(reservationId: string, bytesPruned: number, callerClientId?: string): Promise<boolean> {
-        const activeClient = this.reconciliationClient || this.client;
+        // Keep server-owned quota transitions on the registered reconciliation
+        // identity. Falling back to the user's ordinary auth client only
+        // creates an expected UNAUTHORIZED_PRUNING_DENIED response.
+        if (this.client && !this.reconciliationClient) return false;
+        const activeClient = this.reconciliationClient;
         if (activeClient) {
             try {
                 const authoritativeClientId = await this.resolveAuthoritativeClientId(activeClient, callerClientId);

@@ -55,7 +55,8 @@ describe('DatabaseFailoverEngine — Dual Database Architecture & Reliability', 
     engine.registerClients({
       nas: mockNasClient,
       supabase: mockSupabaseClient,
-      supabaseAdmin: mockSupabaseAdmin
+      supabaseAdmin: mockSupabaseAdmin,
+      makeGateway: mockSupabaseAdmin
     });
   });
 
@@ -63,6 +64,26 @@ describe('DatabaseFailoverEngine — Dual Database Architecture & Reliability', 
     engine.stopBackgroundMonitoring();
     cleanTempFiles();
     vi.restoreAllMocks();
+  });
+
+  it('routes direct database access through the health-selected primary or fallback', () => {
+    // Until a NAS health check succeeds, the initialized cloud client is the
+    // only verified target.
+    expect(engine.getActiveClient()).toBe(mockSupabaseClient);
+
+    // Once the engine selects NAS as primary, generic direct queries must not
+    // bypass it and silently write to a divergent cloud copy.
+    (engine as any).activeTarget = 'nas';
+    expect(engine.getActiveClient()).toBe(mockNasClient);
+
+    // A NAS authorization/connectivity failure selects the cloud fallback.
+    (engine as any).activeTarget = 'supabase';
+    expect(engine.getActiveClient()).toBe(mockSupabaseClient);
+    expect(engine.getActiveQueryClient()).toBe(mockSupabaseClient);
+    expect(engine.getActiveQueryClient('make_orders')).toBe(mockSupabaseAdmin);
+
+    engine.registerClients({ nas: mockNasClient, supabase: mockSupabaseClient, supabaseAdmin: null });
+    expect(() => engine.getActiveQueryClient('make_orders')).toThrow(/server-only access for MAKE/i);
   });
 
   describe('1. Fast Health Detection & Intermittent Product-Load Protection', () => {
@@ -244,11 +265,151 @@ describe('DatabaseFailoverEngine — Dual Database Architecture & Reliability', 
       const res = await engine.executeRead(queryFn, 'fast-read');
       expect(res.databaseUsed).toBe('supabase');
       expect(queryFn).toHaveBeenCalledWith(mockSupabaseClient);
+      expect(queryFn).not.toHaveBeenCalledWith(mockSupabaseAdmin);
       expect(queryFn).not.toHaveBeenCalledWith(mockNasClient);
+    });
+
+    it('uses the authenticated MAKE gateway only when a trusted MAKE handler explicitly requests it', async () => {
+      (engine as any).circuitState = 'degraded';
+      (engine as any).activeTarget = 'supabase';
+      const queryFn = vi.fn().mockResolvedValue({ data: [], error: null });
+
+      await engine.executeRead(queryFn, 'make-catalog-read', { useServiceRoleForCloudFallback: true });
+      expect(queryFn).toHaveBeenCalledWith(mockSupabaseAdmin);
+    });
+
+    it('fails closed instead of sending MAKE fallback reads through the public client when the trusted backend is missing', async () => {
+      (engine as any).circuitState = 'degraded';
+      (engine as any).activeTarget = 'supabase';
+      engine.registerClients({ nas: mockNasClient, supabase: mockSupabaseClient, supabaseAdmin: null });
+      const queryFn = vi.fn().mockResolvedValue({ data: [], error: null });
+
+      const result = await engine.executeRead(queryFn, 'make-catalog-read', { useServiceRoleForCloudFallback: true });
+
+      expect(result.databaseUsed).toBe('supabase');
+      expect(result.data).toBeNull();
+      expect(result.error?.message).toMatch(/server-only access for MAKE/i);
+      expect(queryFn).not.toHaveBeenCalled();
+      expect(mockSupabaseClient.from).not.toHaveBeenCalled();
+    });
+
+    it('fails closed instead of sending MAKE fallback writes through the public client when the trusted backend is missing', async () => {
+      (engine as any).circuitState = 'degraded';
+      (engine as any).activeTarget = 'supabase';
+      engine.registerClients({ nas: mockNasClient, supabase: mockSupabaseClient, supabaseAdmin: null });
+      const writeFn = vi.fn().mockResolvedValue({ data: { id: 1 }, error: null });
+
+      const result = await engine.executeWrite(writeFn, {
+        table: 'make_orders', operation: 'insert', data: { order_number: 'MAKE-FAIL-CLOSED-1' }
+      }, 'make-order-fallback');
+
+      expect(result.databaseUsed).toBe('supabase');
+      expect(result.data).toBeNull();
+      expect(result.error?.message).toMatch(/server-only access for MAKE/i);
+      expect(writeFn).not.toHaveBeenCalled();
+      expect(mockSupabaseClient.from).not.toHaveBeenCalled();
+    });
+
+    it('keeps non-MAKE fallback writes under the signed-in user RLS identity', async () => {
+      (engine as any).circuitState = 'degraded';
+      (engine as any).activeTarget = 'supabase';
+      const writeFn = vi.fn().mockResolvedValue({ data: { id: 9 }, error: null });
+
+      await engine.executeWrite(writeFn, { table: 'companies', operation: 'update', data: { id: 9 } });
+      expect(writeFn).toHaveBeenCalledWith(mockSupabaseClient);
+      expect(writeFn).not.toHaveBeenCalledWith(mockSupabaseAdmin);
     });
   });
 
   describe('3. Bidirectional Durability (Mirror Retry & Fallback Journal)', () => {
+    it('queues cloud mirrors without sending privileged MAKE writes through the public key', async () => {
+      (engine as any).circuitState = 'healthy';
+      (engine as any).isNasReachable = true;
+      engine.registerClients({ nas: mockNasClient, supabase: mockSupabaseClient, supabaseAdmin: null });
+      mockNasClient.from.mockReturnValue({
+        insert: vi.fn(() => ({
+          select: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: { id: 700, order_number: 'MAKE-ADMIN-KEY-700' }, error: null }) }))
+        }))
+      });
+
+      const result = await engine.executeWrite(
+        client => client.from('make_orders').insert({ order_number: 'MAKE-ADMIN-KEY-700' }).select().single(),
+        { table: 'make_orders', operation: 'insert', data: { order_number: 'MAKE-ADMIN-KEY-700' } },
+        'queue-unprivileged-cloud-mirror'
+      );
+
+      expect(result.error).toBeNull();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(mockSupabaseClient.from).not.toHaveBeenCalled();
+      expect(engine.getStatus().pendingMirrorRetriesCount).toBe(1);
+      expect(engine.getStatus().supabaseAdminConfigured).toBe(false);
+    });
+
+    it('refuses to overwrite a different global category with the same numeric ID', async () => {
+      const upsert = vi.fn().mockResolvedValue({ error: null });
+      const maybeSingle = vi.fn().mockResolvedValue({ data: { id: 4, code: 'OTHER', name: 'Different category' }, error: null });
+      const selected = { eq: vi.fn(() => ({ maybeSingle })) };
+      const client: any = { from: vi.fn(() => ({ select: vi.fn(() => selected), upsert })) };
+
+      await expect((engine as any).mirrorWriteToCloud(client, {
+        table: 'make_product_categories', operation: 'insert'
+      }, { id: 4, code: 'MAKE-NEW', name: 'New category' })).rejects.toThrow(/identity conflict/i);
+      expect(upsert).not.toHaveBeenCalled();
+    });
+
+    it('does not overwrite a cloud order when the same numeric ID belongs to another order reference', async () => {
+      const upsert = vi.fn().mockResolvedValue({ error: null });
+      const maybeSingle = vi.fn().mockResolvedValue({ data: { id: 38, order_number: 'MAKE-OTHER-ORDER' }, error: null });
+      const selected = { eq: vi.fn(() => ({ maybeSingle })) };
+      const tableClient = { select: vi.fn(() => selected), upsert };
+      const client: any = { from: vi.fn(() => tableClient) };
+
+      await expect((engine as any).mirrorWriteToCloud(client, {
+        table: 'make_orders', operation: 'insert'
+      }, { id: 38, order_number: 'MAKE-NEW-ORDER' })).rejects.toThrow(/refusing to overwrite a different order_number identity/i);
+      expect(upsert).not.toHaveBeenCalled();
+    });
+
+    it('serializes primary mirrors so an order header completes before its child rows', async () => {
+      (engine as any).circuitState = 'healthy';
+      (engine as any).isNasReachable = true;
+      let releaseFirst!: (value: any) => void;
+      const firstMirror = new Promise(resolve => { releaseFirst = resolve; });
+      const cloudOrder: any[] = [];
+      const cloudClient: any = {
+        from: vi.fn((table: string) => ({
+          select: vi.fn(() => ({ eq: vi.fn(() => ({ maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }) })) })),
+          upsert: vi.fn((row: any) => {
+            cloudOrder.push(table);
+            return table === 'make_orders' ? firstMirror : Promise.resolve({ error: null });
+          })
+        }))
+      };
+      const nasClient: any = {
+        from: vi.fn((table: string) => ({
+          insert: vi.fn((row: any) => ({
+            select: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: { ...row, id: table === 'make_orders' ? 400 : 401 }, error: null })
+            }))
+          }))
+        }))
+      };
+      engine.registerClients({ nas: nasClient, supabase: cloudClient, supabaseAdmin: cloudClient, makeGateway: cloudClient });
+
+      await engine.executeWrite(client => client.from('make_orders').insert({ order_number: 'MAKE-QUEUE-400' }).select().single(), {
+        table: 'make_orders', operation: 'insert', data: { order_number: 'MAKE-QUEUE-400' }
+      });
+      await engine.executeWrite(client => client.from('make_order_items').insert({ order_id: 400 }).select().single(), {
+        table: 'make_order_items', operation: 'insert', data: { order_id: 400 }
+      });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(cloudOrder).toEqual(['make_orders']);
+
+      releaseFirst({ error: null });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(cloudOrder).toEqual(['make_orders', 'make_order_items']);
+    });
+
     it('executes writes to Supabase and journals them when in fallback mode', async () => {
       (engine as any).circuitState = 'degraded';
       (engine as any).activeTarget = 'supabase';
@@ -320,6 +481,7 @@ describe('DatabaseFailoverEngine — Dual Database Architecture & Reliability', 
       mockSupabaseAdmin.from.mockReturnValue({
         upsert: cloudUpsertMock
       });
+      (engine as any).makeGateway = mockSupabaseAdmin;
 
       // Write on healthy NAS
       await engine.executeWrite(
@@ -390,7 +552,7 @@ describe('DatabaseFailoverEngine — Dual Database Architecture & Reliability', 
       const result = await engine.processPendingMirrorRetries();
 
       expect(result).toEqual({ succeeded: 1, failed: 0, discarded: 0 });
-      expect(cloudUpsert).toHaveBeenCalledWith({ status: 'Painting' });
+      expect(cloudUpsert).toHaveBeenCalledWith({ id: 33, status: 'Painting' });
       expect(engine.getStatus().pendingMirrorRetriesCount).toBe(0);
     });
   });

@@ -1,4 +1,4 @@
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -42,6 +42,7 @@ for (const key of [
     'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY',
     'MINIO_ENDPOINT', 'MINIO_PORT', 'MINIO_ACCESS_KEY', 'MINIO_SECRET_KEY',
     'NATS_URL', 'SUPABASE_LOCAL_API_URL', 'LOCAL_SUPABASE_SERVICE_ROLE_KEY',
+    'LE_LOCAL_SUPABASE_SERVICE_ROLE_KEY',
     'SUPABASE_STAGING_DB_URL', 'TEST_POSTGRES_URL', 'DATABASE_URL', 'LE_SOFT_USER_DATA_DIR',
 ]) delete env[key];
 
@@ -69,13 +70,228 @@ env.NAS_URL ||= 'http://127.0.0.1:3001';
 env.NAS_LOCAL_URL ||= 'http://127.0.0.1:3001';
 env.NAS_STORAGE_URL ||= 'http://127.0.0.1:8081';
 env.NAS_LOCAL_STORAGE_URL ||= 'http://127.0.0.1:8081';
+// Resolve package CLIs from their public package.json export instead of
+// reaching through private paths blocked by Node's exports map.
+function resolvePackageBin(packageName, commandName) {
+    const packageJson = require.resolve(`${packageName}/package.json`);
+    const metadata = JSON.parse(fs.readFileSync(packageJson, 'utf8'));
+    const executable = metadata.bin?.[commandName];
+    if (typeof executable !== 'string') {
+        throw new Error(`The installed ${packageName} package does not declare its ${commandName} CLI. Reinstall dependencies and retry.`);
+    }
+    return path.resolve(path.dirname(packageJson), executable);
+}
+
+function readLocalSupabaseStatus(cli, workdir) {
+    const status = spawnSync(process.execPath, [cli, 'status', '--output', 'json', '--workdir', workdir], {
+        cwd: workdir,
+        env,
+        encoding: 'utf8',
+        timeout: 15_000,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+    });
+    if (status.status !== 0 || status.error) return null;
+    try { return JSON.parse(status.stdout); } catch { return null; }
+}
+
+function prepareDevelopmentSupabaseWorkdir() {
+    const helper = path.join(root, 'scripts', 'prepare-development-supabase.cjs');
+    const prepared = spawnSync(process.execPath, [helper], {
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 15_000,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+    });
+    if (prepared.error || prepared.status !== 0) {
+        if (prepared.stderr?.trim()) console.error(prepared.stderr.trim());
+        throw new Error('Could not prepare the isolated development database without changing existing local data.');
+    }
+    const workdir = prepared.stdout.trim();
+    if (!workdir || !fs.existsSync(path.join(workdir, 'supabase', 'config.toml'))) {
+        throw new Error('The isolated development database directory is incomplete.');
+    }
+    return workdir;
+}
+
+function applyDevelopmentMigrations(cli, workdir) {
+    const migrated = spawnSync(process.execPath, [cli, 'migration', 'up', '--local', '--workdir', workdir], {
+        cwd: workdir,
+        env,
+        encoding: 'utf8',
+        timeout: 300_000,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+    });
+    if (migrated.error || migrated.status !== 0) {
+        const detail = `${migrated.stdout || ''}\n${migrated.stderr || ''}`.trim();
+        if (detail) console.error(detail);
+        throw new Error('The isolated development schema could not be applied. Existing production and previous development data were not reset.');
+    }
+}
+
+function isDevelopmentSchemaHealthy(apiUrl, serviceRoleKey) {
+    if (!serviceRoleKey) return false;
+    const endpoints = [
+        '/rest/v1/users?select=id%2Cauth_id%2Cusername%2Cpassword_hash%2Cgroup_id%2Cis_active&limit=0',
+        '/rest/v1/user_groups?select=id%2Cname%2Cpermissions&limit=0',
+    ];
+    const script = `const base=${JSON.stringify(apiUrl)};const key=process.env.LE_LOCAL_SUPABASE_SERVICE_ROLE_KEY;(async()=>{try{await Promise.all(${JSON.stringify(endpoints)}.map((route)=>fetch(new URL(route,base),{headers:{apikey:key,Authorization:'Bearer '+key}}).then((response)=>{if(!response.ok)throw new Error('schema probe failed: '+response.status)})));process.exitCode=0}catch{process.exitCode=1}})()`;
+    const probeEnv = { ...env, LE_LOCAL_SUPABASE_SERVICE_ROLE_KEY: serviceRoleKey };
+    const probe = spawnSync(process.execPath, ['-e', script], {
+        cwd: root,
+        env: probeEnv,
+        encoding: 'utf8',
+        timeout: 10_000,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+    });
+    return probe.status === 0 && !probe.error;
+}
+
+function dockerEngineAvailable() {
+    const result = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 8_000,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+    });
+    return result.status === 0 && !result.error && Boolean(result.stdout?.trim());
+}
+
+function isLocalSupabaseEndpoint(value) {
+    try {
+        const url = new URL(value);
+        return url.protocol === 'http:'
+            && ['localhost', '127.0.0.1', '::1'].includes(url.hostname.toLowerCase())
+            && url.port === '54321'
+            && ['', '/'].includes(url.pathname);
+    } catch {
+        return false;
+    }
+}
+
+function isLocalAuthHealthy(apiUrl) {
+    const healthUrl = new URL('/auth/v1/health', apiUrl).href;
+    const probe = spawnSync(process.execPath, [
+        '-e',
+        `(async()=>{try{const response=await fetch(${JSON.stringify(healthUrl)}, { signal: AbortSignal.timeout(4000) });process.exitCode=response.ok?0:1}catch{process.exitCode=1}})()`,
+    ], {
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 6_000,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+    });
+    return probe.status === 0 && !probe.error;
+}
+
+function findAvailableVitePort(startPort = 5173, endPort = 5199) {
+    for (let port = startPort; port <= endPort; port++) {
+        const probe = spawnSync(process.execPath, ['-e', [
+            "const net=require('node:net');",
+            `const server=net.createServer();server.once('error',()=>process.exit(1));server.listen(${port},'127.0.0.1',()=>server.close(()=>process.exit(0)));`,
+        ].join('')], {
+            cwd: root,
+            env,
+            encoding: 'utf8',
+            timeout: 2_000,
+            windowsHide: true,
+            maxBuffer: 16 * 1024,
+        });
+        if (probe.status === 0 && !probe.error) return port;
+    }
+    throw new Error(`No free Vite development port is available between ${startPort} and ${endPort}.`);
+}
+
+// Start the isolated Supabase stack before Electron so the app never opens a
+// development login screen that cannot reach Auth. Capture CLI output because
+// it includes local credentials; only pass the public key to the app process.
+if (mode === 'development' && isLocalSupabaseEndpoint(env.SUPABASE_URL)) {
+    try {
+        const cli = resolvePackageBin('supabase', 'supabase');
+        const workdir = prepareDevelopmentSupabaseWorkdir();
+        let localStatus = readLocalSupabaseStatus(cli, workdir);
+        let reportedUrl = typeof localStatus?.API_URL === 'string' ? new URL(localStatus.API_URL) : null;
+        let localKey = localStatus?.ANON_KEY || localStatus?.PUBLISHABLE_KEY || '';
+        let localServiceRoleKey = localStatus?.SERVICE_ROLE_KEY || '';
+        const ready = reportedUrl && isLocalSupabaseEndpoint(reportedUrl.href) && localKey && isLocalAuthHealthy(reportedUrl.origin);
+
+        if (!ready) {
+            if (!dockerEngineAvailable()) {
+                console.error('Docker Engine is not reachable. Install or open Docker Desktop, wait until the engine is running, confirm `docker info` succeeds, then run `npm run electron:dev` again. The isolated Supabase development database cannot start without Docker. No production credentials were loaded.');
+                process.exit(1);
+            }
+            console.log('Starting the isolated local Supabase services for development...');
+            const started = spawnSync(process.execPath, [cli, 'start'], {
+                cwd: workdir,
+                env,
+                encoding: 'utf8',
+                timeout: 300_000,
+                windowsHide: true,
+                maxBuffer: 8 * 1024 * 1024,
+            });
+            if (started.error || started.status !== 0) {
+                if (started.stdout?.trim()) console.error(started.stdout.trim());
+                if (started.stderr?.trim()) console.error(started.stderr.trim());
+                console.error('Could not start the isolated development database. Make sure Docker Desktop is running, then retry. No production credentials were loaded.');
+                process.exit(1);
+            }
+            localStatus = readLocalSupabaseStatus(cli, workdir);
+            reportedUrl = typeof localStatus?.API_URL === 'string' ? new URL(localStatus.API_URL) : null;
+            localKey = localStatus?.ANON_KEY || localStatus?.PUBLISHABLE_KEY || '';
+            localServiceRoleKey = localStatus?.SERVICE_ROLE_KEY || '';
+        }
+
+        if (!reportedUrl || !isLocalSupabaseEndpoint(reportedUrl.href) || !localKey || !localServiceRoleKey) {
+            console.error('The isolated development database did not become ready. Start Docker Desktop, run `npx supabase start`, then retry. No production credentials were loaded.');
+            process.exit(1);
+        }
+        applyDevelopmentMigrations(cli, workdir);
+        if (!isLocalAuthHealthy(reportedUrl.origin)) {
+            console.error('The local Supabase Auth service is not responding yet. Wait for Docker Desktop services to finish starting, then retry. No production credentials were loaded.');
+            process.exit(1);
+        }
+        if (!isDevelopmentSchemaHealthy(reportedUrl.origin, localServiceRoleKey)) {
+            console.error('The local development database schema is incomplete. The app will not start until its isolated development migrations have been applied.');
+            process.exit(1);
+        }
+
+        // Use the CLI-reported local endpoint and matching public key, never a
+        // stale key or an endpoint copied from the production installation.
+        env.SUPABASE_URL = reportedUrl.origin;
+        env.SUPABASE_ANON_KEY = localKey;
+        // This key is issued by the local Supabase CLI and exists only in the
+        // Electron main-process environment; it is never written to .env or
+        // exposed through Vite's VITE_ variables.
+        env.LE_LOCAL_SUPABASE_SERVICE_ROLE_KEY = localServiceRoleKey;
+        console.log('Verified the isolated local Supabase Auth, database schema, and local admin access.');
+    } catch {
+        console.error('Could not verify the isolated local development database. Start Docker Desktop and run `npx supabase start` from the LE-SOFT project, then retry. No production credentials were loaded.');
+        process.exit(1);
+    }
+}
+
 env.VITE_SUPABASE_URL = env.SUPABASE_URL;
 env.VITE_SUPABASE_ANON_KEY = env.SUPABASE_ANON_KEY;
-
-const concurrently = require.resolve('concurrently/dist/bin/concurrently.js');
+env.VITE_LE_SOFT_ENVIRONMENT = mode;
 const viteOnly = process.argv[3] === '--vite-only';
+const viteArgs = viteOnly ? process.argv.slice(4) : [];
+const requestedPortIndex = viteArgs.findIndex((argument) => argument === '--port');
+const port = requestedPortIndex >= 0 ? Number(viteArgs[requestedPortIndex + 1]) : findAvailableVitePort();
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Vite port must be a valid TCP port.');
+env.VITE_PORT = String(port);
+env.VITE_DEV_SERVER_URL = `http://127.0.0.1:${port}`;
+console.log(`Vite development server selected port ${port}.`);
+
+const concurrently = resolvePackageBin('concurrently', 'concurrently');
 const command = viteOnly
-    ? [require.resolve('vite/bin/vite.js')]
+    ? [resolvePackageBin('vite', 'vite'), ...viteArgs]
     : [concurrently, '-k', 'vite', 'npm run electron:build'];
 const child = spawn(process.execPath, command, {
     cwd: root,

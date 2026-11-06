@@ -1,6 +1,6 @@
 # LE-SOFT — PRODUCTION MIGRATION AND ROLLBACK RUNBOOK
 
-**Target Release:** `v1.9.2-rc1`  
+**Target Release:** `v1.9.2`  
 **Applies To:** TrueNAS Local PostgreSQL & Supabase Cloud PostgreSQL  
 **Execution Audience:** Database Administrator (DBA), Lead Reliability Engineer  
 **Safety Classification:** HIGH — Critical Enterprise Accounting, Manufacturing & Stock Data  
@@ -249,8 +249,9 @@ pg_restore -d "$SUPABASE_PGURL" \
 
 ## 8. Post-Release Verification & Monitoring Checklist
 
-After migrations are applied and client v1.9.2-rc1 is deployed:
+After migrations are applied and client v1.9.2 is deployed:
 1. **Client Smoke Test:** Launch LESOFT on a test workstation. Verify login and catalog loading.
 2. **Make Order Test:** Place a test order in MAKE module. Verify `outbox_operation_id` is populated in TrueNAS `make_orders`.
 3. **Inventory Decrement Test:** Issue a sample sale/decrement. Check `inventory_decrement_operations` row creation.
 4. **Offline Resilience:** Disconnect workstation network for 15 seconds while uploading a product drawing. Reconnect and verify the background outbox synchronizes the attachment and record without error.
+

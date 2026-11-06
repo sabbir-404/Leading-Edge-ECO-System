@@ -15,6 +15,22 @@ ALTER TABLE public.make_order_parts
     ADD COLUMN IF NOT EXISTS width TEXT DEFAULT '',
     ADD COLUMN IF NOT EXISTS height TEXT DEFAULT '',
     ADD COLUMN IF NOT EXISTS notes TEXT DEFAULT '';
-ALTER TABLE public.make_order_parts
-    ALTER COLUMN dimensions DROP NOT NULL,
-    ALTER COLUMN dimensions SET DEFAULT '{}'::JSONB;
+
+-- Older installations used a JSONB dimensions field; fresh schemas store the
+-- three dimensions as separate text columns. Keep both layouts compatible.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'make_order_parts'
+          AND column_name = 'dimensions'
+          AND data_type = 'jsonb'
+    ) THEN
+        ALTER TABLE public.make_order_parts
+            ALTER COLUMN dimensions DROP NOT NULL,
+            ALTER COLUMN dimensions SET DEFAULT '{}'::JSONB;
+    END IF;
+END;
+$$;

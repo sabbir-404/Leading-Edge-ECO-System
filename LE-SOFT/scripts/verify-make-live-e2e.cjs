@@ -25,7 +25,17 @@ if (!token || !apiKey) throw new Error('NAS test credentials are not configured 
 
 const runId = `LE-VERIFY-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${crypto.randomBytes(4).toString('hex')}`;
 const storageFolder = `integration-verification/${runId.toLowerCase()}`;
-const created = { requestId: null, itemId: null, productId: null, orderId: null, paymentId: null, files: [] };
+const created = {
+  requestId: null,
+  itemId: null,
+  productId: null,
+  orderId: null,
+  paymentId: null,
+  files: [],
+  requestNumber: runId,
+  orderNumber: `${runId}-ORDER`,
+  productCode: `${runId}-P`
+};
 const passed = [];
 
 async function request(base, endpoint, method = 'GET', payload, extraHeaders = {}) {
@@ -98,35 +108,64 @@ async function makePdf() {
 
 async function cleanup() {
   const failures = [];
-  for (const [id, table] of [[created.orderId, 'make_orders'], [created.productId, 'make_products'], [created.requestId, 'make_costing_requests']]) {
-    if (!id) continue;
-    try { await db(table, 'DELETE', undefined, `id=eq.${encodeURIComponent(id)}`); }
-    catch (error) { failures.push(`${table}: ${error.message}`); }
+  const deleteAndVerify = async (table, query) => {
     try {
-      const remaining = await db(table, 'GET', undefined, `id=eq.${encodeURIComponent(id)}&select=id`);
-      if (remaining?.length) failures.push(`${table} test record remains after deletion`);
-    } catch (error) { failures.push(`${table} deletion verification: ${error.message}`); }
-  }
-  if (created.itemId) {
+      const rows = await db(table, 'GET', undefined, `${query}&select=id`);
+      if (rows?.length) await db(table, 'DELETE', undefined, query);
+      const remaining = await db(table, 'GET', undefined, `${query}&select=id`);
+      if (remaining?.length) failures.push(`${table} test rows remain after deletion`);
+    } catch (error) {
+      failures.push(`${table} cleanup: ${error.message}`);
+    }
+  };
+
+  // Recover a committed insert if the database accepted a POST but the client
+  // lost its response. Stable test keys prevent duplicate retries.
+  if (!created.orderId && created.orderNumber) {
     try {
-      const remaining = await db('make_costing_request_items', 'GET', undefined, `id=eq.${encodeURIComponent(created.itemId)}&select=id`);
-      if (remaining?.length) {
-        await db('make_costing_request_items', 'DELETE', undefined, `id=eq.${encodeURIComponent(created.itemId)}`);
-        const afterDelete = await db('make_costing_request_items', 'GET', undefined, `id=eq.${encodeURIComponent(created.itemId)}&select=id`);
-        if (afterDelete?.length) failures.push('make_costing_request_items test record remains after deletion');
-      }
-    } catch (error) { failures.push(`make_costing_request_items deletion verification: ${error.message}`); }
+      const rows = await db('make_orders', 'GET', undefined, `order_number=eq.${encodeURIComponent(created.orderNumber)}&select=id&limit=1`);
+      created.orderId = rows?.[0]?.id || null;
+    } catch (error) { failures.push(`make_orders recovery: ${error.message}`); }
   }
-  if (created.paymentId) {
+  if (created.orderId) {
+    const orderQuery = `order_id=eq.${encodeURIComponent(created.orderId)}`;
+    // Order history and item rows reference the order header; delete them first.
+    await deleteAndVerify('make_order_updates', orderQuery);
+    await deleteAndVerify('make_order_items', orderQuery);
+    await deleteAndVerify('make_order_payments', orderQuery);
+    await deleteAndVerify('make_orders', `id=eq.${encodeURIComponent(created.orderId)}`);
+  }
+
+  if (!created.requestId && created.requestNumber) {
     try {
-      const remaining = await db('make_order_payments', 'GET', undefined, `id=eq.${encodeURIComponent(created.paymentId)}&select=id`);
-      if (remaining?.length) {
-        await db('make_order_payments', 'DELETE', undefined, `id=eq.${encodeURIComponent(created.paymentId)}`);
-        const afterDelete = await db('make_order_payments', 'GET', undefined, `id=eq.${encodeURIComponent(created.paymentId)}&select=id`);
-        if (afterDelete?.length) failures.push('make_order_payments test record remains after deletion');
-      }
-    } catch (error) { failures.push(`make_order_payments deletion verification: ${error.message}`); }
+      const rows = await db('make_costing_requests', 'GET', undefined, `request_number=eq.${encodeURIComponent(created.requestNumber)}&select=id&limit=1`);
+      created.requestId = rows?.[0]?.id || null;
+    } catch (error) { failures.push(`make_costing_requests recovery: ${error.message}`); }
   }
+  if (!created.itemId && created.requestId) {
+    try {
+      const rows = await db('make_costing_request_items', 'GET', undefined, `request_id=eq.${encodeURIComponent(created.requestId)}&item_name=eq.${encodeURIComponent('Integration verification furniture item')}&select=id&limit=1`);
+      created.itemId = rows?.[0]?.id || null;
+    } catch (error) { failures.push(`make_costing_request_items recovery: ${error.message}`); }
+  }
+  if (!created.productId && created.productCode) {
+    try {
+      const rows = await db('make_products', 'GET', undefined, `product_code=eq.${encodeURIComponent(created.productCode)}&select=id&limit=1`);
+      created.productId = rows?.[0]?.id || null;
+    } catch (error) { failures.push(`make_products recovery: ${error.message}`); }
+  }
+
+  // Product and request-item rows reference each other, so unlink the
+  // test-only relation before deleting either side of the FK cycle.
+  if (created.itemId && created.productId) {
+    try { await db('make_costing_request_items', 'PATCH', { product_id: null }, `id=eq.${encodeURIComponent(created.itemId)}`); }
+    catch (error) { failures.push(`make_costing_request_items unlink: ${error.message}`); }
+    try { await db('make_products', 'PATCH', { requestion_item_id: null }, `id=eq.${encodeURIComponent(created.productId)}`); }
+    catch (error) { failures.push(`make_products unlink: ${error.message}`); }
+  }
+  if (created.productId) await deleteAndVerify('make_products', `id=eq.${encodeURIComponent(created.productId)}`);
+  if (created.itemId) await deleteAndVerify('make_costing_request_items', `id=eq.${encodeURIComponent(created.itemId)}`);
+  if (created.requestId) await deleteAndVerify('make_costing_requests', `id=eq.${encodeURIComponent(created.requestId)}`);
   for (const filePath of created.files) {
     try {
       const response = await fetch(`${storageUrl}/delete`, {
@@ -155,7 +194,7 @@ async function main() {
   await check(imageUrl.includes('/files/') && pdfUrl.includes('/files/'), 'image and PDF upload to protected NAS storage');
 
   const requestRows = await db('make_costing_requests', 'POST', {
-    request_number: runId,
+    request_number: created.requestNumber,
     requester_name: 'LE-SOFT automated integration verification',
     customer_name: 'TEST ONLY — automatic cleanup',
     customer_phone: '0000000000',
@@ -179,7 +218,7 @@ async function main() {
 
   const priced = await db('make_costing_request_items', 'PATCH', {
     product_name: 'Integration Verification Sample Table',
-    product_code: `${runId}-P`,
+    product_code: created.productCode,
     cost_price: 800,
     sale_price: 1200,
     product_image: imageUrl,
@@ -191,7 +230,7 @@ async function main() {
   await check(priced?.length === 1 && Number(priced[0].sale_price) === 1200, 'designer pricing and product drawings save');
 
   const productRows = await db('make_products', 'POST', {
-    product_code: `${runId}-P`,
+    product_code: created.productCode,
     product_name: 'Integration Verification Sample Table',
     description: `Created from ${runId}`,
     main_image: imageUrl,
@@ -209,6 +248,7 @@ async function main() {
   await db('make_costing_requests', 'PATCH', { status: 'priced' }, `id=eq.${created.requestId}`);
 
   const orders = await db('make_orders', 'POST', {
+    order_number: created.orderNumber,
     furniture_name: 'Integration Verification Sample Table',
     description: `Temporary end-to-end order for ${runId}`,
     quantity: 2,

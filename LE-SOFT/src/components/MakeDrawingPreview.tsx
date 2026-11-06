@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Expand, FileText, Loader2, Maximize2, X } from 'lucide-react';
-import { mountMakeDxfViewer, type MakeDxfViewerInstance } from './MakeCadViewer';
+import type { MakeDxfViewerInstance } from './MakeCadViewer';
 import { resolveImageSrc } from '../utils/imageSrc';
 
 type Props = { url?: string | null; label: string; compact?: boolean };
@@ -24,7 +24,7 @@ export const MakeDrawingPreview: React.FC<Props> = ({ url, label, compact = fals
     let active = true;
     setLoading(true);
     setError('');
-    void mountMakeDxfViewer(hostRef.current, url).then(instance => {
+    void import('./MakeCadViewer').then(({ mountMakeDxfViewer }) => mountMakeDxfViewer(hostRef.current!, url)).then(instance => {
       if (!active) instance.destroy();
       else viewerRef.current = instance;
     }).catch((e: any) => setError(e?.message || 'This DXF drawing could not be displayed.')).finally(() => {

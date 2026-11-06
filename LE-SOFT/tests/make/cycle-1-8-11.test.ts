@@ -89,6 +89,26 @@ describe('LE-SOFT 1.8.11 Cycle — Engineering Verification Suite', () => {
             expect(canEditCostPrice()).toBe(true);
         });
 
+        it('lets user-group pricing flags revoke default designer price editing', () => {
+            setUser('furniture_designer', { set_make_cost_price: false, set_make_sale_price: false });
+            const permissions = getUserPricingPermissions();
+            expect(permissions.canEditCostPrice).toBe(false);
+            expect(permissions.canEditSalePrice).toBe(false);
+
+            setUser('furniture_designer', { set_make_cost_price: false, set_make_sale_price: true });
+            const partial = getUserPricingPermissions();
+            expect(partial.canEditCostPrice).toBe(false);
+            expect(partial.canEditSalePrice).toBe(true);
+        });
+
+        it('does not let explicit group flags grant protected price editing to sales or factory roles', () => {
+            for (const role of ['salesperson', 'salesman', 'factory_manager', 'factory manager']) {
+                setUser(role, { set_make_cost_price: true, set_make_sale_price: true });
+                expect(canEditCostPrice()).toBe(false);
+                expect(canEditSalePrice()).toBe(false);
+            }
+        });
+
         it('strictly denies factory_manager from catalog editing and product creation', () => {
             setUser('factory_manager');
             expect(canManageMakeCatalog()).toBe(false);

@@ -63,6 +63,8 @@ const isAllowedReferenceExtension = (extension: string) => !!extension && !BLOCK
 const MAX_CAD_FILE_SIZE = 50 * 1024 * 1024;    // 50 MB
 const MAX_PHOTO_FILE_SIZE = 15 * 1024 * 1024;  // 15 MB
 const MAX_INVOICE_FILE_SIZE = 15 * 1024 * 1024; // 15 MB
+let sharpModule: any = null;
+try { sharpModule = require('sharp'); } catch { /* Image optimization is optional; original files remain supported. */ }
 
 export class MakeCadService {
     /** Permanently stamps product-drawing PDFs with a subtle Leading Edge mark. */
@@ -296,7 +298,7 @@ export class MakeCadService {
         }
 
         const selectedPath = result.filePaths[0];
-        return this.validateLocalFile(selectedPath, type);
+        return await this.validateLocalFile(selectedPath, type);
     }
 
     /**
@@ -340,12 +342,14 @@ export class MakeCadService {
     /**
      * Validates an approved local file by reading its buffer and checking limits.
      */
-    public static validateLocalFile(filePath: string, type: 'cad' | 'photo' | 'invoice_attachment'): FileValidationResult | { canceled: true; error?: string } {
-        if (!fs.existsSync(filePath)) {
+    public static async validateLocalFile(filePath: string, type: 'cad' | 'photo' | 'invoice_attachment'): Promise<FileValidationResult | { canceled: true; error?: string }> {
+        let stats: fs.Stats;
+        try {
+            stats = await fs.promises.stat(filePath);
+        } catch {
             return { canceled: true, error: 'Selected file does not exist on disk.' };
         }
 
-        const stats = fs.statSync(filePath);
         const maxSize = (type === 'photo' || type === 'invoice_attachment') ? MAX_INVOICE_FILE_SIZE : MAX_CAD_FILE_SIZE;
 
         if (stats.size > maxSize) {
@@ -361,7 +365,12 @@ export class MakeCadService {
             return { canceled: true, error: `File extension ".${ext}" is not supported.` };
         }
 
-        const buffer = fs.readFileSync(filePath);
+        let buffer: Buffer;
+        try {
+            buffer = await fs.promises.readFile(filePath);
+        } catch (error: any) {
+            return { canceled: true, error: error?.message || 'Selected file could not be read.' };
+        }
         const magicCheck = this.validateBufferMagicBytes(buffer, ext);
 
         if (!magicCheck.isValid) {
@@ -428,6 +437,28 @@ export class MakeCadService {
         subfolder: string,
         meta?: { entityType?: string; entityId?: string | number; fieldName?: string }
     ): Promise<MakeUploadResult> {
+        // Large reference photos waste network time and copy memory through IPC.
+        // Convert only large raster images to a visually high quality WebP, with
+        // EXIF orientation applied and a 2560px bound. CAD, PDF, and documents
+        // always keep their original bytes and file type.
+        if (sharpModule && mimeType.toLowerCase().startsWith('image/') && buffer.length > 1024 * 1024 &&
+            !/\.(gif|svg|tif|tiff)$/i.test(fileName)) {
+            try {
+                const optimized = await sharpModule(buffer, { failOnError: false, limitInputPixels: 80_000_000 })
+                    .rotate()
+                    .resize({ width: 2560, height: 2560, fit: 'inside', withoutEnlargement: true })
+                    .webp({ quality: 84, effort: 4 })
+                    .toBuffer();
+                if (optimized.length < buffer.length * 0.95) {
+                    buffer = optimized;
+                    fileName = `${path.basename(fileName, path.extname(fileName))}.webp`;
+                    mimeType = 'image/webp';
+                }
+            } catch (optimizationError: any) {
+                console.warn('[MakeCadService] Photo optimization skipped; uploading original:', optimizationError?.message || optimizationError);
+            }
+        }
+
         // 1. Resilient staging & durable dispatch
         try {
             const durableUpload = DurableUploadService.getInstance();
@@ -586,7 +617,7 @@ export class MakeCadService {
         try {
             const storageBucket = supabase.storage.from('make-order-files');
             if (typeof storageBucket.createSignedUrl === 'function') {
-                const { data: signedData } = await storageBucket.createSignedUrl(storagePath, 3600);
+                const { data: signedData } = await storageBucket.createSignedUrl(storagePath, 900);
                 signedUrl = signedData?.signedUrl;
             }
         } catch {}

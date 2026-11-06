@@ -1,6 +1,48 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
+type AppActivity = { pendingCount: number; label: string; startedAt: number | null };
+const appActivityListeners = new Set<(activity: AppActivity) => void>();
+const pendingInvokes = new Map<number, { channel: string; startedAt: number }>();
+let nextInvokeId = 0;
+const describeActivity = (channel: string) => {
+    if (/upload|attach|file/i.test(channel)) return 'Uploading or saving files…';
+    if (/^(get|load|list|search|fetch|check|make-get|make-search|make-load)/i.test(channel)) return 'Loading data…';
+    if (/^(create|save|update|delete|approve|alter|make-create|make-save|make-update|make-delete|make-approve)/i.test(channel)) return 'Saving changes…';
+    return 'Working in the background…';
+};
+const publishAppActivity = () => {
+    const pending = [...pendingInvokes.values()];
+    const activity: AppActivity = {
+        pendingCount: pending.length,
+        label: pending.length ? describeActivity(pending[pending.length - 1].channel) : '',
+        startedAt: pending.length ? Math.min(...pending.map(item => item.startedAt)) : null
+    };
+    for (const listener of appActivityListeners) {
+        try { listener(activity); } catch { /* UI subscribers are isolated from IPC */ }
+    }
+};
+const invokeIpc = ipcRenderer.invoke.bind(ipcRenderer);
+(ipcRenderer as any).invoke = (channel: string, ...args: any[]) => {
+    const id = ++nextInvokeId;
+    pendingInvokes.set(id, { channel: String(channel), startedAt: Date.now() });
+    publishAppActivity();
+    return invokeIpc(channel, ...args).finally(() => {
+        pendingInvokes.delete(id);
+        publishAppActivity();
+    });
+};
+
 contextBridge.exposeInMainWorld('electron', {
+    onAppActivity: (callback: (activity: AppActivity) => void) => {
+        appActivityListeners.add(callback);
+        const current = [...pendingInvokes.values()];
+        callback({
+            pendingCount: current.length,
+            label: current.length ? describeActivity(current[current.length - 1].channel) : '',
+            startedAt: current.length ? Math.min(...current.map(item => item.startedAt)) : null
+        });
+        return () => appActivityListeners.delete(callback);
+    },
     // Groups
     getGroups: () => ipcRenderer.invoke('get-groups'),
     createGroup: (group: any) => ipcRenderer.invoke('create-group', group),
@@ -235,6 +277,7 @@ contextBridge.exposeInMainWorld('electron', {
     downloadUpdate: () => ipcRenderer.invoke('download-update'),
     installUpdate: () => ipcRenderer.invoke('install-update'),
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+    getRuntimeEnvironment: () => ipcRenderer.invoke('get-runtime-environment'),
     onUpdateStatus: (callback: (data: any) => void) => {
         ipcRenderer.on('update-status', (_event, data) => callback(data));
         return () => { ipcRenderer.removeAllListeners('update-status'); };
@@ -253,6 +296,7 @@ contextBridge.exposeInMainWorld('electron', {
 
     // Database Health
     pingSupabase: () => ipcRenderer.invoke('ping-supabase'),
+    checkWebsiteStatus: () => ipcRenderer.invoke('check-website-status'),
 
     // ─── EMAIL ───
     emailGetInbox: (userId: number) => ipcRenderer.invoke('email-get-inbox', userId),
@@ -345,6 +389,7 @@ contextBridge.exposeInMainWorld('electron', {
     makeGetCostingRequests: () => ipcRenderer.invoke('make-get-costing-requests'),
     makeUploadCostingRequestFile: (data: { requestId: number }) => ipcRenderer.invoke('make-upload-costing-request-file', data),
     makeUploadCostingRequestItemFile: (data: { requestId: number; itemId: number }) => ipcRenderer.invoke('make-upload-costing-request-item-file', data),
+    makeRemoveCostingRequestAttachment: (data: { requestId: number; itemId?: number; fileRef: string; fieldName?: string }) => ipcRenderer.invoke('make-remove-costing-request-attachment', data),
     makePickCostingProductAsset: (data: { kind: 'image' | 'blueprint' | 'product_drawing'; requestId: number; itemId: number }) => ipcRenderer.invoke('make-pick-costing-product-asset', data),
     makeCompleteCostingRequestItem: (data: any) => ipcRenderer.invoke('make-complete-costing-request-item', data),
     makeDeleteCostingRequest: (data: { requestId: number }) => ipcRenderer.invoke('make-delete-costing-request', data),

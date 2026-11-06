@@ -69,6 +69,8 @@ export interface FallbackFreshnessInfo {
 
 export interface DatabaseStatus {
     activeTarget: DatabaseTarget;
+    /** Privileged server-side client required for RLS-protected cloud fallback/mirroring. */
+    supabaseAdminConfigured: boolean;
     circuitState: CircuitBreakerState;
     connectionTier: ConnectionTier;
     activeNasUrl: string | null;
@@ -116,6 +118,7 @@ export class DatabaseFailoverEngine {
     private nasClient: SupabaseClient | null = null;
     private supabaseClient: SupabaseClient | null = null;
     private supabaseAdmin: SupabaseClient | null = null;
+    private makeGateway: SupabaseClient | null = null;
     private onRecreateNasClient?: (url: string) => void;
 
     private circuitState: CircuitBreakerState = 'healthy';
@@ -146,6 +149,8 @@ export class DatabaseFailoverEngine {
     private healthProbeTimer: ReturnType<typeof setInterval> | null = null;
     private retentionTimer: ReturnType<typeof setInterval> | null = null;
     private mirrorRetryTimer: ReturnType<typeof setInterval> | null = null;
+    /** Keep NAS-to-cloud mirrors in the same order as committed primary writes. */
+    private mirrorWriteQueue: Promise<void> = Promise.resolve();
 
     private isProbing = false;
     private isReconciling = false;
@@ -243,29 +248,59 @@ export class DatabaseFailoverEngine {
         nas: SupabaseClient | null;
         supabase: SupabaseClient | null;
         supabaseAdmin: SupabaseClient | null;
+        makeGateway?: SupabaseClient | null;
         onRecreateNasClient?: (url: string) => void;
     }): void {
         this.nasClient = clients.nas;
         this.supabaseClient = clients.supabase;
         this.supabaseAdmin = clients.supabaseAdmin;
+        this.makeGateway = clients.makeGateway || null;
         if (clients.onRecreateNasClient) {
             this.onRecreateNasClient = clients.onRecreateNasClient;
         }
     }
 
     public getActiveClient(): SupabaseClient {
-        // Architecture invariant: Supabase is the primary write target and source of truth.
-        // The NAS is a pull/replication destination, not the first-write authority.
-        if (this.supabaseClient) {
-            return this.supabaseClient;
-        }
-        if (this.supabaseAdmin) {
-            return this.supabaseAdmin;
-        }
-        if (this.nasClient) {
-            return this.nasClient;
-        }
+        // Keep direct queries on the same target selected by the health-checked
+        // failover state. The documented architecture is NAS-primary with
+        // Supabase as fallback; returning Supabase unconditionally caused direct
+        // CRUD calls to split from executeRead/executeWrite and the WordPress
+        // portal, which use NAS while it is healthy.
+        if (this.activeTarget === 'nas' && this.nasClient) return this.nasClient;
+        if (this.activeTarget === 'supabase' && this.supabaseClient) return this.supabaseClient;
+
+        // A missing client should not silently escalate a normal app query to
+        // the service-role client, which bypasses RLS. Use only the public
+        // authenticated clients as a last-resort availability fallback.
+        if (this.nasClient) return this.nasClient;
+        if (this.supabaseClient) return this.supabaseClient;
         throw new Error('No database client available.');
+    }
+
+    /**
+     * Returns the active server-side query client. In the main process only,
+     * cloud fallback may use the configured privileged client so the custom
+     * LE-SOFT session model can pass Supabase RLS without exposing the key to
+     * renderer code. Authentication APIs continue to use the public client.
+     */
+    public getActiveQueryClient(table?: string): SupabaseClient {
+        if (this.activeTarget === 'nas' && this.nasClient) return this.nasClient;
+        if (this.activeTarget === 'supabase' && (this.supabaseAdmin || this.supabaseClient)) {
+            // MAKE and staff directory operations must use the server-side
+            // authorization gateway. It keeps the service key out of the client.
+            if (table?.startsWith('make_') || table === 'users' || table === 'user_groups') {
+                if (!this.makeGateway) throw this.makeCloudBackendUnavailableError();
+                return this.makeGateway;
+            }
+            return this.supabaseClient || this.supabaseAdmin!;
+        }
+        return this.getActiveClient();
+    }
+
+    private makeCloudBackendUnavailableError(): Error {
+        return new Error(
+            'Supabase is enforcing server-only access for MAKE data, but no trusted cloud MAKE backend is configured. Restore NAS access or configure the approved server-side integration.'
+        );
     }
 
     /**
@@ -339,6 +374,7 @@ export class DatabaseFailoverEngine {
 
         return {
             activeTarget: this.activeTarget,
+            supabaseAdminConfigured: Boolean(this.supabaseAdmin),
             circuitState: this.circuitState,
             connectionTier: this.connectionTier,
             activeNasUrl: this.activeNasUrl,
@@ -625,19 +661,25 @@ export class DatabaseFailoverEngine {
         this.healthProbeTimer = setInterval(() => {
             this.checkNasConnectivity(getCandidates()).catch(() => {});
         }, 10000);
-        this.healthProbeTimer.unref?.();
+        if (typeof (this.healthProbeTimer as any)?.unref === 'function') {
+            (this.healthProbeTimer as any).unref();
+        }
 
         // Process durable mirror retries every 20 seconds
         this.mirrorRetryTimer = setInterval(() => {
             this.processPendingMirrorRetries().catch(() => {});
         }, 20000);
-        this.mirrorRetryTimer.unref?.();
+        if (typeof (this.mirrorRetryTimer as any)?.unref === 'function') {
+            (this.mirrorRetryTimer as any).unref();
+        }
 
         // Run Supabase ~1 GB retention maintenance once every 6 hours
         this.retentionTimer = setInterval(() => {
             this.maintainSupabaseRetention().catch(() => {});
         }, 6 * 3600 * 1000);
-        this.retentionTimer.unref?.();
+        if (typeof (this.retentionTimer as any)?.unref === 'function') {
+            (this.retentionTimer as any).unref();
+        }
 
         console.log('[DB:FAILOVER] Background health monitor & durability timers started.');
     }
@@ -788,7 +830,8 @@ export class DatabaseFailoverEngine {
      */
     public async executeRead<T>(
         queryFn: (client: SupabaseClient) => Promise<{ data: T | null; error: any }>,
-        queryDesc = 'read'
+        queryDesc = 'read',
+        options: { useServiceRoleForCloudFallback?: boolean } = {}
     ): Promise<{ data: T | null; error: any; databaseUsed: DatabaseTarget }> {
         this.metrics.totalQueries++;
         const t0 = Date.now();
@@ -833,13 +876,20 @@ export class DatabaseFailoverEngine {
             return { data: null, error: new Error('Supabase fallback client is not configured'), databaseUsed: 'supabase' };
         }
 
+        if (options.useServiceRoleForCloudFallback && !this.makeGateway) {
+            return { data: null, error: this.makeCloudBackendUnavailableError(), databaseUsed: 'supabase' };
+        }
+
         this.metrics.supabaseQueries++;
         this.metrics.failoverQueries++;
         const remainingCooldown = Math.max(0, this.cooldownUntil - Date.now());
         console.warn(`[DB:FAILOVER] Routing ${queryDesc} to Supabase Cloud fallback (cooldown remaining: ${remainingCooldown}ms).`);
 
         try {
-            const res = await queryFn(this.supabaseClient);
+            const fallbackClient = options.useServiceRoleForCloudFallback
+                ? this.makeGateway!
+                : this.supabaseClient;
+            const res = await queryFn(fallbackClient);
             const duration = Date.now() - t0;
             this.metrics.lastQueryDurationMs = duration;
             return { data: res.data, error: res.error, databaseUsed: 'supabase' };
@@ -917,17 +967,21 @@ export class DatabaseFailoverEngine {
                 this.recordNasSuccess(duration);
 
                 // Asynchronously mirror write to Supabase Cloud with durable retry protection
-                const cloudClient = this.supabaseAdmin || this.supabaseClient;
-                this.mirrorWriteToCloud(cloudClient as any, metadata, res.data || metadata.data).catch(e => {
-                    console.warn(`[DB:SYNC] Async cloud mirror failed for ${metadata.table}, saving to mirror retry journal:`, e.message);
+                const mirrorData = this.mergeMirrorWriteData(metadata, res.data);
+                const mirrorClient = metadata.table.startsWith('make_') ? this.makeGateway : this.supabaseAdmin;
+                if (!mirrorClient) {
+                    const error = new Error('Supabase cloud mirroring is pending: configure the encrypted Supabase Service Role/Secret key in Settings.');
                     this.journalMirrorRetry({
                         table: metadata.table,
                         operation: metadata.operation,
                         primaryKey: metadata.primaryKey,
-                        data: res.data || metadata.data,
-                        filter: metadata.filter
+                        data: mirrorData,
+                        filter: metadata.filter,
+                        error: error.message
                     });
-                });
+                } else {
+                    this.enqueueMirrorWrite(mirrorClient, metadata, mirrorData);
+                }
 
                 return { data: res.data, error: null, databaseUsed: 'nas' };
             }
@@ -959,12 +1013,18 @@ export class DatabaseFailoverEngine {
             return { data: null, error: new Error('Supabase fallback client is not configured'), databaseUsed: 'supabase' };
         }
 
+        if (metadata.table.startsWith('make_') && !this.makeGateway) {
+            return { data: null, error: this.makeCloudBackendUnavailableError(), databaseUsed: 'supabase' };
+        }
+
         this.metrics.supabaseQueries++;
         this.metrics.failoverQueries++;
         console.warn(`[DB:FAILOVER] Executing write ${writeDesc} on Supabase Cloud fallback and journaling for reconciliation.`);
 
         try {
-            const targetClient = this.supabaseAdmin || this.supabaseClient;
+            const targetClient = metadata.table.startsWith('make_')
+                ? this.makeGateway!
+                : this.supabaseClient;
             const res = await writeFn(targetClient);
             const duration = Date.now() - t0;
             this.metrics.lastQueryDurationMs = duration;
@@ -983,6 +1043,98 @@ export class DatabaseFailoverEngine {
             return { data: res.data, error: res.error, databaseUsed: 'supabase' };
         } catch (err: any) {
             return { data: null, error: err, databaseUsed: 'supabase' };
+        }
+    }
+
+    private mergeMirrorWriteData(meta: any, returnedData: any): any {
+        const source = meta?.data;
+        if (Array.isArray(source)) {
+            const returned = Array.isArray(returnedData) ? returnedData : [];
+            return source.map((row, index) => ({ ...(row || {}), ...(returned[index] || {}) }));
+        }
+        if (Array.isArray(returnedData)) {
+            return returnedData.map((row: any) => ({
+                ...(source && typeof source === 'object' ? source : {}),
+                ...(row && typeof row === 'object' ? row : {})
+            }));
+        }
+        if (source && typeof source === 'object') {
+            const merged = { ...source, ...(returnedData && typeof returnedData === 'object' ? returnedData : {}) };
+            if (meta?.primaryKey && (merged[meta.primaryKey.name] === undefined || merged[meta.primaryKey.name] === null)) {
+                merged[meta.primaryKey.name] = meta.primaryKey.value;
+            }
+            return merged;
+        }
+        if (Array.isArray(returnedData)) return returnedData;
+        if (returnedData && typeof returnedData === 'object') return returnedData;
+        return returnedData ?? source;
+    }
+
+    private enqueueMirrorWrite(client: SupabaseClient, meta: any, savedData: any): void {
+        this.mirrorWriteQueue = this.mirrorWriteQueue
+            .then(() => this.mirrorWriteToCloud(client, meta, savedData))
+            .catch(e => {
+                console.warn(`[DB:SYNC] Async cloud mirror failed for ${meta.table}, saving to mirror retry journal:`, e?.message || e);
+                this.journalMirrorRetry({
+                    table: meta.table,
+                    operation: meta.operation,
+                    primaryKey: meta.primaryKey,
+                    data: savedData,
+                    filter: meta.filter
+                });
+            });
+    }
+
+    private async assertMirrorIdentity(client: SupabaseClient, table: string, row: any): Promise<void> {
+        const identityColumnsByTable: Record<string, string[]> = {
+            make_orders: ['order_number'],
+            make_products: ['product_code'],
+            make_costing_requests: ['request_number'],
+            make_product_categories: ['code', 'name'],
+            make_product_sizes: ['product_id', 'spec_id', 'size_label', 'length', 'width', 'height', 'diameter', 'unit'],
+            make_product_colors: ['product_id', 'spec_id', 'color_name', 'color_code'],
+            make_product_size_links: ['product_id', 'size_id'],
+            make_product_color_links: ['product_id', 'color_id'],
+            make_product_category_links: ['product_id', 'category_id'],
+            make_order_items: ['order_id', 'product_name', 'created_at'],
+            make_order_payments: ['order_id', 'amount', 'reference', 'created_at'],
+            make_costing_request_items: ['request_id', 'item_name', 'created_at'],
+            make_order_updates: ['order_id', 'status', 'created_at']
+        };
+        const identityColumns = (identityColumnsByTable[table] || []).filter(column => row?.[column] !== undefined && row?.[column] !== null);
+        if (identityColumns.length === 0 || row?.id === undefined || row?.id === null) return;
+
+        const tableClient = (client as any).from(table);
+        if (!tableClient || typeof tableClient.select !== 'function') return;
+        const selected = tableClient.select(['id', ...identityColumns].join(','));
+        if (!selected || typeof selected.eq !== 'function') return;
+        const filtered = selected.eq('id', row.id);
+        if (!filtered || typeof filtered.maybeSingle !== 'function') return;
+        const query = filtered.maybeSingle();
+        if (!query || typeof query.then !== 'function') return;
+        const { data, error } = await query;
+        if (error) throw error;
+        const differences = identityColumns.filter(column =>
+            data?.[column] !== undefined && data?.[column] !== null && String(data[column]) !== String(row[column])
+        );
+        if (data && differences.length > 0) {
+            throw new Error(`Mirror identity conflict on ${table}.id=${row.id}: refusing to overwrite a different ${differences.join(', ')} identity.`);
+        }
+
+        if (!data && typeof tableClient.select === 'function' && identityColumns.length > 0) {
+            let naturalQuery = tableClient.select('id');
+            for (const column of identityColumns) {
+                if (typeof naturalQuery?.eq !== 'function') break;
+                naturalQuery = naturalQuery.eq(column, row[column]);
+            }
+            if (typeof naturalQuery?.limit === 'function') naturalQuery = naturalQuery.limit(1);
+            if (typeof naturalQuery?.maybeSingle === 'function') {
+                const naturalResult = await naturalQuery.maybeSingle();
+                if (naturalResult.error) throw naturalResult.error;
+                if (naturalResult.data && String(naturalResult.data.id) !== String(row.id)) {
+                    throw new Error(`Mirror identity conflict on ${table}: this record already exists under a different ID; refusing to create a duplicate.`);
+                }
+            }
         }
     }
 
@@ -1006,7 +1158,20 @@ export class DatabaseFailoverEngine {
             if (typeof tableClient.upsert !== 'function') {
                 throw new Error(`Table client for "${table}" does not support upsert.`);
             }
-            const { error } = await tableClient.upsert(savedData);
+            const rows = Array.isArray(savedData) ? savedData : [savedData];
+            const mirrorRows = rows.map((row: any) => {
+                const copy = row && typeof row === 'object' ? { ...row } : row;
+                if (copy && meta.primaryKey && (copy[meta.primaryKey.name] === undefined || copy[meta.primaryKey.name] === null)) {
+                    copy[meta.primaryKey.name] = meta.primaryKey.value;
+                }
+                return copy;
+            });
+            if (operation === 'insert' || operation === 'upsert') {
+                for (const row of mirrorRows) {
+                    await this.assertMirrorIdentity(client, table, row);
+                }
+            }
+            const { error } = await tableClient.upsert(Array.isArray(savedData) ? mirrorRows : mirrorRows[0]);
             if (error) throw error;
         } else if (operation === 'delete') {
             if (typeof tableClient.delete !== 'function') {
@@ -1031,6 +1196,7 @@ export class DatabaseFailoverEngine {
         this.freshnessData.lastSuccessfulMirrorTime = Date.now();
         this.persistFreshness();
     }
+
 
     // Atomically replace JSON journals: the previous durable file stays intact
     // until the fully-written and fsynced replacement is ready to rename.

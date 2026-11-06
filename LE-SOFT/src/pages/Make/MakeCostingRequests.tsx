@@ -11,6 +11,48 @@ type CostingRequest = { id: number; request_number: string; requester_name: stri
 type RequestDraftItem = { item_name: string; quantity: number; remarks: string; files: File[] };
 type GlobalAttribute = { id: number | string; name?: string; spec_name?: string; size_label?: string; color_name?: string; is_active?: boolean };
 type GlobalAttributes = { categories: GlobalAttribute[]; specs: GlobalAttribute[]; sizes: GlobalAttribute[]; colors: GlobalAttribute[] };
+type SavedRequestionDraft = { id: string; customerName: string; customerPhone: string; remarks: string; requestFiles: File[]; items: RequestDraftItem[]; savedAt: number };
+
+const openRequestionDraftStore = () => new Promise<IDBDatabase>((resolve, reject) => {
+  const request = indexedDB.open('lesoft-make-requestion-drafts', 1);
+  request.onupgradeneeded = () => request.result.createObjectStore('drafts', { keyPath: 'id' });
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error || new Error('Could not open local requestion drafts.'));
+});
+
+const saveRequestionDraft = async (draft: SavedRequestionDraft) => {
+  const db = await openRequestionDraftStore();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('drafts', 'readwrite');
+    tx.objectStore('drafts').put(draft);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Could not save requestion draft.'));
+    tx.onabort = () => reject(tx.error || new Error('Requestion draft save was cancelled.'));
+  });
+  db.close();
+};
+
+const readRequestionDraft = async () => {
+  const db = await openRequestionDraftStore();
+  const draft = await new Promise<SavedRequestionDraft | undefined>((resolve, reject) => {
+    const request = db.transaction('drafts', 'readonly').objectStore('drafts').get('active');
+    request.onsuccess = () => resolve(request.result as SavedRequestionDraft | undefined);
+    request.onerror = () => reject(request.error || new Error('Could not read the saved requestion draft.'));
+  });
+  db.close();
+  return draft;
+};
+
+const clearRequestionDraft = async () => {
+  const db = await openRequestionDraftStore();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('drafts', 'readwrite');
+    tx.objectStore('drafts').delete('active');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Could not delete requestion draft.'));
+  });
+  db.close();
+};
 
 const MakeCostingRequests: React.FC = () => {
   const navigate = useNavigate();
@@ -19,6 +61,8 @@ const MakeCostingRequests: React.FC = () => {
   const [requests, setRequests] = useState<CostingRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [savedDraftAvailable, setSavedDraftAvailable] = useState(false);
   const [error, setError] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -77,6 +121,10 @@ const MakeCostingRequests: React.FC = () => {
 
   useEffect(() => { void loadRequests(); void loadGlobalAttributes(); }, [loadRequests, loadGlobalAttributes]);
 
+  useEffect(() => {
+    void readRequestionDraft().then(draft => setSavedDraftAvailable(!!draft)).catch(() => setSavedDraftAvailable(false));
+  }, []);
+
   useEffect(() => window.electron.onMakeUploadProgress?.(progress => {
     if (progress.operationId !== activeUploadOperationId) return;
     setUploadProgress(progress);
@@ -98,11 +146,40 @@ const MakeCostingRequests: React.FC = () => {
       const result = await window.electron.makeCreateCostingRequest?.({ uploadOperationId, customer_name: customerName, customer_phone: customerPhone, remarks, request_files: await serializeFiles(requestFiles), items: await Promise.all(validItems.map(async item => ({ ...item, files: await serializeFiles(item.files) }))) });
       if (!result?.success) throw new Error(result?.error || 'Request could not be submitted.');
       setCustomerName(''); setCustomerPhone(''); setRemarks(''); setRequestFiles([]); setItems([{ item_name: '', quantity: 1, remarks: '', files: [] }]);
+      try { await clearRequestionDraft(); } catch (draftError) { console.warn('Submitted request, but the local draft could not be cleared:', draftError); }
+      setSavedDraftAvailable(false);
       await loadRequests();
       if (result.warning) setError(`Request ${result.request?.request_number || ''} was submitted, but one or more files need to be attached again: ${result.warning}`);
       else alert(`Costing request ${result.request?.request_number || ''} submitted.`);
     } catch (e: any) { setError(e?.message || 'Failed to submit request.'); }
     finally { setSubmitting(false); window.setTimeout(() => setUploadProgress(null), 5000); }
+  };
+
+  const saveDraft = async () => {
+    setSavingDraft(true); setError('');
+    try {
+      await saveRequestionDraft({ id: 'active', customerName, customerPhone, remarks, requestFiles, items, savedAt: Date.now() });
+      setSavedDraftAvailable(true);
+    } catch (e: any) { setError(e?.message || 'Could not save the local requestion draft.'); }
+    finally { setSavingDraft(false); }
+  };
+
+  const restoreDraft = async () => {
+    setBusy('restore-draft'); setError('');
+    try {
+      const draft = await readRequestionDraft();
+      if (!draft) { setSavedDraftAvailable(false); setError('There is no saved requestion draft.'); return; }
+      setCustomerName(draft.customerName || ''); setCustomerPhone(draft.customerPhone || ''); setRemarks(draft.remarks || '');
+      setRequestFiles(Array.isArray(draft.requestFiles) ? draft.requestFiles : []);
+      setItems(Array.isArray(draft.items) && draft.items.length ? draft.items : [{ item_name: '', quantity: 1, remarks: '', files: [] }]);
+    } catch (e: any) { setError(e?.message || 'Could not restore the local requestion draft.'); }
+    finally { setBusy(null); }
+  };
+
+  const discardDraft = async () => {
+    if (!window.confirm('Delete the saved local requestion draft and its staged file references?')) return;
+    try { await clearRequestionDraft(); setSavedDraftAvailable(false); }
+    catch (e: any) { setError(e?.message || 'Could not delete the saved requestion draft.'); }
   };
 
   const attachItemFile = async (requestId: number, itemId: number) => {
@@ -135,6 +212,23 @@ const MakeCostingRequests: React.FC = () => {
       if (!result?.canceled && !result?.success) throw new Error('File was not saved.');
       if (result?.success) await loadRequests();
     } catch (e: any) { setError(e?.message || 'File upload failed.'); }
+    finally { setBusy(null); }
+  };
+
+  const removeCostingAttachment = async (requestId: number, fileRef: string, itemId?: number, fieldName = 'file_urls') => {
+    const fileName = fileRef.split(/[?#]/)[0].split('/').pop() || 'this file';
+    if (!window.confirm(`Remove ${fileName} from this costing request?`)) return;
+    const key = `remove-file-${itemId || requestId}-${fieldName}`;
+    setBusy(key); setError('');
+    try {
+      const result = await window.electron.makeRemoveCostingRequestAttachment?.({ requestId, itemId, fileRef, fieldName });
+      if (!result?.success) throw new Error(result?.error || 'The attachment could not be removed.');
+      if (itemId && fieldName !== 'file_urls') {
+        const draftField = fieldName === 'product_image' ? 'product_image' : fieldName;
+        setDrafts(prev => ({ ...prev, [itemId]: { ...prev[itemId], [draftField]: '' } }));
+      }
+      await loadRequests();
+    } catch (e: any) { setError(e?.message || 'Could not remove the attachment.'); }
     finally { setBusy(null); }
   };
 
@@ -234,7 +328,7 @@ const MakeCostingRequests: React.FC = () => {
           <div style={{ height: 6, marginTop: 7, borderRadius: 99, overflow: 'hidden', background: 'var(--border-color)' }}><div style={{ height: '100%', width: `${uploadProgress.percent}%`, background: 'var(--accent-color)', transition: 'width .2s ease' }} /></div>
           <div style={{ marginTop: 5, color: 'var(--text-secondary)', fontSize: 11 }}>Progress counts file data saved to the durable upload queue; background replication may continue afterward.</div>
         </div>}
-        <div className="requestion-form-footer"><span>Customer contact fields are optional.</span><button type="submit" disabled={submitting} style={{ ...button, opacity: submitting ? .7 : 1 }}>{submitting ? <Loader2 className="upload-spinner" size={16} /> : <Send size={15} />}{submitting ? 'Submitting and uploading files…' : 'Submit costing request'}</button></div>
+        <div className="requestion-form-footer"><span>Customer contact fields are optional. Drafts and selected files stay on this computer.</span><div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>{savedDraftAvailable && <><button type="button" disabled={submitting || busy === 'restore-draft'} onClick={() => void restoreDraft()} style={{ ...button, background: '#475569' }}>{busy === 'restore-draft' ? <Loader2 size={15} className="upload-spinner" /> : <FileText size={15} />}Restore draft</button><button type="button" onClick={() => void discardDraft()} disabled={submitting} style={{ ...button, background: '#b91c1c' }}><Trash2 size={15} />Delete draft</button></>}<button type="button" disabled={savingDraft || submitting} onClick={() => void saveDraft()} style={{ ...button, background: '#475569', opacity: savingDraft ? .7 : 1 }}>{savingDraft ? <Loader2 size={15} className="upload-spinner" /> : <FileText size={15} />}{savingDraft ? 'Saving draft…' : 'Save draft'}</button><button type="submit" disabled={submitting} style={{ ...button, opacity: submitting ? .7 : 1 }}>{submitting ? <Loader2 className="upload-spinner" size={16} /> : <Send size={15} />}{submitting ? 'Submitting and uploading files…' : 'Submit costing request'}</button></div></div>
       </form>}
 
       <h2 style={{ fontSize: 17, margin: '20px 0 10px' }}>{designer ? 'Requests for costing' : factory ? 'Priced custom products' : 'My costing requests'}</h2>
@@ -244,7 +338,7 @@ const MakeCostingRequests: React.FC = () => {
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}><div><strong>{request.request_number || `RQ-${request.id}`}</strong><span style={{ marginLeft: 9, color: 'var(--text-secondary)', fontSize: 12 }}>{request.status} · {new Date(request.created_at).toLocaleString()}</span><div style={{ marginTop: 4, color: 'var(--text-secondary)', fontSize: 13 }}>Requested by {request.requester_name}{request.customer_name ? ` · Customer ${request.customer_name}` : ''}{request.customer_phone ? ` · ${request.customer_phone}` : ''}</div>{request.remarks && <div style={{ marginTop: 8 }}><b>Request remarks:</b> {request.remarks}</div>}{!designer && !factory && request.items.length > 0 && request.items.every(i => i.status === 'priced') && <button style={{ ...button, marginTop: 9 }} disabled={busy === `order-${request.id}`} onClick={() => void placeOrder(request)}>{busy === `order-${request.id}` ? <Loader2 size={15} className="upload-spinner" /> : <Send size={15} />}Place order for all requestion items</button>}</div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'start' }}>{!factory && <button style={{ ...button, background: '#475569' }} disabled={busy === `request-file-${request.id}`} onClick={() => void attachRequestFile(request.id)}>{busy === `request-file-${request.id}` ? <Loader2 size={15} className="upload-spinner" /> : <Upload size={15} />}Attach request file</button>}{designer && <button style={{ ...button, background: '#b91c1c' }} disabled={busy === `delete-${request.id}`} onClick={() => void deleteRequest(request)}>{busy === `delete-${request.id}` ? <Loader2 size={15} className="upload-spinner" /> : <Trash2 size={15} />}Delete</button>}</div>
         </div>
-        {!!request.file_urls?.length && <div style={{ marginTop: 9, fontSize: 12, color: 'var(--text-secondary)' }}>Attached files: {request.file_urls.map((url, i) => <span key={url + i} style={{ marginRight: 8 }}>{url.split('/').pop()}</span>)}</div>}
+        {!!request.file_urls?.length && <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><strong style={{ fontSize: 12 }}>Request files:</strong>{request.file_urls.map((url, i) => <div key={url + i} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 7px', border: '1px solid var(--border-color)', borderRadius: 8 }}><span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11, color: 'var(--text-secondary)' }}>{url.split(/[?#]/)[0].split('/').pop()}</span><MakeDrawingPreview url={url} label={`Request file ${i + 1}`} compact />{designer && <button type="button" disabled={busy === `remove-file-${request.id}-file_urls`} onClick={() => void removeCostingAttachment(request.id, url)} title="Remove request file" style={{ ...button, padding: '6px 8px', background: '#b91c1c' }}><Trash2 size={13} /></button>}</div>)}</div>}
         <div style={{ marginTop: 12, display: 'grid', gap: 10 }}>{request.items.map(item => {
           const draft = drafts[item.id] || {};
           const priced = item.status === 'priced' || item.status === 'ordered';
@@ -253,7 +347,7 @@ const MakeCostingRequests: React.FC = () => {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}><strong>{item.product_name || item.item_name}</strong><span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>Qty {item.quantity} · {item.status}</span></div>
             {itemCategoryName && <div className="requestion-item-category"><b>Category:</b> {itemCategoryName}</div>}
             {item.remarks && <div style={{ marginTop: 7, fontSize: 13 }}><b>Product remarks:</b> {item.remarks}</div>}
-            {!!item.file_urls?.length && <div style={{ marginTop: 7, fontSize: 12, color: 'var(--text-secondary)' }}>Product reference files: {item.file_urls.map((url, i) => <span key={url + i} style={{ marginRight: 8 }}>{url.split('/').pop()}</span>)}</div>}
+            {!!item.file_urls?.length && <div style={{ marginTop: 9, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><strong style={{ fontSize: 12 }}>Product files:</strong>{item.file_urls.map((url, i) => <div key={url + i} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 7px', border: '1px solid var(--border-color)', borderRadius: 8 }}><span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11, color: 'var(--text-secondary)' }}>{url.split(/[?#]/)[0].split('/').pop()}</span><MakeDrawingPreview url={url} label={`Product reference file ${i + 1}`} compact />{designer && <button type="button" disabled={busy === `remove-file-${item.id}-file_urls`} onClick={() => void removeCostingAttachment(request.id, url, item.id)} title="Remove product file" style={{ ...button, padding: '6px 8px', background: '#b91c1c' }}><Trash2 size={13} /></button>}</div>)}</div>}
             <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap', marginTop: 8 }}>
               <MakeDrawingPreview url={item.blueprint_url} label="Production Blueprint" compact />
               <MakeDrawingPreview url={item.product_drawing_url} label="Product Drawing" compact />
@@ -266,8 +360,8 @@ const MakeCostingRequests: React.FC = () => {
                 <div className="requestion-costing-grid">
                   <label className="requestion-field">Product name<input style={field} maxLength={255} value={draft.product_name ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], product_name: e.target.value } }))} /></label>
                   <label className="requestion-field">Product code<input style={field} maxLength={100} value={draft.product_code ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], product_code: e.target.value } }))} /></label>
-                  <label className="requestion-field">Cost price (BDT)<input style={field} type="number" min="0" step="0.01" value={draft.cost_price ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], cost_price: e.target.value } }))} /></label>
-                  <label className="requestion-field">Sale price (BDT)<input style={field} type="number" min="0" step="0.01" value={draft.sale_price ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], sale_price: e.target.value } }))} /></label>
+                  <label className="requestion-field">Cost price (BDT){!perms.canEditCostPrice && <span className="requestion-field-note">Read-only by user group permission</span>}<input style={field} type="number" min="0" step="0.01" disabled={!perms.canEditCostPrice} title={!perms.canEditCostPrice ? 'Your user group cannot edit cost price.' : undefined} value={draft.cost_price ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], cost_price: e.target.value } }))} /></label>
+                  <label className="requestion-field">Sale price (BDT){!perms.canEditSalePrice && <span className="requestion-field-note">Read-only by user group permission</span>}<input style={field} type="number" min="0" step="0.01" disabled={!perms.canEditSalePrice} title={!perms.canEditSalePrice ? 'Your user group cannot edit sale price.' : undefined} value={draft.sale_price ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], sale_price: e.target.value } }))} /></label>
                   <label className="requestion-field requestion-costing-category">Product category <span className="requestion-field-note">Options from global categories</span><select style={field} value={draft.category_id ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], category_id: e.target.value } }))}><option value="">Select a category</option>{globalAttributes.categories.filter(category => category.is_active !== false).map(category => <option key={category.id} value={category.id}>{category.name || `Category ${category.id}`}</option>)}</select></label>
                 </div>
                 <div className="requestion-attribute-grid">
@@ -283,6 +377,7 @@ const MakeCostingRequests: React.FC = () => {
                 <button style={{ ...button, background: '#475569' }} disabled={busy === `image-${item.id}`} onClick={() => void pickAsset(item, 'image')}>{busy === `image-${item.id}` ? <Loader2 size={15} className="upload-spinner" /> : <Image size={15} />}{draft.product_image ? 'Change product image' : 'Upload product image'}</button>
                 <button style={{ ...button, background: '#475569' }} disabled={busy === `blueprint-${item.id}`} onClick={() => void pickAsset(item, 'blueprint')}>{busy === `blueprint-${item.id}` ? <Loader2 size={15} className="upload-spinner" /> : <Upload size={15} />}{draft.blueprint_url ? 'Change blueprint' : 'Upload blueprint'}</button>
                 <button style={{ ...button, background: '#475569' }} disabled={busy === `product_drawing-${item.id}`} onClick={() => void pickAsset(item, 'product_drawing')}>{busy === `product_drawing-${item.id}` ? <Loader2 size={15} className="upload-spinner" /> : <Upload size={15} />}{draft.product_drawing_url ? 'Change product drawing' : 'Upload product drawing'}</button>
+                {[['product_image', draft.product_image, 'Product image'], ['blueprint_url', draft.blueprint_url, 'Production blueprint'], ['product_drawing_url', draft.product_drawing_url, 'Product drawing']].map(([fieldName, ref, label]) => ref ? <span key={fieldName as string} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}><MakeDrawingPreview url={String(ref)} label={String(label)} compact /><button type="button" disabled={busy === `remove-file-${item.id}-${fieldName}`} onClick={() => void removeCostingAttachment(request.id, String(ref), item.id, String(fieldName))} title={`Remove ${label}`} style={{ ...button, padding: '6px 8px', background: '#b91c1c' }}><Trash2 size={13} /></button></span> : null)}
                 <span className="requestion-costing-asset-status">{draft.product_image ? 'Product image attached' : 'Product image optional'} · {draft.blueprint_url ? 'Production blueprint attached' : 'Blueprint optional'} · {draft.product_drawing_url ? 'Product drawing attached' : 'Product drawing optional'}</span>
                 </div>
                 <label className="requestion-field">Designer notes <span className="requestion-field-note">Optional information for the requester and production team</span><textarea style={{ ...field, minHeight: 68, resize: 'vertical' }} placeholder="Add costing assumptions, material notes, or design guidance" value={draft.designer_notes ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [item.id]: { ...prev[item.id], designer_notes: e.target.value } }))} /></label>

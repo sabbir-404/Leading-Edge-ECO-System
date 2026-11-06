@@ -1,0 +1,223 @@
+{
+    "root_group": {
+        "name": "",
+        "path": "",
+        "id": "d41d8cd98f00b204e9800998ecf8427e",
+        "groups": {},
+        "checks": {
+                "MAKE portal returns 200 HTML": {
+                    "name": "MAKE portal returns 200 HTML",
+                    "path": "::MAKE portal returns 200 HTML",
+                    "id": "c22bb8bf097bb92f71de7a30b762bf0a",
+                    "passes": 111,
+                    "fails": 0
+                },
+                "MAKE portal response is non-empty": {
+                    "passes": 111,
+                    "fails": 0,
+                    "name": "MAKE portal response is non-empty",
+                    "path": "::MAKE portal response is non-empty",
+                    "id": "bbc9aca92152dd53a91a5dec891974c6"
+                },
+                "NAS health returns healthy JSON": {
+                    "name": "NAS health returns healthy JSON",
+                    "path": "::NAS health returns healthy JSON",
+                    "id": "a36d780c34913b91a9c5e8b780c98b9f",
+                    "passes": 110,
+                    "fails": 1
+                },
+                "protected portal status rejects anonymous access": {
+                    "id": "32930de6d668335a638d43b32caa44e2",
+                    "passes": 111,
+                    "fails": 0,
+                    "name": "protected portal status rejects anonymous access",
+                    "path": "::protected portal status rejects anonymous access"
+                },
+                "Supabase Auth health responds 200": {
+                    "name": "Supabase Auth health responds 200",
+                    "path": "::Supabase Auth health responds 200",
+                    "id": "11b5348a330ce3038b701026cb9e523b",
+                    "passes": 111,
+                    "fails": 0
+                },
+                "authenticated NAS database read succeeds": {
+                    "name": "authenticated NAS database read succeeds",
+                    "path": "::authenticated NAS database read succeeds",
+                    "id": "25091d6805a2a3f8435b2ec31c9e1948",
+                    "passes": 111,
+                    "fails": 0
+                }
+            }
+    },
+    "metrics": {
+        "checks": {
+            "passes": 665,
+            "fails": 1,
+            "thresholds": {
+                "rate>0.99": false
+            },
+            "value": 0.9984984984984985
+        },
+        "http_req_duration{endpoint:supabase_auth_health}": {
+            "avg": 128.61271441441446,
+            "min": 112.3758,
+            "med": 121.473,
+            "max": 316.5653,
+            "p(90)": 144.19,
+            "p(95)": 157.88785000000001,
+            "thresholds": {
+                "p(95)<3000": false
+            }
+        },
+        "http_req_duration{expected_response:true}": {
+            "max": 2135.7648,
+            "p(90)": 1115.09639,
+            "p(95)": 1342.6220600000001,
+            "avg": 510.80969837545143,
+            "min": 112.3758,
+            "med": 405.5935
+        },
+        "http_req_tls_handshaking": {
+            "min": 0,
+            "med": 0,
+            "max": 272.5559,
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 2.48157963963964
+        },
+        "http_req_duration{endpoint:portal}": {
+            "max": 2135.7648,
+            "p(90)": 1569.4025,
+            "p(95)": 1722.37255,
+            "avg": 1115.2030414414417,
+            "min": 671.3691,
+            "med": 1035.3042,
+            "thresholds": {
+                "p(95)<5000": false
+            }
+        },
+        "http_req_connecting": {
+            "avg": 19.77686414414414,
+            "min": 0,
+            "med": 0,
+            "max": 3158.5163,
+            "p(90)": 0,
+            "p(95)": 49.45453999999994
+        },
+        "http_req_duration": {
+            "p(95)": 1348.99779,
+            "avg": 520.4637315315318,
+            "min": 112.3758,
+            "med": 406.3105,
+            "max": 5868.7981,
+            "p(90)": 1115.63444
+        },
+        "http_req_duration{endpoint:wp_auth_guard}": {
+            "p(95)": 817.1651999999999,
+            "avg": 544.6135423423422,
+            "min": 353.4859,
+            "med": 504.075,
+            "max": 1000.6586,
+            "p(90)": 725.7678,
+            "thresholds": {
+                "p(95)<3000": false
+            }
+        },
+        "http_req_duration{endpoint:nas_database_read}": {
+            "min": 148.2195,
+            "med": 224.8122,
+            "max": 1439.2716,
+            "p(90)": 1003.1481,
+            "p(95)": 1240.36465,
+            "avg": 402.04997207207197,
+            "thresholds": {
+                "p(95)<3000": false
+            }
+        },
+        "data_received": {
+            "rate": 264179.7033921392,
+            "count": 18852244
+        },
+        "iteration_duration": {
+            "avg": 3033.3296927927945,
+            "min": 1857.2819,
+            "med": 2749.4783,
+            "max": 11943.2742,
+            "p(90)": 4306.8635,
+            "p(95)": 4700.63515
+        },
+        "http_reqs": {
+            "count": 555,
+            "rate": 7.777309448288346
+        },
+        "http_req_receiving": {
+            "p(90)": 43.0767,
+            "p(95)": 68.74219999999983,
+            "avg": 13.345026486486491,
+            "min": 0,
+            "med": 0,
+            "max": 515.724
+        },
+        "http_req_sending": {
+            "min": 0,
+            "med": 0,
+            "max": 1.6524,
+            "p(90)": 0,
+            "p(95)": 0,
+            "avg": 0.018667387387387387
+        },
+        "iterations": {
+            "count": 111,
+            "rate": 1.555461889657669
+        },
+        "http_req_failed": {
+            "passes": 1,
+            "fails": 554,
+            "thresholds": {
+                "rate<0.01": false
+            },
+            "value": 0.0018018018018018018
+        },
+        "data_sent": {
+            "count": 188001,
+            "rate": 2634.4900064642475
+        },
+        "http_req_duration{endpoint:nas_health}": {
+            "avg": 411.8393873873873,
+            "min": 124.2443,
+            "med": 154.3862,
+            "max": 5868.7981,
+            "p(90)": 974.3215,
+            "p(95)": 1234.7568,
+            "thresholds": {
+                "p(95)<2000": false
+            }
+        },
+        "vus": {
+            "value": 1,
+            "min": 1,
+            "max": 10
+        },
+        "vus_max": {
+            "value": 10,
+            "min": 10,
+            "max": 10
+        },
+        "http_req_blocked": {
+            "avg": 24.696649549549548,
+            "min": 0,
+            "med": 0,
+            "max": 3158.5163,
+            "p(90)": 0,
+            "p(95)": 112.25093999999986
+        },
+        "http_req_waiting": {
+            "min": 112.3758,
+            "med": 406.3105,
+            "max": 5868.7981,
+            "p(90)": 1072.2465200000001,
+            "p(95)": 1271.32974,
+            "avg": 507.10003765765777
+        }
+    }
+}

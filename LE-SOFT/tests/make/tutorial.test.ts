@@ -41,14 +41,14 @@ describe('MAKE V1.2 — Tutorial Controller & State Machine Tests', () => {
 
         it('maps every tutorial step to a verified application route', () => {
             const expectedMappings = [
-                { step: 1, id: 'dashboard', route: '/make/dashboard', target: '[data-tutorial="make-dashboard"]' },
+                { step: 1, id: 'make-workspace', route: '/make/place-order', target: '[data-tutorial="make-place-order"]' },
                 { step: 2, id: 'product-catalog', route: '/make/products', target: '[data-tutorial="make-product-catalog"]' },
                 { step: 3, id: 'product-search', route: '/make/place-order', target: '[data-tutorial="make-product-search"]' },
                 { step: 4, id: 'place-order', route: '/make/place-order', target: '[data-tutorial="make-place-order"]' },
                 { step: 5, id: 'invoice-attachments', route: '/make/place-order', target: '[data-tutorial="make-invoice-attachments"]' },
                 { step: 6, id: 'track-orders', route: '/make/track', target: '[data-tutorial="make-track-orders"]' },
                 { step: 7, id: 'production-stages', route: '/make/track', target: '[data-tutorial="make-production-stages"]' },
-                { step: 8, id: 'customer-ledger', route: '/crm/ledger', target: '[data-tutorial="make-customer-ledger"]' }
+                { step: 8, id: 'customer-ledger', route: '/make/customer-ledger', target: '[data-tutorial="make-customer-ledger"]' }
             ];
 
             expectedMappings.forEach(expected => {

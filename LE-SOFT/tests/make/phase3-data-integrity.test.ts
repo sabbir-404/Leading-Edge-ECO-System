@@ -82,11 +82,16 @@ describe('Phase 3: Critical Data Integrity & Release Recovery Regression Suite',
                         if (existing) {
                             existing.order_number = params[0];
                             existing.furniture_name = params[1];
-                            existing.total_price = params[2];
-                            existing.sale_price = params[3];
-                            existing.current_stage = params[4];
-                            existing.status = params[5];
-                            existing.updated_at = params[8];
+                            existing.customer_name = params[2] || existing.customer_name;
+                            existing.designer_name = params[3] || existing.designer_name;
+                            existing.salesman_id = params[4] || existing.salesman_id;
+                            existing.total_price = params[5];
+                            existing.sale_price = params[6];
+                            existing.current_stage = params[7];
+                            existing.status = params[8];
+                            existing.invoice_attachment_urls = params[9];
+                            existing.current_stage_photo = params[10];
+                            existing.updated_at = params[11];
                         }
                         return { rows: [] };
                     }
@@ -98,12 +103,17 @@ describe('Phase 3: Critical Data Integrity & Release Recovery Regression Suite',
                             id: newId,
                             order_number: params[1],
                             furniture_name: params[2],
-                            total_price: params[3],
-                            sale_price: params[4],
-                            current_stage: params[5],
-                            status: params[6],
-                            created_at: params[9],
-                            updated_at: params[10]
+                            customer_name: params[3],
+                            designer_name: params[4],
+                            salesman_id: params[5],
+                            total_price: params[6],
+                            sale_price: params[7],
+                            current_stage: params[8],
+                            status: params[9],
+                            invoice_attachment_urls: params[10],
+                            current_stage_photo: params[11],
+                            created_at: params[12],
+                            updated_at: params[13]
                         });
                         return { rows: [] };
                     }
@@ -115,12 +125,17 @@ describe('Phase 3: Critical Data Integrity & Release Recovery Regression Suite',
                             id: allocatedId,
                             order_number: params[0],
                             furniture_name: params[1],
-                            total_price: params[2],
-                            sale_price: params[3],
-                            current_stage: params[4],
-                            status: params[5],
-                            created_at: params[8],
-                            updated_at: params[9]
+                            customer_name: params[2],
+                            designer_name: params[3],
+                            salesman_id: params[4],
+                            total_price: params[5],
+                            sale_price: params[6],
+                            current_stage: params[7],
+                            status: params[8],
+                            invoice_attachment_urls: params[9],
+                            current_stage_photo: params[10],
+                            created_at: params[11],
+                            updated_at: params[12]
                         });
                         return { rows: [{ id: allocatedId }] };
                     }

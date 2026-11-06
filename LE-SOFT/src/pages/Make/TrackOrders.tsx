@@ -390,8 +390,15 @@ const TrackOrders: React.FC = () => {
     if (userRole === 'admin' || userRole === 'superadmin' || userRole === 'manager') return true;
     return !!userPermissions[key];
   };
-  const canApproveMakeOrder = ['admin', 'superadmin', 'manager', 'salesperson', 'salesman', 'sales'].includes(userRole) ||
-    hasPermission('approve_make_order') || hasPermission('sales_approve') || hasPermission('make_approve');
+  const explicitApprove = userPermissions.approve_make_order ?? userPermissions.make_approve ?? userPermissions.sales_approve;
+  const explicitPlaceOrder = userPermissions.write_make;
+  const canPlaceMakeOrder = ['admin', 'superadmin', 'manager'].includes(userRole) ||
+    (explicitPlaceOrder !== undefined ? !!explicitPlaceOrder : (!!userPermissions.place_order_from_costing_request || ['salesperson', 'salesman', 'sales', 'furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(userRole)));
+  const canApproveMakeOrder = ['admin', 'superadmin', 'manager'].includes(userRole) ||
+    (explicitApprove !== undefined ? !!explicitApprove : canPlaceMakeOrder);
+  const explicitDueApprovalRequest = userPermissions.request_make_production_approval;
+  const canRequestDueApproval = ['admin', 'superadmin', 'manager'].includes(userRole) ||
+    (explicitDueApprovalRequest !== undefined ? !!explicitDueApprovalRequest : ['salesperson', 'salesman', 'sales'].includes(userRole));
 
   const handleDuplicateOrder = async (orderToDuplicate: Order) => {
     let items = orderToDuplicate.items || [];
@@ -1391,11 +1398,20 @@ const TrackOrders: React.FC = () => {
                         <History size={14} /> Diff
                       </button>
 
-                      {['priced', 'awaiting_sales_approval', 'modification_pending_approval'].includes((order.approval_status || '').toLowerCase()) && canApproveMakeOrder && (Number(order.amount_due || 0) <= 0 || order.admin_approval_status === 'approved') && (
-                        <button onClick={() => handleApprove(order.id)} disabled={approving} style={smallBtn('#22c55e')}>
-                          <CheckCircle size={14} /> {approving ? 'Approving...' : 'Approve'}
-                        </button>
-                      )}
+                      {['priced', 'awaiting_sales_approval', 'modification_pending_approval'].includes((order.approval_status || '').toLowerCase()) && canApproveMakeOrder && (
+                        Number(order.amount_due || 0) <= 0 || order.admin_approval_status === 'approved'
+                      ) && <button onClick={() => handleApprove(order.id)} disabled={approving} style={smallBtn('#22c55e')}>
+                        <CheckCircle size={14} /> {approving ? 'Approving...' : 'Approve'}
+                      </button>}
+                      {['priced', 'awaiting_sales_approval', 'modification_pending_approval'].includes((order.approval_status || '').toLowerCase()) &&
+                        canRequestDueApproval && Number(order.amount_due || 0) > 0 &&
+                        !['pending', 'approved'].includes(String(order.admin_approval_status || '').toLowerCase()) &&
+                        <button onClick={() => handleOpenRequestApproval(order)} style={smallBtn('#6366f1')}>
+                          <Shield size={14} /> Request Admin Approval
+                        </button>}
+                      {Number(order.amount_due || 0) > 0 && String(order.admin_approval_status || '').toLowerCase() === 'pending' &&
+                        ['priced', 'awaiting_sales_approval', 'modification_pending_approval'].includes((order.approval_status || '').toLowerCase()) &&
+                        <span style={{ ...smallBtn('#d97706'), cursor: 'default' }}><Shield size={14} /> Admin review pending</span>}
 
                       {canAlter(order) && (
                         <button onClick={() => setAlterOrder(order)} style={smallBtn('#f97316')}>
@@ -1647,9 +1663,9 @@ const TrackOrders: React.FC = () => {
                                     </div>
 
                                     {/* Designer Pricing for Legacy Order */}
-                                    {pricingPerms.canEditCostPrice && (
-                                      <div style={{ display: 'grid', gridTemplateColumns: pricingPerms.canViewSalePrice ? '1.2fr 1.2fr 1.5fr' : '1.2fr 1.5fr', gap: '12px', alignItems: 'flex-end', paddingTop: '4px' }}>
-                                        <div>
+                                    {(pricingPerms.canEditCostPrice || pricingPerms.canEditSalePrice) && (
+                                      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Number(pricingPerms.canEditCostPrice) + Number(pricingPerms.canEditSalePrice) + 1}, minmax(0, 1fr))`, gap: '12px', alignItems: 'flex-end', paddingTop: '4px' }}>
+                                        {pricingPerms.canEditCostPrice && <div>
                                           <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: '#dc2626', marginBottom: '4px', textTransform: 'uppercase' }}>
                                             * Unit Cost Price (৳) [Required]
                                           </label>
@@ -1661,8 +1677,8 @@ const TrackOrders: React.FC = () => {
                                             onChange={e => setCostPrices({ ...costPrices, [order.id]: e.target.value })}
                                             style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--card-bg)', color: 'var(--text-primary)', fontSize: '0.88rem', fontWeight: 700, boxSizing: 'border-box' }}
                                           />
-                                        </div>
-                                        {pricingPerms.canViewSalePrice && (
+                                        </div>}
+                                        {pricingPerms.canEditSalePrice && (
                                           <div>
                                             <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '4px', textTransform: 'uppercase' }}>
                                               Unit Sale Price (৳) [Optional]
@@ -1857,7 +1873,7 @@ const TrackOrders: React.FC = () => {
                                           </div>
 
                                           {/* Individual Product Pricing & Designer Notes */}
-                                          {pricingPerms.canEditCostPrice ? (
+                                          {pricingPerms.canEditCostPrice || pricingPerms.canEditSalePrice ? (
                                             <div className="make-responsive-grid-4" style={{ gap: '12px', alignItems: 'flex-end', paddingTop: '2px' }}>
                                               <div>
                                                 <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: '#dc2626', marginBottom: '4px', textTransform: 'uppercase' }}>
@@ -1873,7 +1889,7 @@ const TrackOrders: React.FC = () => {
                                                 />
                                               </div>
 
-                                              {pricingPerms.canViewSalePrice && (
+                                              {pricingPerms.canEditSalePrice && (
                                                 <div>
                                                   <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '4px', textTransform: 'uppercase' }}>
                                                     Unit Sale Price (৳) [Optional]

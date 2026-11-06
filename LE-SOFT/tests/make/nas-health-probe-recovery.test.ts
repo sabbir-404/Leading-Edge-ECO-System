@@ -50,7 +50,11 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         engine.registerClients({
             nas: mockNasClient,
             supabase: mockSupabaseClient,
-            supabaseAdmin: mockSupabaseAdmin
+            supabaseAdmin: mockSupabaseAdmin,
+            // MAKE cloud failover is now routed through the authenticated
+            // server gateway. This mock stands in for that gateway while
+            // preserving the existing query-shape assertions.
+            makeGateway: mockSupabaseAdmin
         });
     });
 
@@ -82,7 +86,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         // Execute catalog read
         const res = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res.databaseUsed).toBe('nas');
         expect(res.data).toEqual(productsData);
@@ -103,7 +107,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
 
         // Supabase succeeds
         const fallbackData = [{ id: 2, product_name: 'Fallback Chair' }];
-        mockSupabaseClient.from.mockImplementation((table: string) => {
+        mockSupabaseAdmin.from.mockImplementation((table: string) => {
             return {
                 select: vi.fn().mockReturnValue({
                     order: vi.fn().mockResolvedValue({ data: fallbackData, error: null })
@@ -114,7 +118,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         // First timeout: falls back but circuit stays healthy (1 transient failure)
         const res1 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res1.databaseUsed).toBe('supabase');
         expect(res1.data).toEqual(fallbackData);
@@ -124,7 +128,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         // Second timeout: NOW trips circuit breaker to degraded
         const res2 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res2.databaseUsed).toBe('supabase');
         expect(engine.getStatus().circuitState).toBe('degraded');
@@ -145,7 +149,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         });
 
         const fallbackData = [{ id: 3, product_name: 'Fallback Sofa' }];
-        mockSupabaseClient.from.mockImplementation(() => {
+        mockSupabaseAdmin.from.mockImplementation(() => {
             return {
                 select: vi.fn().mockReturnValue({
                     order: vi.fn().mockResolvedValue({ data: fallbackData, error: null })
@@ -156,7 +160,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         // First call: falls back but circuit not yet degraded (1 transient failure)
         const res1 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res1.databaseUsed).toBe('supabase');
         expect(res1.data).toEqual(fallbackData);
@@ -164,7 +168,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         // Second call: now trips to degraded
         const res2 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res2.databaseUsed).toBe('supabase');
         expect(engine.getStatus().circuitState).toBe('degraded');
@@ -185,7 +189,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
 
         const res = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res.databaseUsed).toBe('supabase');
         expect(engine.getStatus().isNasReachable).toBe(true);
@@ -218,7 +222,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
 
         const res = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res.databaseUsed).toBe('nas');
         expect(res.data).toEqual(catalog);
@@ -231,7 +235,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         (engine as any).cooldownUntil = Date.now() + 60000;
 
         const cloudCatalog = [{ id: 20, product_name: 'Cloud Desk' }];
-        mockSupabaseClient.from.mockImplementation(() => {
+        mockSupabaseAdmin.from.mockImplementation(() => {
             return {
                 select: vi.fn().mockReturnValue({
                     order: vi.fn().mockResolvedValue({ data: cloudCatalog, error: null })
@@ -241,7 +245,7 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
 
         const res = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
-        }, 'make-get-catalog-products');
+        }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
         expect(res.databaseUsed).toBe('supabase');
         expect(res.data).toEqual(cloudCatalog);

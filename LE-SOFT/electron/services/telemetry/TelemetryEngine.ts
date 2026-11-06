@@ -795,6 +795,13 @@ export class TelemetryEngine {
             if (!client) {
                 return { success: false, error: 'Database client not available' };
             }
+            if (!this.supabaseAdmin) {
+                const { data: authState, error: authError } = await this.supabaseClient?.auth.getSession()
+                    || { data: null, error: new Error('Supabase client unavailable') };
+                if (authError || !authState?.session?.access_token) {
+                    return { success: false, error: 'An authenticated cloud session is required to read diagnostic reports.' };
+                }
+            }
 
             const page = params.page || 1;
             const pageSize = params.pageSize || 25;

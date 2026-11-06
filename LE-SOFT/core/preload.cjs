@@ -2,7 +2,50 @@
 
 // electron/preload.ts
 var import_electron = require("electron");
+var appActivityListeners = /* @__PURE__ */ new Set();
+var pendingInvokes = /* @__PURE__ */ new Map();
+var nextInvokeId = 0;
+var describeActivity = (channel) => {
+  if (/upload|attach|file/i.test(channel)) return "Uploading or saving files\u2026";
+  if (/^(get|load|list|search|fetch|check|make-get|make-search|make-load)/i.test(channel)) return "Loading data\u2026";
+  if (/^(create|save|update|delete|approve|alter|make-create|make-save|make-update|make-delete|make-approve)/i.test(channel)) return "Saving changes\u2026";
+  return "Working in the background\u2026";
+};
+var publishAppActivity = () => {
+  const pending = [...pendingInvokes.values()];
+  const activity = {
+    pendingCount: pending.length,
+    label: pending.length ? describeActivity(pending[pending.length - 1].channel) : "",
+    startedAt: pending.length ? Math.min(...pending.map((item) => item.startedAt)) : null
+  };
+  for (const listener of appActivityListeners) {
+    try {
+      listener(activity);
+    } catch {
+    }
+  }
+};
+var invokeIpc = import_electron.ipcRenderer.invoke.bind(import_electron.ipcRenderer);
+import_electron.ipcRenderer.invoke = (channel, ...args) => {
+  const id = ++nextInvokeId;
+  pendingInvokes.set(id, { channel: String(channel), startedAt: Date.now() });
+  publishAppActivity();
+  return invokeIpc(channel, ...args).finally(() => {
+    pendingInvokes.delete(id);
+    publishAppActivity();
+  });
+};
 import_electron.contextBridge.exposeInMainWorld("electron", {
+  onAppActivity: (callback) => {
+    appActivityListeners.add(callback);
+    const current = [...pendingInvokes.values()];
+    callback({
+      pendingCount: current.length,
+      label: current.length ? describeActivity(current[current.length - 1].channel) : "",
+      startedAt: current.length ? Math.min(...current.map((item) => item.startedAt)) : null
+    });
+    return () => appActivityListeners.delete(callback);
+  },
   // Groups
   getGroups: () => import_electron.ipcRenderer.invoke("get-groups"),
   createGroup: (group) => import_electron.ipcRenderer.invoke("create-group", group),
@@ -201,6 +244,7 @@ import_electron.contextBridge.exposeInMainWorld("electron", {
   downloadUpdate: () => import_electron.ipcRenderer.invoke("download-update"),
   installUpdate: () => import_electron.ipcRenderer.invoke("install-update"),
   getAppVersion: () => import_electron.ipcRenderer.invoke("get-app-version"),
+  getRuntimeEnvironment: () => import_electron.ipcRenderer.invoke("get-runtime-environment"),
   onUpdateStatus: (callback) => {
     import_electron.ipcRenderer.on("update-status", (_event, data) => callback(data));
     return () => {
@@ -221,6 +265,7 @@ import_electron.contextBridge.exposeInMainWorld("electron", {
   },
   // Database Health
   pingSupabase: () => import_electron.ipcRenderer.invoke("ping-supabase"),
+  checkWebsiteStatus: () => import_electron.ipcRenderer.invoke("check-website-status"),
   // ─── EMAIL ───
   emailGetInbox: (userId) => import_electron.ipcRenderer.invoke("email-get-inbox", userId),
   emailGetSent: (userId) => import_electron.ipcRenderer.invoke("email-get-sent", userId),
@@ -307,6 +352,7 @@ import_electron.contextBridge.exposeInMainWorld("electron", {
   makeGetCostingRequests: () => import_electron.ipcRenderer.invoke("make-get-costing-requests"),
   makeUploadCostingRequestFile: (data) => import_electron.ipcRenderer.invoke("make-upload-costing-request-file", data),
   makeUploadCostingRequestItemFile: (data) => import_electron.ipcRenderer.invoke("make-upload-costing-request-item-file", data),
+  makeRemoveCostingRequestAttachment: (data) => import_electron.ipcRenderer.invoke("make-remove-costing-request-attachment", data),
   makePickCostingProductAsset: (data) => import_electron.ipcRenderer.invoke("make-pick-costing-product-asset", data),
   makeCompleteCostingRequestItem: (data) => import_electron.ipcRenderer.invoke("make-complete-costing-request-item", data),
   makeDeleteCostingRequest: (data) => import_electron.ipcRenderer.invoke("make-delete-costing-request", data),

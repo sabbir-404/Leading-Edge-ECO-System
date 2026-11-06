@@ -79,8 +79,8 @@ const PERMISSION_GROUPS = [
             { key: 'read_customer', label: 'Read Customers' },
             { key: 'write_customer', label: 'Write Customers' },
             { key: 'delete_customer', label: 'Delete Customers' },
-            { key: 'read_quotation', label: 'Read Quotations' },
-            { key: 'write_quotation', label: 'Create Quotations' },
+            { key: 'read_quotation', label: 'Quotation Builder access (all active groups)' },
+            { key: 'write_quotation', label: 'Create Quotations (all active groups)' },
             { key: 'see_all_customers', label: 'View all customers (not just own)' },
             { key: 'view_customer_contact', label: 'View customer phone & email' },
             { key: 'view_customer_financials', label: 'View customer balances & payment history' },
@@ -182,17 +182,25 @@ const PERMISSION_GROUPS = [
     }
 ];
 
+const PORTAL_SYNC_PERMISSION_KEY = '_le_portal_sync_enabled';
+const isPortalSyncEnabled = (value: any, fallback = true) => {
+    if (value === undefined || value === null) return fallback;
+    return ![false, 0, '0', 'false', 'no', 'off', ''].includes(typeof value === 'string' ? value.trim().toLowerCase() : value);
+};
+
 const UserGroupCreate: React.FC = () => {
     const navigate = useNavigate();
     const [name, setName] = useState('');
     const [description, setDescription] = useState('');
-    const [permissions, setPermissions] = useState<Record<string, boolean>>({});
+    const [permissions, setPermissions] = useState<Record<string, boolean>>({ read_quotation: true, write_quotation: true });
+    const [portalSyncEnabled, setPortalSyncEnabled] = useState(false);
     const [existingGroupId, setExistingGroupId] = useState<number | null>(null);
     const [error, setError] = useState('');
     const [expandedCategories, setExpandedCategories] = useState<string[]>(['Billing', 'Settings & Security']);
     const [permSearch, setPermSearch] = useState('');
 
     const togglePerm = (key: string) => {
+        if (key === 'read_quotation' || key === 'write_quotation') return;
         setPermissions(p => ({ ...p, [key]: !p[key] }));
     };
 
@@ -209,6 +217,8 @@ const UserGroupCreate: React.FC = () => {
         if (!group) return;
         const newPerms = { ...permissions };
         group.perms.forEach(p => newPerms[p.key] = value);
+        newPerms.read_quotation = true;
+        newPerms.write_quotation = true;
         setPermissions(newPerms);
     };
 
@@ -217,11 +227,13 @@ const UserGroupCreate: React.FC = () => {
         PERMISSION_GROUPS.forEach(g => {
             g.perms.forEach(p => all[p.key] = true);
         });
+        all.read_quotation = true;
+        all.write_quotation = true;
         setPermissions(all);
     };
 
     const clearAllGlobal = () => {
-        setPermissions({});
+        setPermissions({ read_quotation: true, write_quotation: true });
     };
 
     // Baseline Salesman access for MAKE. Pricing, production, and designer-only
@@ -238,24 +250,30 @@ const UserGroupCreate: React.FC = () => {
             if (existing) {
                 const saved = typeof existing.permissions === 'string' ? JSON.parse(existing.permissions || '{}') : (existing.permissions || {});
                 next = { ...saved };
+                setPortalSyncEnabled(isPortalSyncEnabled(saved[PORTAL_SYNC_PERMISSION_KEY], true));
                 setExistingGroupId(Number(existing.id));
             } else {
+                setPortalSyncEnabled(true);
                 setExistingGroupId(null);
             }
         } catch {
+            setPortalSyncEnabled(true);
             setExistingGroupId(null);
         }
         makeGroup.perms.forEach(p => { next[p.key] = false; });
+        next.read_quotation = true;
+        next.write_quotation = true;
         [
             'read_make', 'write_make', 'read_make_catalog',
-            'view_product_drawing', 'view_product_sale_price',
+            'view_product_drawing', 'view_product_cost_price',
             'approve_make_order', 'read_make_costing_requests',
             'create_make_costing_request', 'place_order_from_costing_request',
+            'make_record_payment', 'request_make_production_approval',
             'access_make_sales_portal'
         ].forEach(key => { next[key] = true; });
         setPermissions(next);
         setName('Salesman');
-        setDescription('MAKE salesperson: catalog and customer drawings, own costing requests, and order placement/approval. No cost prices, production blueprints, designer pricing, or production controls.');
+        setDescription('Salesman: quotations, own MAKE requests and orders, approvals, payment recording, and customer drawings. Cost prices are visible; sale prices, production blueprints, designer pricing, and production controls are restricted.');
         setExpandedCategories(['MAKE']);
     };
 
@@ -278,9 +296,26 @@ const UserGroupCreate: React.FC = () => {
         try {
             // @ts-ignore
             if (existingGroupId !== null) {
-                await window.electron.updateUserGroup({ id: existingGroupId, name, description, permissions });
+                const result = await window.electron.updateUserGroup({ id: existingGroupId, name, description, permissions: { ...permissions, [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled } });
+                if (result?.websiteSync?.success === false || result?.cloudSync?.success === false) {
+                    const issues = [
+                        result?.websiteSync?.success === false ? `portal: ${result.websiteSync.message || 'retry after the network is available'}` : '',
+                        result?.cloudSync?.success === false ? `Supabase: ${result.cloudSync.message || 'mirror update failed'}` : '',
+                    ].filter(Boolean).join('; ');
+                    setError(`Group saved in the active database, but synchronization needs attention (${issues}).`);
+                    return;
+                }
             } else {
-                await window.electron.createUserGroup({ name, description, permissions });
+                const result = await window.electron.createUserGroup({ name, description, permissions: { ...permissions, [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled } });
+                const issues = [
+                    result?.cloudSync?.success === false ? `Supabase: ${result.cloudSync.message || 'mirror update failed'}` : '',
+                    result?.websiteSync?.success === false ? `portal: ${result.websiteSync.message || 'member sync failed'}` : '',
+                ].filter(Boolean).join('; ');
+                if (issues) {
+                    if (result?.id) setExistingGroupId(Number(result.id));
+                    setError(`Group saved in the active database, but synchronization needs attention (${issues}).`);
+                    return;
+                }
             }
             navigate('/users/groups');
         } catch (err: any) {
@@ -328,6 +363,14 @@ const UserGroupCreate: React.FC = () => {
                             <input value={description} onChange={e => setDescription(e.target.value)} placeholder="What this group does..." style={{ width: '100%', padding: '0.8rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--input-bg)', color: 'var(--text-primary)', fontSize: '0.95rem', boxSizing: 'border-box' }} />
                         </div>
                     </div>
+
+                    <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.75rem', margin: '-0.75rem 0 1.5rem', padding: '1rem 1.25rem', border: '1px solid var(--border-color)', borderRadius: '10px', background: 'var(--card-bg)', cursor: 'pointer' }}>
+                        <input type="checkbox" checked={portalSyncEnabled} onChange={e => setPortalSyncEnabled(e.target.checked)} style={{ marginTop: '0.2rem', accentColor: 'var(--accent-color)' }} />
+                        <span>
+                            <strong style={{ display: 'block', color: 'var(--text-primary)' }}>Sync members of this group to the staff portal</strong>
+                            <span style={{ display: 'block', marginTop: '0.25rem', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>When disabled, members keep their LE-SOFT accounts and records, but will not receive portal accounts or access. Existing portal records and quotations are retained.</span>
+                        </span>
+                    </label>
 
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem' }}>
                         <div>
