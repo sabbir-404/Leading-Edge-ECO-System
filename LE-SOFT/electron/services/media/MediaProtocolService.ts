@@ -5,11 +5,13 @@
  *
  * Resolves production image loading failures across Windows & macOS:
  *  - Eliminates "Not allowed to load local resource" Chromium security errors.
+ *  - Enforces strict per-file authorization grants and an approved-root model for local files.
+ *  - Validates paths using realpath and filesystem metadata to prevent traversal and symlink escapes.
  *  - Corrects Windows path encoding, backslashes, drive letters, and spaces.
  *  - Injects Cloudflare Access headers for TrueNAS storage (storage.lenas.me).
  *  - Caches remote and NAS images locally in userData/image-cache for instant
  *    offline availability.
- *  - Retains strict webSecurity and CSP (zero disabled security flags).
+ *  - Retains strict webSecurity and CSP (zero disabled security flags, bypassCSP: false).
  *  - Captures sanitized technical diagnostics on image failure without logging PII.
  */
 
@@ -31,6 +33,16 @@ export interface SafeImageDiagnostic {
     failureReason?: string;
 }
 
+export interface LocalMediaGrant {
+    token: string;
+    realPath: string;
+    windowId: number | null;
+    expiresAt: number;
+    revoked: boolean;
+    mimeType: string;
+    fileSize: number;
+}
+
 const MIME_MAP: Record<string, string> = {
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
@@ -50,6 +62,8 @@ const MIME_MAP: Record<string, string> = {
 export class MediaProtocolService {
     private static instance: MediaProtocolService | null = null;
     private cacheDir: string;
+    private approvedRoots: string[] = [];
+    private grants = new Map<string, LocalMediaGrant>();
     private isInitialized = false;
 
     private constructor() {
@@ -58,6 +72,13 @@ export class MediaProtocolService {
         try {
             fs.mkdirSync(this.cacheDir, { recursive: true });
         } catch {}
+
+        this.approvedRoots = [
+            path.resolve(this.cacheDir),
+            path.resolve(path.join(userData, 'temp')),
+            path.resolve(path.join(userData, 'cad-cache')),
+            path.resolve(path.join(userData, 'test-images'))
+        ];
     }
 
     public static getInstance(): MediaProtocolService {
@@ -65,6 +86,13 @@ export class MediaProtocolService {
             MediaProtocolService.instance = new MediaProtocolService();
         }
         return MediaProtocolService.instance;
+    }
+
+    /**
+     * Resets the singleton instance (primarily for isolated test fixtures).
+     */
+    public static resetInstance(): void {
+        MediaProtocolService.instance = null;
     }
 
     /**
@@ -91,6 +119,138 @@ export class MediaProtocolService {
     }
 
     /**
+     * Returns a copy of the currently configured approved root paths.
+     */
+    public getApprovedRoots(): string[] {
+        return [...this.approvedRoots];
+    }
+
+    /**
+     * Registers an approved root directory (e.g. workspace temp or cache directories).
+     */
+    public addApprovedRoot(rootPath: string): void {
+        if (!rootPath || typeof rootPath !== 'string') return;
+        const normalized = path.resolve(rootPath);
+        if (!this.approvedRoots.includes(normalized)) {
+            this.approvedRoots.push(normalized);
+        }
+    }
+
+    /**
+     * Removes an approved root directory.
+     */
+    public removeApprovedRoot(rootPath: string): void {
+        const normalized = path.resolve(rootPath);
+        this.approvedRoots = this.approvedRoots.filter(r => r !== normalized);
+    }
+
+    /**
+     * Grants explicit, short-lived authorization for a renderer window to access a local file.
+     * Returns an opaque grant URL that hides the underlying filesystem path.
+     */
+    public grantLocalMediaAccess(filePath: string, windowId?: number | null, ttlMs = 15 * 60 * 1000): { token: string; url: string; expiresAt: number } {
+        if (!filePath || typeof filePath !== 'string') {
+            throw new Error('Invalid file path supplied for media grant.');
+        }
+
+        let cleanPath = decodePathSegments(filePath.trim());
+        if (cleanPath.startsWith('file://')) {
+            cleanPath = cleanPath.replace(/^file:\/\/\/?/i, '');
+        }
+        if (process.platform === 'win32') {
+            if (/^\/[a-zA-Z]:/.test(cleanPath)) {
+                cleanPath = cleanPath.slice(1);
+            }
+            cleanPath = path.normalize(cleanPath);
+        }
+
+        if (!fs.existsSync(cleanPath)) {
+            throw new Error(`File does not exist: ${cleanPath}`);
+        }
+
+        let realPath: string;
+        try {
+            realPath = fs.realpathSync(cleanPath);
+        } catch (err: any) {
+            throw new Error(`Cannot resolve real filesystem path: ${err.message}`);
+        }
+
+        const stat = fs.statSync(realPath);
+        if (stat.isDirectory()) {
+            throw new Error(`Cannot grant media access to a directory: ${realPath}`);
+        }
+        if (!stat.isFile()) {
+            throw new Error(`Target is not a regular file: ${realPath}`);
+        }
+
+        const ext = path.extname(realPath).toLowerCase();
+        const mimeType = MIME_MAP[ext];
+        if (!mimeType) {
+            throw new Error(`Unsupported media format (${ext}) for path: ${realPath}`);
+        }
+
+        this.pruneExpiredGrants();
+
+        const token = 'g_' + crypto.randomBytes(24).toString('hex');
+        const expiresAt = Date.now() + ttlMs;
+
+        const grant: LocalMediaGrant = {
+            token,
+            realPath,
+            windowId: windowId ?? null,
+            expiresAt,
+            revoked: false,
+            mimeType,
+            fileSize: stat.size
+        };
+
+        this.grants.set(token, grant);
+
+        const url = windowId !== null && windowId !== undefined
+            ? `app-media://grant/${token}?w=${windowId}`
+            : `app-media://grant/${token}`;
+
+        return { token, url, expiresAt };
+    }
+
+    /**
+     * Revokes an active media grant by token.
+     */
+    public revokeGrant(token: string): boolean {
+        const grant = this.grants.get(token);
+        if (grant) {
+            grant.revoked = true;
+            this.grants.delete(token);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Revokes all active grants associated with a specific renderer window ID.
+     */
+    public revokeGrantsForWindow(windowId: number): void {
+        for (const [token, grant] of this.grants.entries()) {
+            if (grant.windowId === windowId) {
+                grant.revoked = true;
+                this.grants.delete(token);
+            }
+        }
+    }
+
+    /**
+     * Removes expired grants from memory.
+     */
+    public pruneExpiredGrants(): void {
+        const now = Date.now();
+        for (const [token, grant] of this.grants.entries()) {
+            if (grant.expiresAt <= now || grant.revoked) {
+                this.grants.delete(token);
+            }
+        }
+    }
+
+    /**
      * Initializes the protocol handler once Electron app is ready.
      */
     public initialize(): void {
@@ -100,12 +260,18 @@ export class MediaProtocolService {
         protocol.handle('app-media', async (request: Request) => {
             const urlStr = request.url;
             try {
-                // Parse app-media://local/<path> or app-media://nas/<path> or app-media://remote?url=<encoded>
                 const urlObj = new URL(urlStr);
                 const host = urlObj.hostname.toLowerCase();
 
-                if (host === 'local') {
-                    return await this.handleLocalFile(urlObj.pathname);
+                const queryW = urlObj.searchParams.get('w');
+                const callerWindowId = queryW ? parseInt(queryW, 10) : ((request as any).webContentsId ?? null);
+
+                if (host === 'grant') {
+                    const token = urlObj.pathname.replace(/^\/+/, '').split('/')[0];
+                    return await this.handleGrantedFile(token, callerWindowId);
+                } else if (host === 'local') {
+                    const tokenQuery = urlObj.searchParams.get('token') || urlObj.searchParams.get('grant');
+                    return await this.handleLocalFile(urlObj.pathname, callerWindowId, tokenQuery);
                 } else if (host === 'nas' || host === 'remote') {
                     return await this.handleRemoteMedia(urlObj);
                 }
@@ -117,13 +283,86 @@ export class MediaProtocolService {
             }
         });
 
-        console.log('[MediaProtocol] app-media protocol handler successfully registered.');
+        console.log('[MediaProtocol] app-media protocol handler successfully registered with local media grants.');
     }
 
     /**
-     * Serves local filesystem files safely with accurate MIME headers.
+     * Serves an authorized file identified by an opaque grant token.
      */
-    private async handleLocalFile(pathname: string): Promise<Response> {
+    public async handleGrantedFile(token: string, callerWindowId?: number | null): Promise<Response> {
+        if (!token || !this.grants.has(token)) {
+            return new Response('Forbidden: Unapproved media grant', { status: 403 });
+        }
+
+        const grant = this.grants.get(token)!;
+
+        if (grant.revoked) {
+            return new Response('Forbidden: Revoked media grant', { status: 403 });
+        }
+
+        if (Date.now() > grant.expiresAt) {
+            return new Response('Forbidden: Expired media grant', { status: 403 });
+        }
+
+        if (grant.windowId !== null && callerWindowId !== null && callerWindowId !== undefined) {
+            if (grant.windowId !== callerWindowId) {
+                return new Response('Forbidden: Cross-window media access prohibited', { status: 403 });
+            }
+        }
+
+        if (!fs.existsSync(grant.realPath)) {
+            return new Response('File Not Found', { status: 404 });
+        }
+
+        try {
+            const currentReal = fs.realpathSync(grant.realPath);
+            if (currentReal !== grant.realPath) {
+                return new Response('Forbidden: Path resolution mismatch', { status: 403 });
+            }
+        } catch {
+            return new Response('Forbidden: Cannot resolve realpath', { status: 403 });
+        }
+
+        const stat = fs.statSync(grant.realPath);
+        if (stat.isDirectory()) {
+            return new Response('Cannot serve directory', { status: 403 });
+        }
+
+        const fileUrl = pathToFileURL(grant.realPath).toString();
+        const response = await net.fetch(fileUrl);
+
+        const newHeaders = new Headers(response.headers);
+        newHeaders.set('Content-Type', grant.mimeType);
+        newHeaders.set('Cache-Control', 'private, max-age=3600');
+        newHeaders.set('X-Content-Type-Options', 'nosniff');
+        newHeaders.set('Access-Control-Allow-Origin', '*');
+
+        return new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: newHeaders
+        });
+    }
+
+    /**
+     * Serves local filesystem files safely with strict authorization and traversal defense.
+     */
+    public async handleLocalFile(pathname: string, callerWindowId?: number | null, tokenQuery?: string | null): Promise<Response> {
+        // Traversal and injection defense
+        if (pathname.includes('..') || /%2e%2e/i.test(pathname) || pathname.includes('\0')) {
+            return new Response('Bad Request: Invalid path traversal', { status: 400 });
+        }
+
+        // Check if the first segment is an opaque grant token
+        const potentialToken = pathname.replace(/^\/+/, '').split('/')[0];
+        if (this.grants.has(potentialToken)) {
+            return await this.handleGrantedFile(potentialToken, callerWindowId);
+        }
+
+        if (tokenQuery && this.grants.has(tokenQuery)) {
+            return await this.handleGrantedFile(tokenQuery, callerWindowId);
+        }
+
         let cleanPath = decodePathSegments(pathname);
 
         // Windows path normalization: e.g. /C:/path/file.png -> C:\path\file.png
@@ -139,21 +378,56 @@ export class MediaProtocolService {
             return new Response('File Not Found', { status: 404 });
         }
 
-        const stat = fs.statSync(cleanPath);
+        let realPath: string;
+        try {
+            realPath = fs.realpathSync(cleanPath);
+        } catch {
+            return new Response('Forbidden: Unresolvable filesystem path', { status: 403 });
+        }
+
+        // Validate whether realPath resides within any approved root
+        const isInsideApprovedRoot = this.getApprovedRoots().some(root => {
+            try {
+                if (!fs.existsSync(root)) return false;
+                const realRoot = fs.realpathSync(root);
+                return realPath === realRoot || realPath.startsWith(realRoot + path.sep);
+            } catch {
+                return false;
+            }
+        });
+
+        // If not inside an approved root, check if an explicit valid grant matches this realPath
+        const matchingGrant = Array.from(this.grants.values()).find(
+            g => !g.revoked && Date.now() <= g.expiresAt && g.realPath === realPath
+        );
+
+        if (!isInsideApprovedRoot && !matchingGrant) {
+            // Strictly fail closed. Do not silently fall back to arbitrary local filesystem access.
+            return new Response('Forbidden: Local filesystem path is not authorized', { status: 403 });
+        }
+
+        if (matchingGrant && matchingGrant.windowId !== null && callerWindowId !== null && callerWindowId !== undefined) {
+            if (matchingGrant.windowId !== callerWindowId) {
+                return new Response('Forbidden: Cross-window media access prohibited', { status: 403 });
+            }
+        }
+
+        const stat = fs.statSync(realPath);
         if (stat.isDirectory()) {
             return new Response('Cannot serve directory', { status: 403 });
         }
 
-        const ext = path.extname(cleanPath).toLowerCase();
-        const mimeType = MIME_MAP[ext] || 'application/octet-stream';
+        const ext = path.extname(realPath).toLowerCase();
+        const mimeType = matchingGrant?.mimeType || MIME_MAP[ext] || 'application/octet-stream';
 
         // Use Electron net.fetch on file:/// URL to stream binary data efficiently
-        const fileUrl = pathToFileURL(cleanPath).toString();
+        const fileUrl = pathToFileURL(realPath).toString();
         const response = await net.fetch(fileUrl);
 
         const newHeaders = new Headers(response.headers);
         newHeaders.set('Content-Type', mimeType);
         newHeaders.set('Cache-Control', 'max-age=86400');
+        newHeaders.set('X-Content-Type-Options', 'nosniff');
         newHeaders.set('Access-Control-Allow-Origin', '*');
 
         return new Response(response.body, {
@@ -166,7 +440,7 @@ export class MediaProtocolService {
     /**
      * Serves remote/NAS files with multi-endpoint fallback, Cloudflare Access headers, and disk caching.
      */
-    private async handleRemoteMedia(urlObj: URL): Promise<Response> {
+    public async handleRemoteMedia(urlObj: URL): Promise<Response> {
         let isNas = urlObj.hostname === 'nas';
         let rawPath = '';
         let targetUrl = '';
@@ -220,7 +494,6 @@ export class MediaProtocolService {
                     headers.set('Content-Type', mimeType);
                     headers.set('X-Cache-Status', 'HIT');
                     headers.set('Access-Control-Allow-Origin', '*');
-                    console.log(`[MediaProtocol] ${urlObj.href} → resolved: ${isNas ? 'nas_storage' : 'remote_http'} (cache) → response: 200 → MIME: ${mimeType} → cache: HIT`);
                     return new Response(cachedResponse.body, { headers });
                 }
             } catch {}
@@ -278,7 +551,6 @@ export class MediaProtocolService {
                         headers.set('X-Cache-Status', 'MISS');
                         headers.set('Access-Control-Allow-Origin', '*');
 
-                        console.log(`[MediaProtocol] ${urlObj.href} → resolved: nas_storage (${base}) → response: 200 → MIME: ${mimeType} → cache: MISS (${buffer.length} bytes)`);
                         return new Response(buffer, { headers });
                     }
 
@@ -306,7 +578,6 @@ export class MediaProtocolService {
                 headers.set('Content-Type', mimeType);
                 headers.set('Content-Length', String(buffer.length));
                 headers.set('X-Cache-Status', 'MISS');
-                console.log(`[MediaProtocol] ${urlObj.href} → resolved: remote_http → response: 200 → MIME: ${mimeType} → cache: MISS (${buffer.length} bytes)`);
                 return new Response(buffer, { headers });
             } catch (fetchErr: any) {
                 console.warn(`[MediaProtocol] ${urlObj.href} → resolved: remote_http → error: ${fetchErr.message} → cache: MISS`);
@@ -347,7 +618,26 @@ export class MediaProtocolService {
         if (/^app-media:\/\//i.test(trimmed)) {
             try {
                 const u = new URL(trimmed);
-                if (u.hostname === 'local') {
+                if (u.hostname === 'grant') {
+                    const token = u.pathname.replace(/^\/+/, '').split('/')[0];
+                    const grant = this.grants.get(token);
+                    if (grant && !grant.revoked && Date.now() <= grant.expiresAt && fs.existsSync(grant.realPath)) {
+                        return {
+                            sourceType: 'local_file',
+                            normalizedSource: `app-media://grant/${token}`,
+                            exists: true,
+                            fileSize: grant.fileSize,
+                            loadDurationMs: Date.now() - t0
+                        };
+                    }
+                    return {
+                        sourceType: 'local_file',
+                        normalizedSource: `app-media://grant/${token}`,
+                        exists: false,
+                        loadDurationMs: Date.now() - t0,
+                        failureReason: 'grant_invalid_or_expired'
+                    };
+                } else if (u.hostname === 'local') {
                     return this.diagnoseImage(u.pathname);
                 } else if (u.hostname === 'nas') {
                     const cleanSub = decodePathSegments(u.pathname).replace(/^\/+/, '');
@@ -499,4 +789,3 @@ export class MediaProtocolService {
         };
     }
 }
-

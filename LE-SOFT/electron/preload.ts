@@ -531,6 +531,8 @@ contextBridge.exposeInMainWorld('electron', {
     // ─── MEDIA & IMAGE DIAGNOSTICS ───
     diagnoseImage: (rawSrc: string) => ipcRenderer.invoke('diagnose-image', rawSrc),
     resolveImageSrc: (imagePath: string) => ipcRenderer.invoke('resolve-image-src', imagePath),
+    grantLocalMediaAccess: (filePath: string, ttlMs?: number) => ipcRenderer.invoke('grant-local-media-access', filePath, ttlMs),
+    revokeLocalMediaAccess: (token: string) => ipcRenderer.invoke('revoke-local-media-access', token),
 
     // ─── NAS SMART CONNECTION MANAGER ───
     getNasConnectionStatus: () => ipcRenderer.invoke('get-nas-connection-status'),

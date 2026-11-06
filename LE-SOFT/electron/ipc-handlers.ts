@@ -7234,8 +7234,43 @@ export function registerHandlers() {
         }
     });
 
-    ipcMain.handle('resolve-image-src', (_e, imagePath: string) => {
-        return imagePath || '';
+    ipcMain.handle('resolve-image-src', (event, imagePath: string) => {
+        if (!imagePath || typeof imagePath !== 'string') return '';
+        const trimmed = imagePath.trim();
+        const isLocalPath = /^[a-zA-Z]:[\\\/]/i.test(trimmed) || /^\//.test(trimmed) || /^file:\/\//i.test(trimmed);
+        if (isLocalPath) {
+            try {
+                const { MediaProtocolService } = require('./services/media/MediaProtocolService');
+                const grant = MediaProtocolService.getInstance().grantLocalMediaAccess(trimmed, event?.sender?.id ?? null);
+                return grant.url;
+            } catch {
+                return '';
+            }
+        }
+        try {
+            const { resolveImageSrc } = require('../src/utils/imageSrc');
+            return resolveImageSrc(trimmed);
+        } catch {
+            return trimmed;
+        }
+    });
+
+    ipcMain.handle('grant-local-media-access', (event, filePath: string, ttlMs?: number) => {
+        try {
+            const { MediaProtocolService } = require('./services/media/MediaProtocolService');
+            return MediaProtocolService.getInstance().grantLocalMediaAccess(filePath, event?.sender?.id ?? null, ttlMs);
+        } catch (e: any) {
+            return { error: e.message };
+        }
+    });
+
+    ipcMain.handle('revoke-local-media-access', (_e, token: string) => {
+        try {
+            const { MediaProtocolService } = require('./services/media/MediaProtocolService');
+            return MediaProtocolService.getInstance().revokeGrant(token);
+        } catch {
+            return false;
+        }
     });
 
     // ─── NAS SMART CONNECTION MANAGER ───

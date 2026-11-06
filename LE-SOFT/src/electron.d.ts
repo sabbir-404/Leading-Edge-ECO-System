@@ -471,6 +471,8 @@ export interface ElectronAPI {
     // Media & Image Diagnostics
     diagnoseImage?: (rawSrc: string) => Promise<any>;
     resolveImageSrc?: (imagePath: string) => Promise<string>;
+    grantLocalMediaAccess?: (filePath: string, ttlMs?: number) => Promise<{ token: string; url: string; expiresAt: number } | { error: string }>;
+    revokeLocalMediaAccess?: (token: string) => Promise<boolean>;
 
     // NAS Smart Connection Manager
     getNasConnectionStatus?: () => Promise<{ status: 'Connected' | 'Reconnecting' | 'Degraded' | 'Offline'; lastSync: number; isNasOnline: boolean }>;

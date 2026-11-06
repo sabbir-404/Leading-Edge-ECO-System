@@ -247,7 +247,9 @@ import_electron.contextBridge.exposeInMainWorld("electron", {
   makePickAndUploadStagePhoto: (data) => import_electron.ipcRenderer.invoke("make-pick-and-upload-stage-photo", data),
   makePickAndUploadInvoiceAttachment: (data) => import_electron.ipcRenderer.invoke("make-pick-and-upload-invoice-attachment", data),
   makePickAndUploadBlueprint: (data) => import_electron.ipcRenderer.invoke("make-pick-and-upload-blueprint", data),
+  makePickAndUploadProductDrawing: (data) => import_electron.ipcRenderer.invoke("make-pick-and-upload-product-drawing", data),
   makeUploadInvoiceAttachmentBuffer: (data) => import_electron.ipcRenderer.invoke("make-upload-invoice-attachment-buffer", data),
+  makeAssociateOrderAttachment: (data) => import_electron.ipcRenderer.invoke("make-associate-order-attachment", data),
   // Make — Parts / Dimensions
   makeGetOrderParts: (orderId) => import_electron.ipcRenderer.invoke("make-get-order-parts", orderId),
   makeUpsertPart: (part) => import_electron.ipcRenderer.invoke("make-upsert-part", part),
@@ -296,6 +298,19 @@ import_electron.contextBridge.exposeInMainWorld("electron", {
   makeDecideProductionApproval: (data) => import_electron.ipcRenderer.invoke("make-decide-production-approval", data),
   makeRecordOrderPayment: (data) => import_electron.ipcRenderer.invoke("make-record-order-payment", data),
   makeGetOrderPayments: (orderId) => import_electron.ipcRenderer.invoke("make-get-order-payments", orderId),
+  makeCreateCostingRequest: (data) => import_electron.ipcRenderer.invoke("make-create-costing-request", data),
+  onMakeUploadProgress: (callback) => {
+    const handler = (_event, progress) => callback(progress);
+    import_electron.ipcRenderer.on("make-upload-progress", handler);
+    return () => import_electron.ipcRenderer.removeListener("make-upload-progress", handler);
+  },
+  makeGetCostingRequests: () => import_electron.ipcRenderer.invoke("make-get-costing-requests"),
+  makeUploadCostingRequestFile: (data) => import_electron.ipcRenderer.invoke("make-upload-costing-request-file", data),
+  makeUploadCostingRequestItemFile: (data) => import_electron.ipcRenderer.invoke("make-upload-costing-request-item-file", data),
+  makePickCostingProductAsset: (data) => import_electron.ipcRenderer.invoke("make-pick-costing-product-asset", data),
+  makeCompleteCostingRequestItem: (data) => import_electron.ipcRenderer.invoke("make-complete-costing-request-item", data),
+  makeDeleteCostingRequest: (data) => import_electron.ipcRenderer.invoke("make-delete-costing-request", data),
+  makeOrderFromCostingRequest: (payload) => import_electron.ipcRenderer.invoke("make-order-from-costing-request", payload),
   // License — Cloud
   checkLicenseCloud: () => import_electron.ipcRenderer.invoke("check-license-cloud"),
   activateLicenseCloud: (data) => import_electron.ipcRenderer.invoke("activate-license-cloud", data),
@@ -450,6 +465,8 @@ import_electron.contextBridge.exposeInMainWorld("electron", {
   // ─── MEDIA & IMAGE DIAGNOSTICS ───
   diagnoseImage: (rawSrc) => import_electron.ipcRenderer.invoke("diagnose-image", rawSrc),
   resolveImageSrc: (imagePath) => import_electron.ipcRenderer.invoke("resolve-image-src", imagePath),
+  grantLocalMediaAccess: (filePath, ttlMs) => import_electron.ipcRenderer.invoke("grant-local-media-access", filePath, ttlMs),
+  revokeLocalMediaAccess: (token) => import_electron.ipcRenderer.invoke("revoke-local-media-access", token),
   // ─── NAS SMART CONNECTION MANAGER ───
   getNasConnectionStatus: () => import_electron.ipcRenderer.invoke("get-nas-connection-status"),
   onNasConnectionStatusChanged: (callback) => {

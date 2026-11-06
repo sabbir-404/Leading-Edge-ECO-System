@@ -7,7 +7,7 @@ import path from 'path';
 // Mock electron
 vi.mock('electron', () => ({
     app: {
-        getPath: vi.fn(() => process.cwd() + '/tests/fixtures/temp_userdata'),
+        getPath: vi.fn(() => process.cwd() + '/tests/fixtures/temp_userdata_image_loading'),
         whenReady: vi.fn().mockResolvedValue(undefined)
     },
     protocol: {
@@ -78,7 +78,7 @@ describe('Image Loading & Protocol Resolution — Issue 1 Fixes', () => {
 
     describe('2. MediaProtocolService Safe Technical Diagnostics', () => {
         let service: MediaProtocolService;
-        const tempUserDir = path.join(process.cwd(), 'tests', 'fixtures', 'temp_userdata');
+        const tempUserDir = path.join(process.cwd(), 'tests', 'fixtures', 'temp_userdata_image_loading');
         const sampleImageDir = path.join(tempUserDir, 'test-images');
         const sampleImagePath = path.join(sampleImageDir, 'test product.png');
 
@@ -166,7 +166,7 @@ describe('Image Loading & Protocol Resolution — Issue 1 Fixes', () => {
 
         it('I2. Local cached image can still render offline when network is disconnected', async () => {
             const targetUrl = 'https://storage.lenas.me/products/desk-oak.png';
-            const cacheDir = path.join(process.cwd(), 'tests', 'fixtures', 'temp_userdata', 'image-cache');
+            const cacheDir = path.join(process.cwd(), 'tests', 'fixtures', 'temp_userdata_image_loading', 'image-cache');
             fs.mkdirSync(cacheDir, { recursive: true });
 
             // Compute cache file path matching MediaProtocolService algorithm

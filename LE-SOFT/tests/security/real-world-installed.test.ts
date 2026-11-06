@@ -39,13 +39,15 @@ describe('LESOFT v1.8.4 Real-World Clean-Install & Production Validation', () =>
     let canonicalGenSecret: string;
 
     const realAppData = process.env.APPDATA || 'C:\\Users\\sabbi\\AppData\\Roaming';
-    const installerPath = fs.existsSync(path.join(__dirname, '../../release/LESOFT-Setup-1.8.11.exe'))
-        ? path.join(__dirname, '../../release/LESOFT-Setup-1.8.11.exe')
-        : fs.existsSync(path.join(__dirname, '../../release/LESOFT Setup 1.8.4.exe'))
-        ? path.join(__dirname, '../../release/LESOFT Setup 1.8.4.exe')
-        : fs.existsSync(path.join(__dirname, '../../release/LESOFT Setup 1.8.3.exe'))
-        ? path.join(__dirname, '../../release/LESOFT Setup 1.8.3.exe')
-        : path.join(__dirname, '../../release/LESOFT Setup 1.8.2.exe');
+    const findInstaller = () => {
+        const releaseDir = path.join(__dirname, '../../release');
+        if (!fs.existsSync(releaseDir)) return '';
+        const files = fs.readdirSync(releaseDir).filter(f => /^LESOFT.*\.exe$/i.test(f) && !f.endsWith('.blockmap'));
+        if (files.length === 0) return '';
+        files.sort().reverse();
+        return path.join(releaseDir, files[0]);
+    };
+    const installerPath = findInstaller();
     const exePath = fs.existsSync(path.join(__dirname, '../../scratch/installed-app/LESOFT.exe'))
         ? path.join(__dirname, '../../scratch/installed-app/LESOFT.exe')
         : path.join(__dirname, '../../release/win-unpacked/LESOFT.exe');

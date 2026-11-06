@@ -20,8 +20,11 @@ export function resolveImageSrc(imagePath?: string | null): string {
         return trimmed;
     }
 
-    // Normalize existing app-media NAS URLs without double encoding.
+    // Normalize existing app-media URLs without double encoding.
     if (/^app-media:\/\//i.test(trimmed)) {
+        if (/^app-media:\/\/grant(?:\/|$)/i.test(trimmed)) {
+            return trimmed;
+        }
         if (/^app-media:\/\/nas(?:\/|$)/i.test(trimmed)) {
             const url = new URL(trimmed);
             const cleanSub = decodePathSegments(url.pathname).replace(/^\/+/, '');
