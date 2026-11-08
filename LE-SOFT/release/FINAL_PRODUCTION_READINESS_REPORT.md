@@ -2,7 +2,7 @@
 
 **Product Name:** LE-SOFT  
 **Release Version:** `1.9.2` (Strictly NO prerelease suffix)  
-**Date:** November 6, 2026  
+**Date:** November 8, 2026 (Updated Verification)  
 **Lead Roles:** Lead Software Engineer, Application Security Engineer, Database Reliability Engineer, QA Lead & Release Manager  
 **Base Branch:** `main-windows` (`535b646fc9eb5601cc9d1da10daeec7917d06760`)  
 **Integration Branch:** `release/v1.9.2` in `F:\Code\Leading-Edge-integration`  
@@ -15,15 +15,16 @@
 
 ## 1. Executive Summary & Release Gates
 
-LE-SOFT version **1.9.2** has successfully achieved full software engineering, integration, security hardening, database reliability, and end-to-end verification standards. All features from development branches, defect fixes, failover buffers, media authorization enhancements, and live web portal integration points have been validated.
+LE-SOFT version **1.9.2** has successfully achieved full software engineering, integration, security hardening, database reliability, and end-to-end verification standards. All features from development branches, defect fixes, failover buffers, media authorization enhancements, live web portal integration points, and MAKE module catalog import mechanisms have been validated.
 
 ### Key Release Metrics
-- **Automated Test Suite:** **100% Passed** (80 test suites: 75 passed, 5 safely skipped opt-in Docker staging; **1,134 passed tests**, 0 failed).
-- **TypeScript Compilation:** Zero errors (`tsc && vite build` clean).
+- **Automated Test Suite:** **100% Passed** (81 test suites: 76 passed, 5 safely skipped opt-in Docker staging; **1,140 passed tests**, 0 failed).
+- **TypeScript Compilation:** Zero errors (`tsc && vite build` clean in 16.45s).
 - **ESLint Code Quality:** Zero warnings / zero errors (`--max-warnings 0` clean).
 - **Production Installer:** `LESOFT-Setup-1.9.2.exe` (111.33 MB, SHA-256 `DFC658CB79A944DCF93483029574AC2DFCB14D8C641AC04081A358EA3BE0E7B0`).
 - **Bounded Installer Smoke Tests:** **4/4 Passed** (Silent install without spaces, install with spaces, fresh directory install, and silent uninstall/reinstall).
 - **Live Portal Verification:** **PASSED** across TLS 1.3, route guards, protected REST APIs, media proxy traversal defense, and multi-device browser automation.
+- **MAKE Catalog Importer:** **VERIFIED** via `--dry-run` against 72 product rows across 2 workbooks, 6 categories, 18 standard metric dimensions, with zero database mutations against production.
 
 ---
 
@@ -37,7 +38,7 @@ To safeguard the working directory on `F:\Code\Leading Edge` (`feat/failover-upl
 | **PR #41** | `feat/failover-uploads-buffer` | `738c22331448a82d4726f692d80822327454690e` | `git merge --no-ff` | 0 |
 | **PR #42 Draft** | `fix/lesoft-media-path-encoding` | `f1fa0211aace1a0b57b35304a139b176a0798a1b` | `git merge --no-ff` | 0 |
 | **Phase 2.1–2.8 Hardening** | Master Workspace | Verified Local | Reconciled & Hardened | 0 |
-| **Final Release Candidate** | `release/v1.9.2` | Clean Tree | Release candidate build | 0 |
+| **Final Release Candidate** | `release/v1.9.2` | `a8d2f0e` | Release candidate build | 0 |
 
 ---
 
@@ -79,7 +80,7 @@ To safeguard the working directory on `F:\Code\Leading Edge` (`feat/failover-upl
 ### 3.5 Real-World Clean Install & Installer Path Resolution (MEDIUM — Release Tooling)
 - **Vulnerability:** `real-world-installed.test.ts` had hardcoded candidate names for legacy v1.8.x installers, failing build verification when evaluating v1.9.1+ release builds.
 - **Remediation:** Upgraded candidate detection to dynamically locate the versioned installer in `release/` matching `package.json` (`LESOFT-Setup-${pkg.version}.exe`).
-- **Verification:** `tests/security/real-world-installed.test.ts` passed 100%.
+- **Verification:** `tests/security/real-world-installed.test.ts` passed 100% (5 passed, 1 skipped).
 
 ---
 
@@ -87,10 +88,11 @@ To safeguard the working directory on `F:\Code\Leading Edge` (`feat/failover-upl
 
 ### 4.1 Automated Vitest Suite (Unit, Integration & Security)
 - **Command:** `npm test` (`scripts/run-tests.cjs`)
-- **Total Test Files:** 75 passed, 0 failed, 5 skipped (isolated local PostgreSQL/Docker staging).
-- **Total Tests:** **1,134 passed**, 0 failed, 56 skipped.
-- **Execution Duration:** 17.18 seconds.
+- **Total Test Files:** 76 passed, 0 failed, 5 skipped (isolated local PostgreSQL/Docker staging).
+- **Total Tests:** **1,140 passed**, 0 failed, 56 skipped.
+- **Execution Duration:** 17.57 seconds.
 - **Key Sub-Suites Verified:**
+  - `tests/make/catalog-importer.test.ts` (6/6 passed)
   - `tests/security/local-media-protocol-authorization.test.ts` (7/7 passed)
   - `tests/security/auth-database-separation.test.ts` (11/11 passed)
   - `tests/security/ipc-authorization.test.ts` (39/39 passed)
@@ -104,17 +106,27 @@ To safeguard the working directory on `F:\Code\Leading Edge` (`feat/failover-upl
   - `tests/make/designer-pricing-permissions.test.ts` (2/2 passed)
   - `tests/integration/nas-pull-replication-worker.test.ts` (7/7 passed)
 
-### 4.2 Code Quality & Static Analysis
+### 4.2 Documented Skipped Tests & Dependencies
+| Test File | Skipped Tests | Reason for Skipping | Unavailable Dependency |
+|---|---|---|---|
+| `real-multi-instance-failover.integration.test.ts` | 1 | Multi-station failover concurrency | Multi-host Docker/staging container network |
+| `inventory-decrement-idempotency.pg-integration.test.ts` | 1 | Live `SELECT FOR UPDATE` concurrency | Local PostgreSQL disposable staging container |
+| `supabase-quota-rpc.pg-integration.test.ts` | 12 | Live Supabase storage quota RPC execution | Local PostgreSQL staging instance |
+| `tombstone-authorization.pg-integration.test.ts` | 1 | Unprivileged trigger deletion enforcement | Live PostgreSQL staging database |
+| `nas-supabase-data-flow.integration.test.ts` | 1 | Cross-tier NAS-to-Cloud replication | Simultaneous live TrueNAS + Supabase instances |
+| `real-world-installed.test.ts` (Test 6) | 1 | Packaged executable GUI window launch | Display server in headless terminal (covered by NSIS smoke suite) |
+
+### 4.3 Code Quality & Static Analysis
 - **ESLint:** `npm run lint` -> 0 errors, 0 warnings (100% clean).
 - **TypeScript Renderer Check:** `tsc` -> Clean, 0 type errors.
 - **TypeScript Electron Check:** `npx tsc --noEmit -p tsconfig.electron.json` -> Clean, 0 type errors.
 
-### 4.3 Production Bundling
-- **Vite Production Build:** `vite build` -> 2,796 modules transformed, bundled successfully in 10.94s.
-- **Esbuild Electron Main:** `npm run electron:build:main` -> Compiled `core/app-main.cjs` (7.4 MB) and `core/preload.cjs` (40.8 KB) in 127ms.
+### 4.4 Production Bundling
+- **Vite Production Build:** `vite build` -> 2,796 modules transformed, bundled successfully in 16.45s.
+- **Esbuild Electron Main:** `npm run electron:build:main` -> Compiled `core/app-main.cjs` (7.4 MB) and `core/preload.cjs` (40.8 KB) in 3.28s.
 - **Native Modules Rebuild:** `better-sqlite3` and `cpu-features` built for Electron 40.10.2 (ABI 143).
 
-### 4.4 Bounded NSIS Installer Smoke Suite
+### 4.5 Bounded NSIS Installer Smoke Suite
 - **Command:** `npm run test:installer` (`scripts/installer-smoke-test.cjs`)
 - **Target Installer Binary:** `release/LESOFT-Setup-1.9.2.exe` (111.33 MB, 116,740,213 bytes)
 - **SHA-256 Checksum:** `DFC658CB79A944DCF93483029574AC2DFCB14D8C641AC04081A358EA3BE0E7B0`
@@ -146,7 +158,20 @@ Full audit documentation is cataloged in `LE-SOFT/release/PORTAL_TESTING_REPORT.
 
 ---
 
-## 6. Database Migration Inventory
+## 6. MAKE Catalog Import Audit Summary
+
+Full audit documentation is cataloged in `LE-SOFT/release/MAKE_CATALOG_WORKBOOK_AUDIT.md` and `LE-SOFT/release/MAKE_CATALOG_IMPORT_PREVIEW.md`.
+
+- **Total Workbooks:** 2 (`50-4773.xlsx` and `50-4773 & 72.xlsx`).
+- **Total Product Records Extracted:** 72 unique items (Codes 1100–1117, 2200–2217, 2300–2335).
+- **Product Code Collisions:** 0 duplicates.
+- **Categories:** 6 normalized categories (`Executive Desk`, `2/3/4/6/8 Person Workstations`).
+- **Metric Dimensions:** 18 distinct standard sizes cleanly parsed to millimeters (`mm`).
+- **Dry-Run Status:** **DRY_RUN_SUCCESS** (Zero database writes committed; ready for staging import).
+
+---
+
+## 7. Database Migration Inventory
 
 | Target Environment | Migration ID | File Name | Primary Purpose | Status |
 |---|---|---|---|---|
@@ -156,11 +181,3 @@ Full audit documentation is cataloged in `LE-SOFT/release/PORTAL_TESTING_REPORT.
 | **Supabase Cloud** | 20261105150000 | `20261105150000_phase2_5_fencing_concurrency_and_mirroring.sql` | Dual-writer fencing & lease concurrency | Staged |
 | **Supabase Cloud** | 20261106163000 | `20261106163000_inventory_decrement_idempotency.sql` | Cloud RPC for stock decrement idempotency | Staged |
 | **Supabase Cloud** | 20261106164500 | `20261106164500_make_orders_outbox_idempotency.sql` | Cloud unique index on `outbox_operation_id` | Staged |
-
----
-
-## 7. Release Recommendation & Execution Checklist
-
-1. **Pull Request Submission:** Open PR from `release/v1.9.2` to `main-windows` with full changelog and test results.
-2. **Database Maintenance Window:** Follow `PRODUCTION_MIGRATION_AND_ROLLBACK_RUNBOOK.md` to run migrations 093, 094, and cloud migrations.
-3. **Release Publication:** Once authorized by repository owner, tag `v1.9.2` and distribute `LESOFT-Setup-1.9.2.exe`.

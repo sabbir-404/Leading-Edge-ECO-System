@@ -118,3 +118,4 @@ The live HTML payload and JavaScript bundles served at `/login` were scanned for
 While the portal is in a secure, production-ready state, the following two operational enhancements are recommended:
 1. **Enable Cloudflare HSTS:** Navigate to Cloudflare Dashboard -> SSL/TLS -> Edge Certificates -> HTTP Strict Transport Security (HSTS) and enable max-age of 12 months with subdomains included.
 2. **Periodic SSL Renewal Tracking:** Ensure automated certificate renewal is active on Google Trust Services prior to January 20, 2027 expiration.
+

@@ -14,6 +14,9 @@ describe('MAKE designer price editing permissions', () => {
     const query: any = {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockResolvedValue({ data: [{ id: 10 }], error: null }),
+      update: vi.fn().mockReturnThis(),
+      insert: vi.fn().mockResolvedValue({ error: null }),
       maybeSingle: vi.fn().mockResolvedValue({ data: currentOrder, error: null })
     };
     vi.mocked(supabase.from).mockReturnValue(query);
