@@ -48,6 +48,13 @@ yarn-error.*
 Stock ss.csv
 
 # WordPress Plugin generated zips
+*.zip
+
+# Agent and safety backup directories
+BACKUP_*
+.agents/
+skills-lock.json
+
 wordpress-plugin/**/*.zip
 
 # Scratch files

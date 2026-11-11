@@ -3,7 +3,7 @@
 **Audit Date:** November 8, 2026  
 **Source Directory:** `F:\Code\Leading Edge\LE-SOFT\MAKE-module-data`  
 **Auditor:** Senior Software Architect, QA Lead & Database Reliability Engineer  
-**Status:** **INSPECTED & AUDITED — MACHINE VERIFIED**  
+**Status:** **INSPECTED, AUDITED & RECONCILED — MACHINE VERIFIED**  
 
 ---
 
@@ -83,17 +83,17 @@ Both workbooks share an identical sheet structure:
 
 ## 6. Duplicate & Collision Analysis
 
-- **Product Code Uniqueness:** All 72 product codes are distinct. No duplicate codes exist within either file or across both files.
+- **Product Code Uniqueness:** All 72 product codes are distinct. No duplicate codes exist within either file or across both files. Schema migration `052` enforces `product_code VARCHAR(50) UNIQUE NOT NULL`.
 - **Natural Dimension Overlaps:** Across the 3 series (2200, 2300, 2318), the 18 physical sizes repeat exactly. This reflects the standard furniture modularity: each physical size is offered in different leg configurations (2-leg, 2-leg + 1-middle, 2-leg + 2-middle, 2-leg + 3-middle) and electrical options (standard vs. power drain).
 
 ---
 
-## 7. Missing Value & Anomaly Report
+## 7. Missing Value & Anomaly Policy Report
 
-| Finding Type | Product Code | Source File & Row | Field | Value | Anomaly Assessment & Recommendation |
+| Finding Type | Product Code | Source File & Row | Field | Raw Value | Policy, Assessment & Resolution |
 |---|---|---|---|---|---|
-| **Missing Prices** | `2200` to `2217` (18 items) | `50-4773 & 72.xlsx` Rows 2–19 | `Cost Price`, `Sale Price` | `null` | **Expected / Designer Gated:** Model 50-4772 is entered as unpriced catalog specifications. The LE-SOFT application requires a Furniture Designer to review and assign cost/sale prices prior to order placement. |
-| **Data Typo / Negative Margin** | `2331` | `50-4773 & 72.xlsx` Row 51 | `Cost Price` | `104,850` | **Data Entry Typo:** Sale price is `14,670`, but Cost Price was entered as `104,850` (extra zero in source Excel). Normal cost for 3-Person 3550x750 desk is ~`10,485`. Flagged in import warnings. |
+| **Missing Prices** | `2200` to `2217` (18 items) | `50-4773 & 72.xlsx` Rows 2–19 | `Cost Price`, `Sale Price` | `null` | **Zero Invention Policy:** Model 50-4772 is imported with `cost_price: null` and `sale_price: null`. Zero arbitrary prices are invented. Application gates in `MakePricingService` and `MakeOrderService` prevent order finalization without designer-approved pricing. |
+| **Data Typo / Negative Margin** | `2331` | `50-4773 & 72.xlsx` Row 51 | `Cost Price` | `104,850` | **Anomaly Quarantine Policy:** Sale price is `14,670`, while raw cost price is entered as `104,850`. The suggested cost of `10,485` is an unverified inference, not an authorized source correction. The importer strictly preserves `104,850` in the audit provenance, imports `cost_price: null`, flags `requires_pricing_review: true`, and requires explicit administrative approval before setting the corrected price. |
 
 ---
 
@@ -124,24 +124,25 @@ All 18 distinct sizes were successfully parsed into metric components:
 
 ---
 
-## 9. Existing LE-SOFT Database Mapping
+## 9. Reconciled Relational Database Architecture
 
 ```
 Excel Workbook Rows (72 Products)
        │
        ├── Col 4: Categories ────────► public.make_product_categories (6 categories)
        │                                     ▲
-       │                                     │ (Foreign Key & Junction)
-       ├── Col 1-6: Product Info ────► public.make_products (72 products)
+       │                                     │ (Foreign Key & make_product_category_links)
+       ├── Col 1-6: Product Info ────► public.make_products (72 products, UNIQUE product_code)
        │                                     │
-       │                                     ▼
+       │                                     ▼ (Foreign Key & make_product_size_links)
        ├── Col 8: Product Size ──────► public.make_product_sizes (18 unique sizes)
        │
-       └── Col 7: Specifications ────► public.make_product_specifications (1 frame spec)
+       └── Col 7: Specifications ────► public.make_product_specifications (1 shared frame spec)
+                                             │ (Direct join & make_product_specification_links)
 ```
 
-1. **`make_product_categories`:** Seeded with the 6 normalized categories; `make_products.category_id` references the primary key.
-2. **`make_products`:** Seeded with the 72 product rows. Existing physical inventory in `products` is never touched.
-3. **`make_product_sizes`:** Seeded with the 18 parsed metric sizes (L, W, H, unit = 'mm').
-4. **`make_product_specifications`:** Seeded with the metal box tube specification.
-5. **Junction Links:** `make_product_category_links` and `make_product_size_links` link the normalized entities.
+1. **`make_product_categories`:** Seeded with the 6 normalized categories; `make_products.category_id` references the primary key. Junction table `make_product_category_links` (`product_id, category_id`) provides normalized filtering.
+2. **`make_products`:** Seeded with the 72 product rows. Existing physical inventory in `products` is never touched. Enforces `product_code UNIQUE NOT NULL`.
+3. **`make_product_sizes`:** Seeded with the 18 parsed metric sizes (L, W, H, unit = 'mm'). Linked via `make_products.size_id` and junction table `make_product_size_links`.
+4. **`make_product_specifications`:** Seeded with the unified metal box tube specification. Linked via `make_product_specification_links` AND direct per-product rows for 100% query compatibility across PostgREST and failover engines.
+5. **Conflict Resolution Engine:** Importer enforces strict non-destructive logic: new codes are inserted; existing codes are compared; populated prices and specifications are strictly preserved; blank Excel cells never overwrite populated fields; conflicts are quarantined for review.

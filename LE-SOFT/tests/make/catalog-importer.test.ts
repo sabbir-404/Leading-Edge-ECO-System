@@ -1,6 +1,77 @@
 import { describe, expect, it } from 'vitest';
-import path from 'path';
-import { MakeCatalogImporter, parseDimensions, extractCellValue } from '../../scripts/import-make-catalog.cjs';
+import { MakeCatalogImporter, parseDimensions, extractCellValue, maskCredentials } from '../../scripts/import-make-catalog.cjs';
+
+class MockStagingDatabaseClient {
+    public __mockEnvironment = {
+        db_name: 'lesoft_staging',
+        session_user: 'staging_admin',
+        server_ip: '127.0.0.1',
+        server_port: 5432,
+        pg_version: 'PostgreSQL 15.4'
+    };
+
+    public categories: any[] = [];
+    public sizes: any[] = [];
+    public specifications: any[] = [];
+    public products: any[] = [];
+    public categoryLinks: any[] = [];
+    public sizeLinks: any[] = [];
+    public specLinks: any[] = [];
+    public productOwnedSpecs: any[] = [];
+
+    async getCategoryByName(name: string) {
+        return this.categories.find(c => c.name.toLowerCase() === name.toLowerCase()) || null;
+    }
+    async insertCategory(cat: any) {
+        const id = this.categories.length + 1;
+        const record = { id, ...cat };
+        this.categories.push(record);
+        return record;
+    }
+
+    async getSizeByLabel(label: string) {
+        return this.sizes.find(s => s.size_label === label) || null;
+    }
+    async insertSize(size: any) {
+        const id = this.sizes.length + 1;
+        const record = { id, ...size };
+        this.sizes.push(record);
+        return record;
+    }
+
+    async getSpecificationByName(name: string) {
+        return this.specifications.find(s => s.spec_name === name) || null;
+    }
+    async insertSpecification(spec: any) {
+        const id = this.specifications.length + 1;
+        const record = { id, ...spec };
+        this.specifications.push(record);
+        return record;
+    }
+
+    async getProductByCode(code: string) {
+        return this.products.find(p => p.product_code === code) || null;
+    }
+    async insertProduct(prod: any) {
+        const id = this.products.length + 1;
+        const record = { id, ...prod };
+        this.products.push(record);
+        return record;
+    }
+
+    async linkProductCategory(productId: number, categoryId: number) {
+        this.categoryLinks.push({ product_id: productId, category_id: categoryId });
+    }
+    async linkProductSize(productId: number, sizeId: number) {
+        this.sizeLinks.push({ product_id: productId, size_id: sizeId });
+    }
+    async linkProductSpecification(productId: number, specId: number) {
+        this.specLinks.push({ product_id: productId, spec_id: specId });
+    }
+    async insertProductOwnedSpec(productId: number, spec: any) {
+        this.productOwnedSpecs.push({ product_id: productId, ...spec });
+    }
+}
 
 describe('MAKE Catalog Importer & Dimension Parser', () => {
     it('parses standard 3D dimensions (L x W x H mm) accurately', () => {
@@ -43,12 +114,17 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
         expect(extractCellValue(null)).toBeNull();
     });
 
-    it('strictly forbids database writes against production targets', () => {
+    it('strictly forbids database writes against production targets and masks credentials', () => {
         const importer = new MakeCatalogImporter({ dryRun: false });
         expect(() => importer.assertNonProductionTarget('https://portal.leadingedge.com.bd/api')).toThrow(/CRITICAL SAFETY ABORT/);
-        expect(() => importer.assertNonProductionTarget('postgresql://postgres@db.lenas.me:5432/lesoft')).toThrow(/CRITICAL SAFETY ABORT/);
+        expect(() => importer.assertNonProductionTarget('postgresql://postgres:secretpass@db.lenas.me:5432/lesoft')).toThrow(/CRITICAL SAFETY ABORT/);
         expect(() => importer.assertNonProductionTarget('https://production-cluster.supabase.co')).toThrow(/CRITICAL SAFETY ABORT/);
         expect(() => importer.assertNonProductionTarget('postgresql://postgres@127.0.0.1:54322/staging')).not.toThrow();
+
+        // Verify credential masking
+        const masked = maskCredentials('postgresql://user:SuperSecret123@aws-0.pooler.supabase.com:5432/postgres');
+        expect(masked).not.toContain('SuperSecret123');
+        expect(masked).toContain('********');
     });
 
     it('runs a complete dry-run on MAKE-module-data without any database mutations', async () => {
@@ -84,9 +160,116 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
         const unpriced = report.validationWarnings.filter((w: any) => w.reason.includes('Unpriced item'));
         expect(unpriced.length).toBe(18);
 
-        // 1 negative margin item (cost 104850 > sale 14670)
-        const typoItem = report.validationWarnings.find((w: any) => w.record.product_code === '2331');
-        expect(typoItem).toBeDefined();
-        expect(typoItem.reason).toContain('Negative margin');
+        // Product 2331 pricing anomaly handled safely (cost null, requires_pricing_review true)
+        const prod2331 = report.plannedInserts.products.find((p: any) => p.product_code === '2331');
+        expect(prod2331).toBeDefined();
+        expect(prod2331.cost_price).toBeNull(); // Not imported as approved price
+        expect(prod2331.raw_cost_preserved).toBe(104850); // Preserved in audit
+        expect(prod2331.requires_pricing_review).toBe(true);
+        expect(prod2331.pricing_review_metadata.pricing_review_status).toBe('PENDING_APPROVAL');
+
+        // Zero writes
+        expect(report.executionSummary.databaseWritesCommitted).toBe(0);
+    });
+
+    it('executes live staging import with safe conflict handling and verifies idempotency', async () => {
+        const mockDb = new MockStagingDatabaseClient();
+        const importer = new MakeCatalogImporter({
+            dryRun: false,
+            dbClient: mockDb,
+            targetEnv: 'staging'
+        });
+
+        // ── FIRST EXECUTION: Initial Import ──────────────────────────────────
+        const firstReport = await importer.execute();
+        expect(firstReport.status).toBe('COMPLETED');
+        expect(firstReport.stagingEnvironmentIdentity.database).toBe('lesoft_staging');
+        expect(firstReport.executionSummary.categoriesInserted).toBe(6);
+        expect(firstReport.executionSummary.sizesInserted).toBe(18);
+        expect(firstReport.executionSummary.specificationsInserted).toBe(1);
+        expect(firstReport.executionSummary.productsInserted).toBe(72);
+        expect(firstReport.executionSummary.productsSkipped).toBe(0);
+        expect(firstReport.executionSummary.productsQuarantined).toBe(0);
+
+        // Verify populated collections
+        expect(mockDb.categories.length).toBe(6);
+        expect(mockDb.sizes.length).toBe(18);
+        expect(mockDb.products.length).toBe(72);
+        expect(mockDb.categoryLinks.length).toBe(72);
+        expect(mockDb.sizeLinks.length).toBe(72);
+        expect(mockDb.specLinks.length).toBe(72);
+        expect(mockDb.productOwnedSpecs.length).toBe(72);
+
+        // Verify Product 2331 in mock database
+        const p2331 = mockDb.products.find(p => p.product_code === '2331');
+        expect(p2331).toBeDefined();
+        expect(p2331.cost_price).toBeNull();
+        expect(p2331.sale_price).toBe(14670);
+
+        // Verify unpriced 50-4772 in mock database (e.g. 2200)
+        const p2200 = mockDb.products.find(p => p.product_code === '2200');
+        expect(p2200).toBeDefined();
+        expect(p2200.cost_price).toBeNull();
+        expect(p2200.sale_price).toBeNull();
+
+        // ── SECOND EXECUTION: Idempotency Verification ───────────────────────
+        const secondImporter = new MakeCatalogImporter({
+            dryRun: false,
+            dbClient: mockDb,
+            targetEnv: 'staging'
+        });
+        const secondReport = await secondImporter.execute();
+
+        expect(secondReport.status).toBe('COMPLETED');
+        // Idempotency: 0 duplicates created, all 72 skipped/preserved
+        expect(secondReport.executionSummary.productsInserted).toBe(0);
+        expect(secondReport.executionSummary.categoriesInserted).toBe(0);
+        expect(secondReport.executionSummary.sizesInserted).toBe(0);
+        expect(secondReport.executionSummary.productsSkipped).toBe(72);
+        expect(secondReport.executionSummary.productsQuarantined).toBe(0);
+        expect(mockDb.products.length).toBe(72); // Exactly 72 products, no duplicates!
+    });
+
+    it('quarantines conflicting product records instead of silently overwriting them', async () => {
+        const mockDb = new MockStagingDatabaseClient();
+        // Seed an existing product with a manual price override and modified name
+        mockDb.products.push({
+            id: 999,
+            product_code: '1100',
+            product_name: 'Manually Modified Desk Frame',
+            cost_price: 9999.00, // Differs from Excel 6250.00
+            sale_price: 15000.00,
+            is_active: true
+        });
+
+        const importer = new MakeCatalogImporter({
+            dryRun: false,
+            dbClient: mockDb,
+            targetEnv: 'staging'
+        });
+
+        const report = await importer.execute();
+        expect(report.executionSummary.productsQuarantined).toBe(1);
+        expect(report.quarantinedProducts.length).toBe(1);
+        expect(report.quarantinedProducts[0].product_code).toBe('1100');
+        expect(report.quarantinedProducts[0].conflicts.some((c: string) => c.includes('cost_price conflict'))).toBe(true);
+
+        // Ensure the existing database row was strictly preserved and NOT overwritten
+        const existing = mockDb.products.find(p => p.product_code === '1100');
+        expect(existing.cost_price).toBe(9999.00);
+        expect(existing.product_name).toBe('Manually Modified Desk Frame');
+    });
+
+    it('refuses execution if database identity is not on the approved staging allowlist', async () => {
+        const rogueDb = new MockStagingDatabaseClient();
+        rogueDb.__mockEnvironment.db_name = 'production_backup_db';
+
+        const importer = new MakeCatalogImporter({
+            dryRun: false,
+            dbClient: rogueDb,
+            targetEnv: 'staging'
+        });
+
+        await expect(importer.execute()).rejects.toThrow(/not on the approved staging allowlist/);
     });
 });

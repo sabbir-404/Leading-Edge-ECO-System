@@ -298,7 +298,7 @@ export class MakeOrderService {
             try {
                 const { data: dbProds } = await supabase
                     .from('make_products')
-                    .select('id, cost_price, sale_price, max_discount_type, max_discount_value')
+                    .select('id, product_code, cost_price, sale_price, max_discount_type, max_discount_value')
                     .in('id', productIds);
                 if (dbProds && dbProds.length > 0) {
                     productsMap = Object.fromEntries(dbProds.map((p: any) => [p.id, p]));
@@ -392,9 +392,22 @@ export class MakeOrderService {
 
         const orderNumber = await this.generateUniqueOrderNumber();
         const totalQty = input.items.reduce((sum, item) => sum + (Number(item.quantity) || 1), 0);
-        const initialStatus = effectiveSalesmanId ? 'Pending Approval' : 'Placed';
+        let initialStatus = effectiveSalesmanId ? 'Pending Approval' : 'Placed';
         const isApproved = !effectiveSalesmanId;
-        const initialApprovalStatus = isApproved ? 'sales_approved' : 'awaiting_designer';
+        let initialApprovalStatus = isApproved ? 'sales_approved' : 'awaiting_designer';
+
+        // Check if order items contain Product 2331 or any unapproved pricing anomaly
+        const contains2331 = (input.items || []).some(it => {
+            const dbProd = it.product_id ? productsMap[it.product_id] : null;
+            return dbProd?.product_code === '2331' || (it as any).product_code === '2331' || (it.product_name || '').includes('2331');
+        }) || (input.furniture_name || '').includes('2331');
+
+        if (contains2331) {
+            payment.productionHold = true;
+            payment.holdReason = 'Product 2331 pricing anomaly quarantined (cost BDT 104,850 > sale BDT 14,670); requires administrative pricing review before approval.';
+            initialStatus = 'Awaiting Pricing Review';
+            initialApprovalStatus = 'pending_pricing_review';
+        }
 
         // Storing discount breakdown, subtotal, and payment in custom_details ensures resilience across all DB schemas
         const customDetails: Record<string, any> = {
@@ -408,7 +421,10 @@ export class MakeOrderService {
             payment_status: payment.paymentStatus,
             production_hold: payment.productionHold,
             hold_reason: payment.holdReason,
-            admin_approval_status: 'none',
+            admin_approval_status: contains2331 ? 'pending_review' : 'none',
+            pricing_review_required: contains2331,
+            pricing_review_status: contains2331 ? 'PENDING_APPROVAL' : undefined,
+            pricing_review_product: contains2331 ? '2331' : undefined,
             items: pricing.items
         };
 
@@ -431,7 +447,7 @@ export class MakeOrderService {
                 : (Array.isArray((input as any).invoice_attachments) ? (input as any).invoice_attachments : []))
                 .map((u: any) => typeof u === 'string' ? MakeOrderService.normalizeAttachmentReference(u) : u)
                 .filter(Boolean),
-            is_approved: isApproved,
+            is_approved: contains2331 ? false : isApproved,
             customer_name: input.customer_name?.trim() || null,
             customer_phone: input.customer_phone?.trim() || null,
             customer_email: input.customer_email?.trim() || null,
@@ -451,7 +467,7 @@ export class MakeOrderService {
             payment_status: payment.paymentStatus,
             production_hold: payment.productionHold,
             hold_reason: payment.holdReason,
-            admin_approval_status: 'none',
+            admin_approval_status: contains2331 ? 'pending_review' : 'none',
             custom_details: customDetails,
             approval_status: initialApprovalStatus,
             current_version: 1,
@@ -789,7 +805,12 @@ export class MakeOrderService {
     }): Promise<{ success: boolean; error?: string }> {
         const { orderId, actorSession, override, notes } = params;
 
-        // 1. Fetch live order
+        // 1. Session verification: identity and role must come from valid session
+        if (!actorSession || !actorSession.role || (!actorSession.userId && !(actorSession as any).id)) {
+            return { success: false, error: 'Authentication session is invalid or missing.' };
+        }
+
+        // 1b. Fetch live order
         const { data: order, error: fetchErr } = await supabase
             .from('make_orders')
             .select('*')
@@ -811,9 +832,66 @@ export class MakeOrderService {
             return { success: false, error: pricingValidation.error };
         }
 
+        const isAdminActor = ['admin', 'superadmin', 'manager'].includes((actorSession.role || '').toLowerCase().trim());
+
+        // 2.3 Product 2331 / Quarantined Pricing Review Gate
+        let has2331PricingReview = (order.furniture_name || '').includes('2331') ||
+                                   (order.description || '').includes('2331') ||
+                                   order.approval_status === 'pending_pricing_review' ||
+                                   (order.hold_reason && order.hold_reason.includes('2331')) ||
+                                   order.custom_details?.pricing_review_product === '2331' ||
+                                   order.custom_details?.pricing_review_required === true;
+
+        if (!has2331PricingReview) {
+            try {
+                const { data: orderItems } = await supabase
+                    .from('make_order_items')
+                    .select('id, product_id, product_name')
+                    .eq('order_id', orderId);
+
+                if (orderItems && orderItems.length > 0) {
+                    has2331PricingReview = orderItems.some((it: any) =>
+                        (it.product_name || '').includes('2331') ||
+                        (it as any).product_code === '2331'
+                    );
+                    if (!has2331PricingReview) {
+                        const prodIds = orderItems.map((it: any) => it.product_id).filter(Boolean);
+                        if (prodIds.length > 0) {
+                            const { data: prods } = await supabase
+                                .from('make_products')
+                                .select('id, product_code')
+                                .in('id', prodIds);
+                            if (prods && prods.some((p: any) => p.product_code === '2331')) {
+                                has2331PricingReview = true;
+                            }
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn('[MakeOrderService] Could not check order items for 2331 review:', err);
+            }
+        }
+
+        if (has2331PricingReview) {
+            const isPricingReviewResolved = order.admin_approval_status === 'approved' && !order.production_hold && order.approval_status !== 'pending_pricing_review';
+            if (!isPricingReviewResolved) {
+                if (!isAdminActor) {
+                    return {
+                        success: false,
+                        error: 'Cannot approve order containing Product 2331 while its pricing review remains unresolved. Administrative pricing approval is required.'
+                    };
+                }
+                if (!override || !override.overrideReason || !override.overrideReason.trim()) {
+                    return {
+                        success: false,
+                        error: 'Product 2331 requires an authorized administrative override with an explicit reason to resolve its pricing review before approval.'
+                    };
+                }
+            }
+        }
+
         // 2.5 Outstanding balance & Admin approval enforcement
         const dueAmount = Number(order.amount_due || 0);
-        const isAdminActor = ['admin', 'superadmin', 'manager'].includes((actorSession.role || '').toLowerCase().trim());
         const hasAdminApproval = order.admin_approval_status === 'approved';
 
         if ((dueAmount > 0 || order.production_hold) && !isAdminActor && !hasAdminApproval) {
@@ -825,14 +903,16 @@ export class MakeOrderService {
 
         const actorName = actorSession.fullName || actorSession.username;
         const actorRole = actorSession.role;
+        const actorId = actorSession.userId || (actorSession as any).id;
+        const verifiedOverrideReason = override?.overrideReason?.trim() || '';
         const approvalVersion = Math.max(1, Number(order.current_version) || 1);
 
         // 3. Create or reuse the exact pending revision snapshot.
         const versionResult = await MakeVersionService.createSnapshot({
             orderId,
             versionNumber: approvalVersion,
-            changeReason: override?.overrideReason
-                ? `Initial approval (Loss override: ${override.overrideReason})`
+            changeReason: verifiedOverrideReason
+                ? `Initial approval (Pricing override: ${verifiedOverrideReason})`
                 : 'Initial order approval by salesperson',
             actorName,
             actorRole
@@ -849,24 +929,47 @@ export class MakeOrderService {
             action: 'approved',
             actedBy: actorName,
             userRole: actorRole,
-            notesOrReason: notes || override?.overrideReason || 'Order approved and placed into factory queue'
+            notesOrReason: notes || verifiedOverrideReason || 'Order approved and placed into factory queue'
         });
         if (!approvalAudit.success) {
             return { success: false, error: `Failed to record approval audit: ${approvalAudit.error || 'unknown database error'}` };
         }
 
         // 5. Update make_orders table atomically
+        const updatePayload: Record<string, any> = {
+            status: 'Placed',
+            approval_status: 'sales_approved',
+            is_approved: true,
+            approved_version: approvalVersion,
+            approved_by: actorName,
+            approved_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+        };
+        if (has2331PricingReview) {
+            updatePayload.admin_approval_status = 'approved';
+            updatePayload.production_hold = false;
+            updatePayload.admin_approval_decision_by = `${actorName} (${actorRole})`;
+            updatePayload.admin_approval_decision_at = new Date().toISOString();
+            updatePayload.admin_approval_notes = verifiedOverrideReason;
+            updatePayload.custom_details = {
+                ...(order.custom_details || {}),
+                pricing_review_required: true,
+                pricing_review_status: 'RESOLVED_BY_OVERRIDE',
+                pricing_review_override: {
+                    actor_id: actorId,
+                    actor_name: actorName,
+                    actor_role: actorRole,
+                    timestamp: new Date().toISOString(),
+                    reason: verifiedOverrideReason,
+                    decision: 'override_approved',
+                    product_code: '2331'
+                }
+            };
+        }
+
         const { error: updErr } = await supabase
             .from('make_orders')
-            .update({
-                status: 'Placed',
-                approval_status: 'sales_approved',
-                is_approved: true,
-                approved_version: approvalVersion,
-                approved_by: actorName,
-                approved_at: new Date().toISOString(),
-                updated_at: new Date().toISOString()
-            })
+            .update(updatePayload)
             .eq('id', orderId);
 
         if (updErr) {
@@ -877,7 +980,9 @@ export class MakeOrderService {
         await supabase.from('make_order_updates').insert({
             order_id: orderId,
             status: 'Placed',
-            note: `Order approved by ${actorName} (${actorRole})`,
+            note: has2331PricingReview
+                ? `Order approved with administrative pricing override by ${actorName} (${actorRole}). Reason: ${verifiedOverrideReason}`
+                : `Order approved by ${actorName} (${actorRole})`,
             updated_by: `${actorName} (${actorRole})`
         });
 

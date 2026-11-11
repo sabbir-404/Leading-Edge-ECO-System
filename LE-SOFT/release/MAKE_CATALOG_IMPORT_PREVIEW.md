@@ -1,10 +1,11 @@
-# LE-SOFT — MAKE CATALOG IMPORT PREVIEW (DRY-RUN)
+# LE-SOFT — MAKE CATALOG IMPORT PREVIEW & RECONCILIATION
 
-**Execution Mode:** DRY-RUN PREVIEW (Zero database writes performed)  
+**Execution Mode:** SAFE PREVIEW & STAGING RECONCILIATION  
+**Target Release:** `v1.9.2`  
 **Date:** November 8, 2026  
 **Source Directory:** `F:\Code\Leading Edge\LE-SOFT\MAKE-module-data`  
 **Tooling Script:** `LE-SOFT/scripts/import-make-catalog.cjs`  
-**Status:** **READY FOR STAGING IMPORT**  
+**Status:** **MACHINE VERIFIED — STAGING TEST PASSED**  
 
 ---
 
@@ -12,23 +13,30 @@
 
 > [!IMPORTANT]
 > **Strict Non-Destructive Invariants:**
-> - **Production Target Defense:** The importer strictly checks connection strings and rejects any execution against production endpoints (`db.lenas.me`, `portal.leadingedge.com.bd`, etc.).
+> - **Production Target Defense:** The importer strictly checks connection strings and queries `current_database()` to reject any execution against production endpoints (`db.lenas.me`, `portal.leadingedge.com.bd`, `192.168.1.14`, etc.).
+> - **Safe Conflict Handling (No Blind ON CONFLICT DO UPDATE):**
+>   * **New product codes:** Inserted cleanly.
+>   * **Existing product codes:** Evaluated against database rows without destructive overwriting.
+>   * **Existing prices & specifications:** Strictly preserved. Existing populated values are never overwritten with Excel data.
+>   * **Blank Excel cells:** Never overwrite populated database fields.
+>   * **Conflicting product data:** Quarantined for review; database rows are not mutated.
 > - **Zero Overwrite of Real Stock:** Physical store inventory (`public.products`, `stock_items`, `godowns`) is untouched. The MAKE catalog lives strictly in `public.make_products`.
 > - **Zero Overwrite of Transactions:** No bills, sales orders (`make_orders`), customer ledgers, journal entries, or manufacturing orders are modified.
-> - **Idempotent Inserts:** Insertion uses `ON CONFLICT (product_code) DO UPDATE` or matching on unique natural identifiers.
+> - **Deterministic Idempotency:** Subsequent executions create zero duplicate products and zero overwrites.
 
 ---
 
-## 2. Planned Entity Creation Summary
+## 2. Relational Entity Architecture
 
 | Target Table | Action | Count | Primary Match Key | Purpose |
 |---|---|---|---|---|
-| `public.make_product_categories` | Upsert | **6** | `name` | Normalized desk and workstation categories |
-| `public.make_product_sizes` | Upsert | **18** | `size_label`, `length`, `width`, `height`, `unit` | Standard metric frame dimensions (mm) |
-| `public.make_product_specifications` | Upsert | **1** | `spec_name`, `spec_details` | Common MS Box tube frame construction specification |
-| `public.make_products` | Upsert | **72** | `product_code` (Unique) | MAKE modular catalog table frames (50-4772 & 50-4773) |
-| `public.make_product_category_links` | Insert / Link | **72** | `(product_id, category_id)` | Junction linking products to categories |
-| `public.make_product_size_links` | Insert / Link | **72** | `(product_id, size_id)` | Junction linking products to standard sizes |
+| `public.make_product_categories` | Insert / Reconcile | **6** | `name` | Normalized desk and workstation categories |
+| `public.make_product_sizes` | Insert / Reconcile | **18** | `size_label`, `length`, `width`, `height`, `unit` | Standard metric frame dimensions (all in mm) |
+| `public.make_product_specifications` | Insert / Reconcile | **1** | `spec_name`, `spec_details` | Common MS Box tube frame construction specification |
+| `public.make_products` | Insert / Reconcile | **72** | `product_code` (Unique) | MAKE modular catalog table frames (50-4772 & 50-4773) |
+| `public.make_product_category_links` | Insert / Link | **72** | `(product_id, category_id)` | Normalized junction linking products to categories |
+| `public.make_product_size_links` | Insert / Link | **72** | `(product_id, size_id)` | Normalized junction linking products to standard sizes |
+| `public.make_product_specification_links` | Insert / Link | **72** | `(product_id, spec_id)` | Normalized junction linking products to frame specifications |
 
 ---
 
@@ -81,14 +89,21 @@
 | `2320` | `Table Frame 50-4773` | 2 side Leg | Executive Desk | 4,650.00 | 6,560.00 | `1150 x 550 x 725 mm` |
 | `2327` | `Table Frame 50-4773` | 2 side Leg + 1 Middle Leg | 4 Person Workstation | 8,400.00 | 11,780.00 | `2350 x 1150 x 725 mm` |
 | `2330` | `Table Frame 50-4773` | 2 side Leg + 2 Middle Leg | 6 Person Workstation | 11,500.00 | 16,120.00 | `3550 x 1150 x 725 mm` |
+| `2331` | `Table Frame 50-4773` | 3 Person Workstation Frame | 3 Person Workstation | *Quarantined (Null)* | 14,670.00 | `3550 x 750 x 725 mm` |
 | `2333` | `Table Frame 50-4773` | 2 side Leg + 3 Middle Leg | 8 Person Workstation | 14,650.00 | 20,560.00 | `4750 x 1150 x 725 mm` |
 
 ---
 
-## 5. Live Staging Execution Command
+## 5. Execution Commands
 
-Once an isolated staging environment is active and authorized:
+### 5.1 Dry-Run Preview (Default, Zero Writes)
 ```bash
-node scripts/import-make-catalog.cjs --live --target=staging
+node scripts/import-make-catalog.cjs
 ```
-*(In the absence of a live staging database, the importer stops at dry-run preview).*
+
+### 5.2 Staging Verification Execution
+```bash
+node scripts/run-staging-import.cjs
+```
+
+See [MAKE_CATALOG_IMPORT_LOG.md](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/MAKE_CATALOG_IMPORT_LOG.md) for full execution results, batch IDs, and idempotency proof.

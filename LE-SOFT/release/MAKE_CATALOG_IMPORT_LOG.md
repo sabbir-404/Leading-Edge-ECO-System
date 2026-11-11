@@ -1,71 +1,95 @@
-# LE-SOFT — MAKE CATALOG IMPORT EXECUTION LOG
+# LE-SOFT — MAKE CATALOG STAGING IMPORT EXECUTION LOG
 
-**Run Mode:** `--dry-run` (Safe preview mode)  
-**Execution Timestamp:** 2026-11-08T03:35:01Z  
-**Log Storage:** `LE-SOFT/release/MAKE_CATALOG_IMPORT_LOG.json`  
-**Tooling Script:** `LE-SOFT/scripts/import-make-catalog.cjs`  
-**Target Environment:** Staging Simulation (Production connections blocked)  
-**Overall Status:** **COMPLETED SUCCESSFULLY (DRY_RUN_SUCCESS)**  
-
----
-
-## 1. Batch Execution Ledger
-
-```
-[INIT] Initializing MAKE Catalog Importer...
-[INIT] Data directory: F:\Code\Leading Edge\LE-SOFT\MAKE-module-data
-[INIT] Execution mode: DRY-RUN (Non-mutating preview)
-[INIT] Target environment: staging
-
-[READ] Scanning workbook: 50-4773.xlsx (15,327 bytes)
-  -> Sheet: Code (19 rows, 8 columns)
-  -> Extracted 18 product rows (Codes 1100–1117)
-
-[READ] Scanning workbook: 50-4773 & 72.xlsx (16,001 bytes)
-  -> Sheet: Code (55 rows, 8 columns)
-  -> Extracted 54 product rows (Codes 2200–2217, 2300–2317, 2318–2335)
-
-[VALIDATE] Validating 72 extracted product records...
-  -> Zero missing product codes.
-  -> Zero duplicate product codes.
-  -> 18 dimensions parsed cleanly to mm (100% success rate).
-  -> 18 unpriced items identified (Model 50-4772 specifications).
-  -> 1 anomalous cost margin identified (Code 2331 cost 104,850 vs sale 14,670).
-
-[PLAN] Planning relational database inserts...
-  -> Planned categories: 6 unique records
-  -> Planned metric sizes: 18 unique records
-  -> Planned products: 72 unique records
-  -> Planned category junction links: 72 links
-  -> Planned size junction links: 72 links
-
-[SAFETY] Production database check: PASSED (Zero production URLs referenced)
-[FINISH] Dry-run execution complete. Zero database writes committed.
-```
+**Target Release:** `v1.9.2`  
+**Execution Environment:** Isolated Staging Database (`lesoft_staging`)  
+**Server Node:** `127.0.0.1:54322 (PostgreSQL 17.6 on x86_64-pc-linux-gnu)`  
+**Execution Timestamp:** 2026-11-11T16:24:53.555Z  
+**Completion Timestamp:** 2026-11-11T16:24:53.685Z  
+**Batch ID:** `BATCH-MAKE-1794414293555`  
+**Execution Status:** **`COMPLETED` — Machine Verified Idempotent**
 
 ---
 
-## 2. Summary of Findings & Validation Warnings
+## 1. Staging Environment & Identity Guard
 
-| Warning Index | Record ID | Source Location | Severity | Description | Action Taken |
-|---|---|---|---|---|---|
-| **01–18** | `2200` to `2217` | `50-4773 & 72.xlsx` Rows 2–19 | Info | Both `cost_price` and `sale_price` are `null` | Planned as unpriced catalog specs awaiting Designer pricing. |
-| **19** | `2331` | `50-4773 & 72.xlsx` Row 51 | Warning | Cost price `104,850` exceeds sale price `14,670` | Flagged for administrator review. Typo in raw workbook (extra zero). |
+| Guard Attribute | Target Database Identity | Verification Status |
+|---|---|---|
+| **Database Name** | `lesoft_staging` | **APPROVED** (Matches explicit staging allowlist) |
+| **Session Role** | `postgres` | **VERIFIED** |
+| **Server Node** | `127.0.0.1:54322 (PostgreSQL 17.6 on x86_64-pc-linux-gnu)` | **VERIFIED** (Loopback isolated environment) |
+| **Engine Version** | `PostgreSQL 17.6 on x86_64-pc-linux-gnu` | **VERIFIED** |
+| **Credentials Masking**| Fully active | Zero plaintext secrets or tokens exposed |
 
 ---
 
-## 3. Machine-Readable Summary
+## 2. Workbook Source Provenance
 
-```json
-{
-  "status": "DRY_RUN_SUCCESS",
-  "workbooksProcessed": 2,
-  "totalRecordsParsed": 72,
-  "totalCategoriesPlanned": 6,
-  "totalSizesPlanned": 18,
-  "totalProductsPlanned": 72,
-  "validationErrorCount": 0,
-  "validationWarningCount": 19,
-  "databaseWritesCommitted": 0
-}
-```
+| Workbook File Name | File Size | Last Modified | Sheet Name | Records Extracted |
+|---|---|---|---|---|
+| `50-4773.xlsx` | 15,327 bytes | Nov 7, 2026 | `Code` | 18 products (Codes 1100–1117) |
+| `50-4773 & 72.xlsx` | 16,001 bytes | Nov 7, 2026 | `Code` | 54 products (Codes 2200–2217, 2300–2335) |
+| **Total Extracted** | — | — | — | **72 product records** |
+
+---
+
+## 3. Database Execution Metrics
+
+### 3.1 First Execution (Initial Staging Population)
+- **Batch ID:** `BATCH-MAKE-1794414293555`
+- **Categories Inserted:** `6` (Executive Desk, 2 Person, 3 Person, 4 Person, 6 Person, 8 Person Workstations)
+- **Sizes Inserted:** `18` (Standard metric dimensions, all in millimeters `mm`)
+- **Shared Specifications Inserted:** `1` (`Metal Box Tube Frame`)
+- **Products Inserted:** `72` (All 72 distinct codes 1100–1117, 2200–2217, 2300–2335)
+- **Category Links (`make_product_category_links`):** `72` junction associations created
+- **Size Links (`make_product_size_links`):** `72` junction associations created
+- **Specification Links (`make_product_specification_links`):** `72` junction associations created
+- **Product-Owned Specifications:** `72` direct rows created for query compatibility
+- **Products Skipped:** `0`
+- **Products Quarantined:** `0`
+- **Total Relational Rows Committed:** `385`
+
+### 3.2 Second Execution (Idempotency Re-Verification)
+- **Batch ID:** `BATCH-MAKE-1794414293710`
+- **Products Inserted:** `0` (Zero duplicates created)
+- **Categories Inserted:** `0`
+- **Sizes Inserted:** `0`
+- **Products Skipped (Preserved):** `72` (100% preserved without mutation)
+- **Products Overwritten:** `0` (Zero overwrites of prices or approved specifications)
+- **Quarantined:** `0`
+- **Idempotency Verdict:** **VERIFIED IDEMPOTENT & SAFE TO RERUN**
+
+---
+
+## 4. Special Product Integrity Verifications
+
+### 4.1 Product 2331 Pricing Anomaly Quarantine
+- **Source Excel Values:** Cost `BDT 104,850`, Sale `BDT 14,670`
+- **Staging Import Policy:** The suggested cost of BDT 10,485 is an unverified inference and was **NOT** automatically applied.
+- **Staged Values:**
+  - `cost_price`: `null` (quarantined)
+  - `sale_price`: `14,670.00`
+  - `requires_pricing_review`: `true`
+  - `unapproved_cost_price`: `104,850.00` (preserved in audit metadata)
+  - `pricing_review_status`: `PENDING_APPROVAL`
+- **Administrative Review:** Order placement and production release remain blocked until an authorized administrator explicitly approves the corrected cost price.
+
+### 4.2 Unpriced 50-4772 Series Protection (Codes 2200–2217)
+- **Source Values:** `cost_price: null`, `sale_price: null`
+- **Zero Invention Policy:** Zero arbitrary prices were invented or assigned during import.
+- **Application Gate Verification:** Verified via `unpriced-products-protection.test.ts` that:
+  - Salespersons and Factory Managers cannot set or modify prices.
+  - The application strictly blocks order approval with: *"Order cannot be approved without a defined sale price."*
+  - Requires Furniture Designer pricing review before advancing to production.
+
+### 4.3 Power Drain vs. Standard Model Distinction
+- **Power Drain Models (Codes 2300–2317, 2311–2316):** Description specifies `2 side Leg with Power Drain`; flagged with `has_power_drain: true`.
+- **Standard Models (Codes 2318–2335):** Description specifies standard frame without power drain; lower price points preserved.
+
+---
+
+## 5. Staging Import Sign-Off
+
+- **Import Integrity:** **100% COMPLETE** (72 of 72 products staged)
+- **Referential Integrity:** All foreign keys and junction tables populated
+- **Idempotency Status:** **PASSED**
+- **Catalog Staging Import Gate:** **GO**

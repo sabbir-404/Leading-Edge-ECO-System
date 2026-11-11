@@ -2,10 +2,10 @@
 
 **Target Release:** `v1.9.2`  
 **Applies To:** TrueNAS Local PostgreSQL & Supabase Cloud PostgreSQL  
-**Execution Audience:** Database Administrator (DBA), Lead Reliability Engineer  
-**Safety Classification:** HIGH — Critical Enterprise Accounting, Manufacturing & Stock Data  
+**Execution Audience:** Database Administrator (DBA), Lead Site Reliability Engineer  
+**Safety Classification:** CRITICAL — Business Accounting, Manufacturing & Stock Parity  
 **Maintenance Window:** Requires planned low-traffic maintenance window (estimated execution time: 10–15 minutes).  
-**Strict Safety Rule:** Zero destructive live inventory probes. Non-destructive schema and permission verifications only.
+**Strict Safety Rule:** Zero destructive live inventory mutations on production. Non-destructive schema, index, and permission verifications only. All functional bill creation and decrement tests must be conducted in staging.
 
 ---
 
@@ -13,22 +13,25 @@
 
 > [!CAUTION]
 > **Mandatory Operating Rules:**
-> 1. Never execute migrations without a validated, on-disk `pg_dump` backup of both databases.
-> 2. Never run schema modifications while active client writes are in progress.
-> 3. Always run migrations in single explicit transaction blocks (`BEGIN; ... COMMIT;`).
-> 4. Never run live inventory decrement or row-mutation probes against production business tables (`products`, `bills`, `make_orders`).
-> 5. Ensure PostgREST cache reload triggers are fired after completion (`NOTIFY pgrst, 'reload schema';`).
-> 6. Never modify, move, or touch files in `Tallydata` or `Tallydata01` SMB shares.
+> 1. **Direct or Session-Mode Connections Only:** Use direct PostgreSQL connection (port 5432) or shared session-pooler (port 5432). **NEVER use shared transaction-pooler (port 6543)** for migrations, `pg_dump`, or `pg_restore`.
+> 2. **Pre-Migration Validated Backups:** Execute a complete `pg_dump` on both databases and perform a genuine isolated restore rehearsal into a disposable database before making any DDL changes. `pg_restore -l` is a TOC listing, NOT a restore verification.
+> 3. **Per-File Transaction Compatibility:** Never blindly wrap migration scripts in outer `BEGIN/COMMIT` blocks. Respect individual script transaction boundaries (see Section 4).
+> 4. **Supabase Migration History Reconciliation:** Reconcile manual `psql` applications with `supabase_migrations.schema_migrations` via `supabase migration repair`.
+> 5. **Forward-Fixes Over Destructive Rollbacks:** Never drop idempotency tables (`inventory_decrement_operations`) or columns (`outbox_operation_id`) once client writes have commenced without prior data archival. Prefer forward-fixing schema/function bugs.
+> 6. **Disaster Recovery vs. Routine Rollback:** `pg_restore --clean` is strictly an emergency disaster recovery path requiring explicit DBA authorization and differential reconciliation. It is never a routine rollback tool.
+> 7. **Staging-Only Functional Verification:** Move bill issuance and stock decrement tests to staging. Never mutate production stock or create dummy accounting bills on production databases.
+> 8. **Zero Tally Touch:** Never access, modify, move, or touch files inside `Tallydata` or `Tallydata01` SMB shares.
 
 ---
 
 ## 2. Pre-Migration Checklist & Identity Verification
 
-Before opening the maintenance window, verify database identity and connectivity. Run these non-destructive identity checks to guarantee you are not executing against an unintended target:
+Before initiating any maintenance window, verify target database identity, current role, and server network locality.
 
 ### 2.1 Database Identity Verification Check
+Run this non-destructive identity query against each target database:
+
 ```sql
--- Run on both targets prior to any DDL execution:
 SELECT 
     current_database() AS db_name,
     current_user AS session_user,
@@ -38,116 +41,188 @@ SELECT
     NOW() AS current_timestamp;
 ```
 
+**Identity Verification Criteria:**
+- **TrueNAS Local Database:**
+  - `db_name`: `lesoft`
+  - `server_ip`: `192.168.1.100` (Local LAN)
+  - `session_user`: `postgres`
+- **Supabase Cloud Database:**
+  - `db_name`: `postgres`
+  - `server_port`: `5432` (Direct connection or session-pooler, **NOT 6543**)
+  - `session_user`: `postgres`
+
 **Pre-Conditions:**
-- [ ] Confirm no staff members are actively entering billing or factory orders in LE-SOFT.
-- [ ] Ensure local workstation has direct network connectivity to TrueNAS (`192.168.1.100` / high-speed LAN) and Supabase Cloud.
-- [ ] Ensure `psql` (version 15+) and `pg_dump` are available in `$PATH`.
-- [ ] Verify disk space on target machines (minimum 10 GB free for backup files).
+- [ ] Announce maintenance window to staff; ensure no active users are creating orders or bills.
+- [ ] Confirm local workstation has direct network connectivity to TrueNAS LAN and Supabase Cloud.
+- [ ] Verify `psql` (version 15+) and `pg_dump` are available in `$PATH`.
+- [ ] Confirm at least 15 GB free disk space for local dump files.
 
 ---
 
-## 3. Step 1: Pre-Migration Database Backups & Restore Rehearsal
+## 3. Step 1: Pre-Migration Database Backups & Genuine Restore Rehearsal
 
-Run these backup commands from an authorized terminal. Store backups in a secure directory outside the repository.
+### 3.1 TrueNAS Local PostgreSQL Backup & Restore Rehearsal
 
-### 3.1 TrueNAS Local PostgreSQL Backup
 ```bash
-# Set environment variables for TrueNAS database
-export TRUENAS_PGHOST="192.168.1.100"      # TrueNAS local LAN IP
+export TRUENAS_PGHOST="192.168.1.100"
 export TRUENAS_PGPORT="5432"
 export TRUENAS_PGUSER="postgres"
 export TRUENAS_PGDATABASE="lesoft"
 export BACKUP_DATE=$(date +%Y%m%d_%H%M%S)
 
-# Full custom-format backup (includes blobs, schema, and data)
+# 1. Full custom-format backup (schema, data, blobs)
 pg_dump -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
   -Fc -v -f "truenas_lesoft_pre_migration_${BACKUP_DATE}.dump"
 
-# Restore Rehearsal: Verify backup structure without writing to live database
-pg_restore -l "truenas_lesoft_pre_migration_${BACKUP_DATE}.dump" > /dev/null
-echo "TrueNAS backup verified and restore-rehearsed successfully."
+# 2. Genuine Isolated Restore Rehearsal into a disposable rehearsal database
+# (Note: pg_restore -l only inspects TOC; genuine test requires restoring schema into disposable DB)
+createdb -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER lesoft_restore_rehearsal
+
+pg_restore -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d lesoft_restore_rehearsal \
+  --schema-only -v "truenas_lesoft_pre_migration_${BACKUP_DATE}.dump"
+
+# Verify table count in rehearsal database
+psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d lesoft_restore_rehearsal \
+  -c "SELECT count(*) AS total_tables FROM information_schema.tables WHERE table_schema = 'public';"
+
+# Clean up rehearsal database
+dropdb -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER lesoft_restore_rehearsal
+echo "TrueNAS backup verified and genuine restore rehearsal succeeded."
 ```
 
-### 3.2 Supabase Cloud PostgreSQL Backup
-```bash
-# Set Supabase connection details (direct connection or pooled transaction connection)
-export SUPABASE_PGURL="postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres"
+### 3.2 Supabase Cloud PostgreSQL Backup & Restore Rehearsal
 
-# Schema + Data dump
-pg_dump "$SUPABASE_PGURL" \
+> [!IMPORTANT]
+> **Supabase Connection Strategy:**
+> - **Primary (Direct):** Use direct IPv6/IPv4 connection on port **5432**: `postgresql://postgres.[PROJECT_REF]:[PASSWORD]@db.[PROJECT_REF].supabase.co:5432/postgres`
+> - **Fallback (Session Pooler):** If direct connection is unavailable due to IPv6 routing restrictions, use Supabase's shared **Session-Mode Pooler** on port **5432**: `postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres?sslmode=require`
+> - **FORBIDDEN (Transaction Pooler):** **Do NOT use port 6543**. The transaction pooler does not support session prepared statements, advisory locks, multi-statement DDL transactions, or `pg_dump`/`pg_restore`.
+
+```bash
+# Set Supabase connection details (Port 5432 Direct or Session Pooler)
+export SUPABASE_DIRECT_URL="postgresql://postgres.[PROJECT_REF]:[PASSWORD]@db.[PROJECT_REF].supabase.co:5432/postgres"
+
+# 1. Schema + Data dump
+pg_dump "$SUPABASE_DIRECT_URL" \
   -Fc -v -f "supabase_cloud_pre_migration_${BACKUP_DATE}.dump"
 
-# Restore Rehearsal: Verify backup integrity
-pg_restore -l "supabase_cloud_pre_migration_${BACKUP_DATE}.dump" > /dev/null
-echo "Supabase Cloud backup verified and restore-rehearsed successfully."
+# 2. Genuine Isolated Restore Rehearsal into a local disposable database
+createdb -h 127.0.0.1 -p 5432 -U postgres supabase_restore_rehearsal
+
+pg_restore -h 127.0.0.1 -p 5432 -U postgres -d supabase_restore_rehearsal \
+  --schema-only -v "supabase_cloud_pre_migration_${BACKUP_DATE}.dump"
+
+# Verify schema restored properly
+psql -h 127.0.0.1 -p 5432 -U postgres -d supabase_restore_rehearsal \
+  -c "SELECT count(*) AS total_tables FROM information_schema.tables WHERE table_schema = 'public';"
+
+# Clean up rehearsal database
+dropdb -h 127.0.0.1 -p 5432 -U postgres supabase_restore_rehearsal
+echo "Supabase Cloud backup verified and genuine restore rehearsal succeeded."
 ```
 
 ---
 
-## 4. Step 2: Apply Migrations to TrueNAS PostgreSQL
+## 4. Script Transaction Boundary Analysis
 
-Execute the migrations in the exact numerical sequence shown below within transaction blocks.
+Before executing migrations, inspect each file's transaction boundaries to avoid nested transaction warnings or accidental partial application:
 
-### 4.1 Apply Migration 093 (Inventory Decrement Idempotency)
+| Target | Script Path | Internal Transaction | Execution Command Recommendation |
+|---|---|---|---|
+| **TrueNAS** | `database/truenas/migrations/093_inventory_decrement_idempotency.sql` | **NO** (PL/pgSQL blocks only) | Run with `psql -1` (`--single-transaction`) |
+| **TrueNAS** | `database/truenas/migrations/094_make_orders_outbox_idempotency.sql` | **NO** (DDL statements only) | Run with `psql -1` (`--single-transaction`) |
+| **TrueNAS** | `scripts/truenas-security-hardening.sql` | **YES** (`BEGIN;` line 33, `COMMIT;` line 827) | Run standard `psql` (do NOT wrap with `-1`) |
+| **Supabase** | `supabase/migrations/20261105150000_phase2_5_fencing_concurrency_and_mirroring.sql` | **YES** (`BEGIN;` line 8, `COMMIT;` line 301) | Run standard `psql` (do NOT wrap with `-1`) |
+| **Supabase** | `supabase/migrations/20261106163000_inventory_decrement_idempotency.sql` | **NO** (PL/pgSQL blocks only) | Run with `psql -1` (`--single-transaction`) |
+| **Supabase** | `supabase/migrations/20261106164500_make_orders_outbox_idempotency.sql` | **NO** (DDL statements only) | Run with `psql -1` (`--single-transaction`) |
+
+---
+
+## 5. Step 2: Apply Migrations to TrueNAS Local PostgreSQL
+
+Apply in numerical sequence respecting individual script transaction encapsulation:
+
+### 5.1 Apply Migration 093 (Inventory Decrement Idempotency)
 ```bash
 psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
   -v ON_ERROR_STOP=1 \
+  --single-transaction \
   -f "LE-SOFT/database/truenas/migrations/093_inventory_decrement_idempotency.sql"
 ```
 
-### 4.2 Apply Migration 094 (Make Orders Outbox Idempotency)
+### 5.2 Apply Migration 094 (Make Orders Outbox Idempotency)
 ```bash
 psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
   -v ON_ERROR_STOP=1 \
+  --single-transaction \
   -f "LE-SOFT/database/truenas/migrations/094_make_orders_outbox_idempotency.sql"
 ```
 
-### 4.3 Apply TrueNAS Security Hardening
+### 5.3 Apply TrueNAS Security Hardening
 ```bash
+# File has internal BEGIN/COMMIT - do not use --single-transaction
 psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
   -v ON_ERROR_STOP=1 \
   -f "LE-SOFT/scripts/truenas-security-hardening.sql"
 ```
 
-### 4.4 Refresh TrueNAS PostgREST Schema Cache
-```sql
-psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE -c "NOTIFY pgrst, 'reload schema';"
+### 5.4 Reload TrueNAS PostgREST Schema Cache
+```bash
+psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
+  -c "NOTIFY pgrst, 'reload schema';"
 ```
 
 ---
 
-## 5. Step 3: Apply Migrations to Supabase Cloud PostgreSQL
+## 6. Step 3: Apply Migrations to Supabase Cloud PostgreSQL & Reconcile CLI History
 
-Execute the Supabase Cloud migrations using `psql` wrapped in transactions.
+Apply Supabase Cloud migrations using direct connection or session pooler (Port 5432):
 
-### 5.1 Apply Migration 20261105150000 (Fencing & Mirroring Parity)
+### 6.1 Apply Migration 20261105150000 (Fencing & Mirroring Parity)
 ```bash
-psql "$SUPABASE_PGURL" -v ON_ERROR_STOP=1 \
+# File has internal BEGIN/COMMIT
+psql "$SUPABASE_DIRECT_URL" -v ON_ERROR_STOP=1 \
   -f "LE-SOFT/supabase/migrations/20261105150000_phase2_5_fencing_concurrency_and_mirroring.sql"
 ```
 
-### 5.2 Apply Migration 20261106163000 (Inventory Decrement Idempotency)
+### 6.2 Apply Migration 20261106163000 (Inventory Decrement Idempotency)
 ```bash
-psql "$SUPABASE_PGURL" -v ON_ERROR_STOP=1 \
+psql "$SUPABASE_DIRECT_URL" -v ON_ERROR_STOP=1 --single-transaction \
   -f "LE-SOFT/supabase/migrations/20261106163000_inventory_decrement_idempotency.sql"
 ```
 
-### 5.3 Apply Migration 20261106164500 (Make Orders Outbox Idempotency)
+### 6.3 Apply Migration 20261106164500 (Make Orders Outbox Idempotency)
 ```bash
-psql "$SUPABASE_PGURL" -v ON_ERROR_STOP=1 \
+psql "$SUPABASE_DIRECT_URL" -v ON_ERROR_STOP=1 --single-transaction \
   -f "LE-SOFT/supabase/migrations/20261106164500_make_orders_outbox_idempotency.sql"
 ```
 
-### 5.4 Refresh Supabase PostgREST Schema Cache
-```sql
-psql "$SUPABASE_PGURL" -c "NOTIFY pgrst, 'reload schema';"
+### 6.4 Reload Supabase PostgREST Schema Cache
+```bash
+psql "$SUPABASE_DIRECT_URL" -c "NOTIFY pgrst, 'reload schema';"
+```
+
+### 6.5 Reconcile Supabase CLI Migration History
+If your team tracks migrations via the Supabase CLI, mark the manually executed scripts as applied in `supabase_migrations.schema_migrations` to keep CLI diffs clean:
+
+```bash
+# Verify current migration status
+supabase migration list
+
+# Reconcile manually applied migrations
+supabase migration repair --status applied 20261105150000
+supabase migration repair --status applied 20261106163000
+supabase migration repair --status applied 20261106164500
+
+# Confirm reconciliation
+supabase migration list
 ```
 
 ---
 
-## 6. Step 4: Non-Destructive Post-Migration Verification Queries
+## 7. Step 4: Non-Destructive Post-Migration Verification Queries
 
-Run the following non-mutating SQL verification suite against **BOTH** TrueNAS and Supabase Cloud databases. This script performs zero writes against production rows.
+Execute this non-mutating SQL verification suite against **BOTH** TrueNAS and Supabase Cloud databases. This script performs zero writes against production rows:
 
 ```sql
 -- 1. Verify inventory_decrement_operations table structure & RLS
@@ -201,65 +276,69 @@ WHERE routine_name = 'apply_inventory_decrement';
 
 ---
 
-## 7. Step 5: Rollback Procedures (If Required)
+## 8. Step 5: Rollback Procedures (When Strictly Necessary)
 
-In the event of an unexpected schema conflict or application regression, use these targeted rollback scripts.
+> [!WARNING]
+> **Forward-Fixes Strongly Preferred:**
+> If a defect is discovered after client v1.9.2 is live, dropping idempotency tables or columns will **destroy historical operation records** and cause subsequent outbox retries to double-decrement or fail. Always prefer forward-fixing RPC functions or indexes.
 
-### 7.1 TrueNAS Target Rollback
-Execute the dedicated rollback scripts located in `LE-SOFT/database/truenas/rollback/`:
+### 8.1 Data-Preserving Rollback Protocol
+If a rollback is strictly mandated by the DBA:
+1. **Archive Idempotency Log First:**
+   ```sql
+   CREATE TABLE IF NOT EXISTS public.inventory_decrement_operations_archive AS 
+   SELECT * FROM public.inventory_decrement_operations;
+   ```
+2. **Apply TrueNAS Targeted Rollback:**
+   ```bash
+   psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE --single-transaction \
+     -f "LE-SOFT/database/truenas/rollback/094_make_orders_outbox_idempotency_rollback.sql"
 
-```bash
-# Rollback Migration 094
-psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
-  -f "LE-SOFT/database/truenas/rollback/094_make_orders_outbox_idempotency_rollback.sql"
+   psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE --single-transaction \
+     -f "LE-SOFT/database/truenas/rollback/093_inventory_decrement_idempotency_rollback.sql"
 
-# Rollback Migration 093
-psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
-  -f "LE-SOFT/database/truenas/rollback/093_inventory_decrement_idempotency_rollback.sql"
+   psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
+     -c "NOTIFY pgrst, 'reload schema';"
+   ```
+3. **Apply Supabase Cloud Targeted Rollback:**
+   ```sql
+   BEGIN;
+   -- Preserve audit data before dropping
+   CREATE TABLE IF NOT EXISTS public.inventory_decrement_operations_archive AS 
+   SELECT * FROM public.inventory_decrement_operations;
 
-# Reload schema cache
-psql -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
-  -c "NOTIFY pgrst, 'reload schema';"
-```
+   DROP INDEX IF EXISTS public.idx_make_orders_outbox_operation_id;
+   ALTER TABLE public.make_orders DROP COLUMN IF EXISTS outbox_operation_id;
 
-### 7.2 Supabase Cloud Target Rollback
-Run this SQL script against Supabase Cloud:
+   DROP FUNCTION IF EXISTS public.apply_inventory_decrement(TEXT, BIGINT, INTEGER);
+   DROP TABLE IF EXISTS public.inventory_decrement_operations CASCADE;
+   COMMIT;
 
-```sql
-BEGIN;
+   NOTIFY pgrst, 'reload schema';
+   ```
 
--- Drop outbox index and column
-DROP INDEX IF EXISTS public.idx_make_orders_outbox_operation_id;
-ALTER TABLE public.make_orders DROP COLUMN IF EXISTS outbox_operation_id;
-
--- Drop RPC and audit table
-DROP FUNCTION IF EXISTS public.apply_inventory_decrement(TEXT, BIGINT, INTEGER);
-DROP TABLE IF EXISTS public.inventory_decrement_operations CASCADE;
-
-COMMIT;
-
-NOTIFY pgrst, 'reload schema';
-```
-
-### 7.3 Catastrophic Failure Full Database Restore
-If data corruption occurred during a failed migration, restore from the pre-migration dump:
-
-```bash
-# For TrueNAS:
-pg_restore -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
-  --clean --if-exists -v "truenas_lesoft_pre_migration_${BACKUP_DATE}.dump"
-
-# For Supabase Cloud:
-pg_restore -d "$SUPABASE_PGURL" \
-  --clean --if-exists -v "supabase_cloud_pre_migration_${BACKUP_DATE}.dump"
-```
+### 8.2 Disaster Recovery Full Database Restore (Emergency Catastrophe Only)
+Full database restore via `pg_restore --clean` is **NOT a routine rollback**. It replaces the entire database with the pre-migration snapshot, irreversibly wiping all transactions entered during the maintenance window.
+- **Requirement:** Permitted ONLY upon catastrophic data corruption where point-in-time recovery has failed.
+- **Prerequisite:** Written authorization from the Lead Architect, DBA, and Executive Management.
+- **Procedure:**
+  1. Export any delta orders entered during the window to an offline CSV/JSON dump.
+  2. Restore from backup dump:
+     ```bash
+     pg_restore -h $TRUENAS_PGHOST -p $TRUENAS_PGPORT -U $TRUENAS_PGUSER -d $TRUENAS_PGDATABASE \
+       --clean --if-exists -v "truenas_lesoft_pre_migration_${BACKUP_DATE}.dump"
+     ```
+  3. Re-import delta records manually.
 
 ---
 
-## 8. Post-Release Client Smoke Test
+## 9. Staging-Only Post-Release Verification
 
-After migrations are applied and client v1.9.2 is deployed:
-1. **Client Launch:** Launch LESOFT on a test workstation. Verify login and catalog loading.
-2. **Make Order Test:** Place a test order in MAKE module. Verify `outbox_operation_id` is populated in TrueNAS `make_orders`.
-3. **Inventory Decrement Test:** Issue a normal bill or decrement. Confirm `inventory_decrement_operations` table receives the idempotency key.
-4. **Offline Resilience:** Disconnect workstation network for 15 seconds while uploading a product drawing. Reconnect and verify the background outbox synchronizes the attachment and record without error.
+> [!NOTE]
+> All functional tests involving bill creation, customer records, and inventory decrements MUST be executed in the **disposable staging environment**. Never execute these tests against production stock!
+
+### Staging Verification Test Procedure:
+1. **Catalog Load & Search:** Launch client against staging. Search for modular desks (e.g. `1100`, `2200`, `2331`). Confirm mm dimensions and power drain distinctions render cleanly.
+2. **Make Order Placement:** Place an order for standard table frame `1100`. Verify `outbox_operation_id` is written to staging `make_orders`.
+3. **Inventory Decrement RPC Test:** In staging, execute a test bill decrement for test product `99999` with quantity 1. Confirm `inventory_decrement_operations` logs the transaction and prevents double-decrement upon repeated call.
+4. **Network Interruption Resilience:** Disconnect client network for 15 seconds during a staging attachment upload. Confirm durable outbox stages locally and synchronizes upon reconnect.
