@@ -872,6 +872,8 @@ export class MakeOrderService {
             }
         }
 
+        let effectiveVerifiedCost = Number(order.cost_price || 0);
+
         if (has2331PricingReview) {
             const isPricingReviewResolved = order.admin_approval_status === 'approved' && !order.production_hold && order.approval_status !== 'pending_pricing_review';
             if (!isPricingReviewResolved) {
@@ -886,6 +888,22 @@ export class MakeOrderService {
                         success: false,
                         error: 'Product 2331 requires an authorized administrative override with an explicit reason to resolve its pricing review before approval.'
                     };
+                }
+
+                // Check 3: A reason alone must not authorize production when actual manufacturing cost is unknown.
+                // Require a verified cost or an authorized per-order cost snapshot (> 0).
+                const costSnapshot = Number(override?.verifiedCost ?? override?.authorizedCostSnapshot ?? override?.costSnapshot);
+                const hasKnownCost = effectiveVerifiedCost > 0;
+                const hasValidSnapshot = !isNaN(costSnapshot) && costSnapshot > 0;
+
+                if (!hasKnownCost && !hasValidSnapshot) {
+                    return {
+                        success: false,
+                        error: 'A reason alone cannot authorize production for Product 2331 while manufacturing cost is unknown. A verified cost or authorized per-order cost snapshot (> 0) is required.'
+                    };
+                }
+                if (hasValidSnapshot) {
+                    effectiveVerifiedCost = costSnapshot;
                 }
             }
         }
@@ -923,13 +941,17 @@ export class MakeOrderService {
         }
 
         // 4. Record formal approval in make_order_approvals
+        const approvalAuditNotes = has2331PricingReview
+            ? `Product 2331 override approved with verified cost ৳${effectiveVerifiedCost.toLocaleString()} by ${actorName} (${actorRole}). Reason: ${verifiedOverrideReason}`
+            : (notes || verifiedOverrideReason || 'Order approved and placed into factory queue');
+
         const approvalAudit = await MakeVersionService.recordApprovalAudit({
             orderId,
             versionNumber: approvalVersion,
             action: 'approved',
             actedBy: actorName,
             userRole: actorRole,
-            notesOrReason: notes || verifiedOverrideReason || 'Order approved and placed into factory queue'
+            notesOrReason: approvalAuditNotes
         });
         if (!approvalAudit.success) {
             return { success: false, error: `Failed to record approval audit: ${approvalAudit.error || 'unknown database error'}` };
@@ -951,6 +973,9 @@ export class MakeOrderService {
             updatePayload.admin_approval_decision_by = `${actorName} (${actorRole})`;
             updatePayload.admin_approval_decision_at = new Date().toISOString();
             updatePayload.admin_approval_notes = verifiedOverrideReason;
+            if (effectiveVerifiedCost > 0) {
+                updatePayload.cost_price = effectiveVerifiedCost;
+            }
             updatePayload.custom_details = {
                 ...(order.custom_details || {}),
                 pricing_review_required: true,
@@ -962,7 +987,9 @@ export class MakeOrderService {
                     timestamp: new Date().toISOString(),
                     reason: verifiedOverrideReason,
                     decision: 'override_approved',
-                    product_code: '2331'
+                    product_code: '2331',
+                    verified_cost: effectiveVerifiedCost,
+                    cost_snapshot: effectiveVerifiedCost
                 }
             };
         }
@@ -976,12 +1003,24 @@ export class MakeOrderService {
             return { success: false, error: updErr.message };
         }
 
+        // Snapshot cost to items if updated
+        if (has2331PricingReview && effectiveVerifiedCost > 0) {
+            try {
+                await supabase
+                    .from('make_order_items')
+                    .update({ cost_price: effectiveVerifiedCost })
+                    .eq('order_id', orderId);
+            } catch (itemErr) {
+                console.warn('[MakeOrderService] Could not snapshot item cost_price:', itemErr);
+            }
+        }
+
         // 6. Record in timeline updates
         await supabase.from('make_order_updates').insert({
             order_id: orderId,
             status: 'Placed',
             note: has2331PricingReview
-                ? `Order approved with administrative pricing override by ${actorName} (${actorRole}). Reason: ${verifiedOverrideReason}`
+                ? `Order approved with administrative pricing override and verified cost ৳${effectiveVerifiedCost.toLocaleString()} by ${actorName} (${actorRole}). Reason: ${verifiedOverrideReason}`
                 : `Order approved by ${actorName} (${actorRole})`,
             updated_by: `${actorName} (${actorRole})`
         });

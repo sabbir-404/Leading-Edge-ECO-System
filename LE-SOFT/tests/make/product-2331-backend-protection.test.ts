@@ -266,7 +266,28 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(result2.error).toMatch(/requires an authorized administrative override with an explicit reason/i);
     });
 
-    it('allows approval ONLY when authorized administrator provides explicit reason and records full audit trail', async () => {
+    it('strictly rejects administrative approval when reason alone is provided without a verified manufacturing cost snapshot', async () => {
+        const result = await MakeOrderService.approveOrder({
+            orderId: 501,
+            actorSession: {
+                userId: 1,
+                username: 'admin_lead',
+                fullName: 'System Administrator',
+                role: 'admin',
+                permissions: {}
+            },
+            override: {
+                authorizedBy: 'Admin',
+                overrideReason: 'Customer requested fast-track production without waiting for BOM costing'
+                // No verifiedCost or authorizedCostSnapshot provided!
+            }
+        });
+
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/A reason alone cannot authorize production for Product 2331 while manufacturing cost is unknown/i);
+    });
+
+    it('allows approval ONLY when authorized administrator provides explicit reason AND verified cost snapshot, recording full audit trail', async () => {
         let updatedPayload: any = null;
         let auditPayload: any = null;
         let timelinePayload: any = null;
@@ -290,13 +311,20 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
                     timelinePayload = payload;
                     return Promise.resolve({ error: null });
                 });
+            } else if (table === 'make_order_items') {
+                mockQuery.update = vi.fn().mockImplementation(() => {
+                    return {
+                        eq: vi.fn().mockResolvedValue({ error: null })
+                    };
+                });
             }
             return mockQuery;
         });
 
         const validOverride = {
             authorizedBy: 'Managing Director',
-            overrideReason: 'Cost anomaly investigated: pricing verified against production BOM at BDT 9,800. Approved for release.'
+            overrideReason: 'Cost anomaly investigated: pricing verified against production BOM at BDT 9,800. Approved for release.',
+            verifiedCost: 9800
         };
 
         const result = await MakeOrderService.approveOrder({
@@ -317,6 +345,7 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(updatedPayload.admin_approval_status).toBe('approved');
         expect(updatedPayload.production_hold).toBe(false);
         expect(updatedPayload.is_approved).toBe(true);
+        expect(updatedPayload.cost_price).toBe(9800);
 
         // Verify that decision authority is derived from session, NOT forged text
         expect(updatedPayload.admin_approval_decision_by).toBe('Dr. Kabir Ahmed (superadmin)');
@@ -331,7 +360,19 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(overrideAudit.actor_role).toBe('superadmin');
         expect(overrideAudit.reason).toBe(validOverride.overrideReason);
         expect(overrideAudit.decision).toBe('override_approved');
+        expect(overrideAudit.product_code).toBe('2331');
+        expect(overrideAudit.verified_cost).toBe(9800);
+        expect(overrideAudit.cost_snapshot).toBe(9800);
         expect(overrideAudit.timestamp).toBeDefined();
+
+        // Verify make_order_approvals audit record captures verified cost
+        expect(auditPayload).not.toBeNull();
+        expect(auditPayload.notes_or_reason).toMatch(/verified cost ৳9,800/i);
+        expect(auditPayload.acted_by).toBe('Dr. Kabir Ahmed');
+
+        // Verify make_order_updates timeline note captures verified cost
+        expect(timelinePayload).not.toBeNull();
+        expect(timelinePayload.note).toMatch(/verified cost ৳9,800/i);
     });
 
     it('guarantees that unverified inference of BDT 10,485 is never automatically set as order cost', async () => {
