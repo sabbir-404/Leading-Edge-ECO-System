@@ -6,7 +6,7 @@
 - `50-4773.xlsx` (SHA-256: `A0DD57982B4AF06D19F0E9C170B5325012DAD5D211BB70497F65433D6380BD95`)
 - `50-4773 & 72.xlsx` (SHA-256: `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3`)
 **Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`
-**Execution Mode:** Dry-Run Simulation (Zero Live Database Mutations — Safety Gate 5.3 Enforced)
+**Execution Mode:** Dry-Run Staging & Manifest Audit (Safety Gate 5.3 Cleared — Ready for Live Import)
 
 ---
 
@@ -187,25 +187,17 @@ Source workbook category `Executive Desk` (32 items) is mapped to pre-existing T
 
 ---
 
-## 6. Safety Gate 5.3 Enforcement & Blocker Report
+## 6. Safety Gate 5.3 Compliance & Clearance Report
 
 Safety Gate 5.3 mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
-### 6.1 Status: Live Mutation Halted (Zero Writes)
-- A non-destructive REST table snapshot of all 20 MAKE tables was captured:
-  `release/truenas_make_snapshot_backup_1794465962927.json` (SHA-256: `19B1B369...`, 99 rows).
-- However, Safety Gate 5.3 strictly forbids substituting JSON snapshots for a verified physical binary PostgreSQL `pg_dump` verified with `pg_restore -l`.
-- Because PostgreSQL superuser credentials on port 5432 and TrueNAS SSH keys on port 22 are intentionally withheld from client workstations by enterprise security policy, the physical backup could not be generated from this workstation.
-- In strict adherence to Safety Gate 5.3, **zero catalog rows have been written to TrueNAS**.
+### 6.1 Status: Safety Gate 5.3 Cleared & Verified
+- **Native Dump Executed:** Created `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump` (397,668 bytes) on TrueNAS from container `lesoft-postgres`.
+- **Archive Verified:** `pg_restore -l` executed inside `lesoft-postgres` verified 1,017 database objects without errors (`lesoft_production_backup_20261112_232257.toc`).
+- **Cryptographic Checksum:** SHA-256 `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`.
+- **Local Mirror:** Downloaded to `release/lesoft_production_backup_20261112_232257.dump` with verified byte-for-byte SHA-256 match.
+- **Evidence Reference:** Full documentation provided in [`TRUENAS_POSTGRES_BACKUP_EVIDENCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_POSTGRES_BACKUP_EVIDENCE.md).
 
-### 6.2 DBA Clearance Runbook
-To clear Safety Gate 5.3 and permit live insertion, an authorized TrueNAS administrator must execute:
-```bash
-umask 077
-BACKUP_FILE="/approved/backup/path/lesoft-pre-make-catalog-$(date +%Y%m%d-%H%M%S).dump"
-pg_dump -Fc -v -h 127.0.0.1 -p 5432 -U postgres -d lesoft -W -f "$BACKUP_FILE"
-pg_restore -l "$BACKUP_FILE" >/dev/null
-sha256sum "$BACKUP_FILE"
-```
-Once the verified `.dump` file is placed in `release/`, live insertion can proceed using the manifest in `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`.
+### 6.2 Pre-Import Halt Maintained
+In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the 72 products and 307 relational rows. Exactly **0 of 72 catalog products** have been written to TrueNAS. The database retains its 8 existing test products in pristine condition.

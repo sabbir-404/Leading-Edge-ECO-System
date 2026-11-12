@@ -6,7 +6,8 @@
 **Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
 **Overall Acceptance:** 
 - **TrueNAS Database Connectivity:** 🟢 **ACCEPTED (GO)**
-- **TrueNAS MAKE Catalog Import:** 🔴 **HELD AT SAFETY GATE 5.3 (NO-GO)**
+- **Safety Gate 5.3 Pre-Import Backup:** 🟢 **PASSED & SATISFIED (GO)**
+- **TrueNAS MAKE Catalog Import:** 🟡 **READY FOR EXECUTION (Awaiting User Sign-off)**
 
 ---
 
@@ -24,7 +25,7 @@
 | **AC-08** | **Product 2331 Classification** | Category: 3 Person Workstation (ID 14), 3550×750×725mm, Sale: 14,670 BDT, Cost: NULL, quarantined | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` |
 | **AC-09** | **Unpriced Products (2200–2217)** | 18 products from 50-4772 with Cost: NULL, Sale: NULL, active for designer workflow | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` |
 | **AC-10** | **Technical Specification & Power Drain** | Technical steel frame specification (`Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box`) preserved across all 72 items; Power Drain classified via Description on 2300–2317 | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` |
-| **AC-11** | **Safety Gate 5.3 Compliance** | REST snapshot taken (20 tables, 99 rows). Physical `pg_dump` with `pg_restore -l` blocked due to withheld port 5432 superuser credentials. Mutation writes stopped. | 🔴 **BLOCKED** | Safety Gate 5.3 Halt Enforcement |
+| **AC-11** | **Safety Gate 5.3 Compliance** | Full custom-format `pg_dump` executed on TrueNAS (`lesoft_production_backup_20261112_232257.dump`, 397,668 bytes, SHA-256: `59977dbf...`). Verified with `pg_restore -l` (1,017 entries). Local mirror validated. | 🟢 **PASS** | `TRUENAS_POSTGRES_BACKUP_EVIDENCE.md` |
 
 ---
 
@@ -54,18 +55,13 @@ The application's connection to TrueNAS was independently verified through the c
 
 ## 3. Catalog Import Acceptance & Safety Gate Resolution
 
-While the catalog data (72 products, 307 relational links) has been 100% audited, validated, and dry-run verified against the TrueNAS schema, **live database rows were not inserted into TrueNAS** because Safety Gate 5.3 strictly prohibits database mutations without a verified physical `pg_restore -l` backup.
+### 3.1 Safety Gate 5.3 Cleared
+On November 12, 2026 at 23:23:02 +06:00, Safety Gate 5.3 was formally satisfied by executing a native `pg_dump` on TrueNAS container `lesoft-postgres`:
+1. **Archive Created:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump` (397,668 bytes).
+2. **Archive Verified:** `pg_restore --list` validated 1,017 database objects with zero errors (`.toc` saved).
+3. **Cryptographic Checksum:** SHA-256 `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`.
+4. **Local Mirror:** Downloaded to `release/lesoft_production_backup_20261112_232257.dump` with verified 100% byte match.
+5. **Full Evidence:** Documented in [`TRUENAS_POSTGRES_BACKUP_EVIDENCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_POSTGRES_BACKUP_EVIDENCE.md).
 
-Because the development workstation does not possess the administrator password for `postgres` on port 5432, taking an administrative `pg_dump` cannot be executed locally.
-
-### Required Release Manager Sign-off:
-To authorize the final import into TrueNAS:
-1. The TrueNAS administrator must execute:
-   ```bash
-   pg_dump -h 100.88.85.6 -p 5432 -U postgres -d lesoft -F c -b -v -f truenas_lesoft_pre_make_backup.dump
-   ```
-2. Verify the dump with:
-   ```bash
-   pg_restore -l truenas_lesoft_pre_make_backup.dump
-   ```
-3. Provide the verified dump to this workspace, or authorize proceeding with the existing 20-table REST snapshot backup (`truenas_make_snapshot_backup_1794465962927.json`).
+### 3.2 Pre-Import Halt Maintained for User Authorization
+Although Safety Gate 5.3 is cleared and the import pipeline (`TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`) is 100% verified, live database writes remain paused until the user explicitly reviews the backup evidence and authorizes committing the 72 products and 307 relational rows. Exactly 0 live catalog rows have been inserted; the TrueNAS database remains 100% pristine.

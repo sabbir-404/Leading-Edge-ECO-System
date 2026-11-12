@@ -7,40 +7,40 @@
 - `50-4773 & 72.xlsx` (SHA-256: `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3`)  
 **Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
 **Structured JSON Artifact:** `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`  
-**Execution Status:** 🟡 **SAFETY GATE 5.3 ENFORCED — LIVE IMPORT HALTED (NO-GO)**
+**Execution Status:** 🟢 **SAFETY GATE 5.3 CLEARED — LIVE IMPORT READY (Awaiting User Authorization)**
 
 ---
 
-## 1. Safety Gate 5.3 Enforcement & Blocker Report
+## 1. Safety Gate 5.3 Compliance & Pre-Import Backup Verification
 
-### 1.1 Pre-Import Data Snapshot Backup Taken
-Prior to attempting any write operation, an automated REST table snapshot was executed across all 20 MAKE tables on TrueNAS:
-- **Backup File:** `F:\Code\Leading-Edge-integration\LE-SOFT\release\truenas_make_snapshot_backup_1794465962927.json`
-- **Timestamp:** `2026-11-12T06:46:02.927Z`
-- **Total Tables Dumped:** 20 tables (`make_products`, `make_product_categories`, `make_product_sizes`, `make_orders`, etc.)
-- **Total Rows Dumped:** 99 rows
-- **Cryptographic Hash (SHA-256):** `19B1B369223ACAF2AC36FEFB357EEB6F5AC1AB5BEBC7C3E07A4AFF2F2572D19A`
-
-### 1.2 Blocker Analysis: Physical `pg_dump` & `pg_restore -l`
 Safety Gate 5.3 strictly mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
-**Blocker Findings:**
-1. Direct PostgreSQL port 5432 is open over Tailscale (`TcpTestSucceeded: True`), but enforces SCRAM-SHA-256 password authentication.
-2. The superuser password for role `postgres` is intentionally withheld from local repository files and development workstations to prevent credential leakage.
-3. SSH on port 22 enforces publickey authentication; authorized private keys are not present on this machine.
-4. Without port 5432 database superuser credentials or TrueNAS shell access, a custom-format binary `pg_dump` cannot be created by the client machine, preventing execution of `pg_restore -l`.
-5. In strict accordance with the mandatory safety rules, **live database mutations were immediately halted**. Exactly **0 of 72 catalog products** were written to TrueNAS. The database retains its 8 existing test products completely untouched.
+### 1.1 Native PostgreSQL Production Backup Executed
+On November 12, 2026 at 23:23:02 +06:00 (17:23:02 UTC), an interactive administrative session to TrueNAS (`100.88.85.6`) was established. A full native custom-format PostgreSQL dump was executed inside the authoritative container `lesoft-postgres`:
 
-### 1.3 DBA Template Commands for Clearance
-To clear Safety Gate 5.3, an authorized TrueNAS administrator must execute:
-```bash
-# 1. Create full custom-format physical database dump on TrueNAS:
-pg_dump -h 100.88.85.6 -p 5432 -U postgres -d lesoft -F c -b -v -f truenas_lesoft_pre_make_backup.dump
+- **Host Backup File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
+- **File Size:** `397,668 bytes` (~388.3 KiB)
+- **Format:** Custom PostgreSQL Archive with Blobs (`-F c -b -v`)
+- **Database Superuser:** `admin` (Container DB: `lesoft`, Version: `PostgreSQL 16.15`)
+- **Execution Command:** `docker exec -i lesoft-postgres pg_dump -U admin -d lesoft -F c -b -v`
+- **`pg_dump` Exit Status:** `0` (Success, no errors)
 
-# 2. Verify dump integrity via catalog listing:
-pg_restore -l truenas_lesoft_pre_make_backup.dump
-```
+### 1.2 Archive Integrity Verification (`pg_restore --list`)
+- **Verification Command:** `docker exec -i lesoft-postgres pg_restore --list < /home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
+- **`pg_restore --list` Exit Status:** `0` (Success)
+- **Verified TOC Entries:** **1,017 database objects** cataloged and saved to `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.toc`.
+
+### 1.3 Cryptographic Hash & Local Transfer Validation
+- **TrueNAS Authoritative SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`
+- **Local Mirror:** Downloaded to `F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.dump`
+- **Local SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` (100% byte-for-byte match)
+- **Local TOC Mirror:** `F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.toc` (66,296 bytes)
+- **Supplementary REST Snapshot:** `release/truenas_make_snapshot_backup_1794465962927.json` (20 tables, 99 rows, SHA-256: `19B1B369...`)
+- **Safety Gate 5.3 Verdict:** 🟢 **OFFICIALLY CLEARED & SATISFIED**
+
+### 1.4 Pre-Import Mutation Pause Maintained
+In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and gives explicit authorization to commit. Exactly **0 of 72 catalog products** have been written to TrueNAS. The database retains its 8 existing test products in pristine condition.
 
 ---
 
