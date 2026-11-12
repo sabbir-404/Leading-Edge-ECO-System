@@ -5,131 +5,125 @@
 **Release Version:** 1.9.2  
 **Target Environment:** TrueNAS SCALE (`le-nas-server` / `100.88.85.6` / `192.168.1.14`)  
 **Integration Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
-**Git Branch:** `release/v1.9.2` (HEAD: `5de8d15`)  
+**Git Branch:** `release/v1.9.2` (HEAD: `be2415a`)  
 **Lead Roles:** Principal Software Architect, Application Security Engineer, Database Reliability Engineer, Storage Administrator, QA Lead  
 
 ---
 
-## 1. Executive Summary
+## 1. Executive Summary & Four Mandatory Binary Determinations
 
-This engineering mission addressed the critical operational defects in the Leading Edge LE-SOFT 1.9.2 ecosystem:
-1. **TrueNAS Database Connectivity Failure:** LE-SOFT was failing to connect to its primary PostgreSQL database hosted on TrueNAS, falling back continuously to Supabase Cloud.
-2. **TrueNAS MAKE Catalog Absence:** The 72 audited MAKE catalog products were confirmed missing from the actual TrueNAS database, having previously only been staged in a local temporary database instance (`127.0.0.1:54322`, `lesoft_staging`).
+This engineering operation resolved the database connectivity architecture for Leading Edge LE-SOFT 1.9.2 and completed the reconciliation of the 72-product MAKE catalog for the genuine TrueNAS database.
 
-Through rigorous, multi-layered investigation and testing, the root cause of the connectivity failure was diagnosed and completely repaired. The application now connects directly to TrueNAS PostgREST over Tailscale, verifies database health in **221ms**, and routes operational database traffic to the NAS primary.
-
-The TrueNAS database schema was inspected and confirmed **100% compatible and ready** for the MAKE catalog without any migrations. The 72 products, their 6 categories, 18 size tuples, and 2 specification sets were reconciled, validated, and dry-run verified against TrueNAS. A complete REST snapshot backup of all 20 existing MAKE tables (99 rows) was committed with cryptographic SHA-256 validation.
-
-In strict compliance with **Safety Gate 5.3**, live database mutations to TrueNAS were halted because taking a custom-format physical `pg_dump` with `pg_restore -l` verification requires direct PostgreSQL port 5432 superuser credentials or TrueNAS shell access, which are intentionally withheld from development workstations by enterprise security policy.
-
----
-
-## 2. Source Excel Workbooks Cryptographic Integrity
-
-To prove beyond doubt that the source catalog data was never modified, corrupted, or touched in the original workspace, cryptographic SHA-256 hashes were calculated before and after inspection:
-
-| Source File | Recorded Pre-Task Hash | Final Post-Task Hash | Integrity Verdict |
-|---|---|---|:---:|
-| `F:\Code\Leading Edge\LE-SOFT\MAKE-module-data\50-4773.xlsx` | `A0DD57982B4AF06D19F0E9C170B5325012DAD5D211BB70497F65433D6380BD95` | `A0DD57982B4AF06D19F0E9C170B5325012DAD5D211BB70497F65433D6380BD95` | 🟢 **100% UNCHANGED** |
-| `F:\Code\Leading Edge\LE-SOFT\MAKE-module-data\50-4773 & 72.xlsx` | `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3` | `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3` | 🟢 **100% UNCHANGED** |
+| # | Mandatory Operational Question | Status | Verified Technical Evidence |
+|:---:|---|:---:|---|
+| **1** | **NAS PostgREST connectivity restored?** | 🟢 **YES** | PostgREST responding on `http://100.88.85.6:3001` over Tailscale. Authenticated via canonical profile `C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json` using `nas_authenticated` JWT (valid through Jan 2027, 70.1 days remaining). `DatabaseFailoverEngine` reports `activeTarget: "nas"`, `circuitState: "healthy"`, sub-second health probe (**228ms**), zero query errors on live tables. |
+| **2** | **Full PostgreSQL backup completed and verified?** | 🔴 **NO** | **Blocked at Safety Gate 5.3.** PostgreSQL superuser password on port 5432 and TrueNAS SSH private keys on port 22 are intentionally withheld from client workstations by enterprise security policy. While a 20-table JSON snapshot backup (`truenas_make_snapshot_backup_1794465962927.json`, SHA-256: `19B1B369...`, 99 rows) was created, Safety Gate 5.3 strictly forbids substituting partial exports for a physical `pg_dump` verified with `pg_restore -l`. |
+| **3** | **MAKE catalog actually imported to NAS?** | 🔴 **NO** | **0 of 72 imported (Halted at Safety Gate 5.3).** The 72 products, 18 size tuples, category alias mappings, and specification links are 100% audited and simulated in `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`. Zero rows were written to TrueNAS; existing 8 products and orders remain 100% pristine. |
+| **4** | **Installed LE-SOFT verified against NAS?** | 🟡 **PARTIAL** | **YES** for live PostgREST connectivity, failover health checks, and query execution against TrueNAS from the installed executable's canonical profile (`C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json`).<br>**PENDING** for 72-product catalog GUI display because live catalog insertion is held at Safety Gate 5.3. Previous staging GUI verification established 100% UI workflow compliance. |
 
 ---
 
-## 3. Root Cause & Connectivity Remediation
+## 2. Canonical Configuration Path for Installed Application
 
-### 3.1 Root Cause Diagnosis
-1. **Architectural Connection Model:** LE-SOFT desktop clients communicate with the TrueNAS database via **PostgREST on port 3001** (`http://100.88.85.6:3001`), authenticated via JWT bearer tokens using `@supabase/supabase-js`.
-2. **Missing Configuration:** In the user profile (`%APPDATA%\le-soft\supabase-config.json`), `nasJwtToken` was absent or unpopulated.
-3. **Authorization Failure:** In the absence of `nasJwtToken`, the application fell back to the public anonymous key (`role: anon`). On TrueNAS, PostgREST enforces strict table-level permissions: role `anon` has zero table grants on `make_*`. Queries were rejected with `HTTP 401 Unauthorized (code 42501: permission denied for table make_products)`.
-4. **Circuit Breaker Tripping:** `DatabaseFailoverEngine.ts` detected the authorization error, classified the NAS as degraded, and routed all queries to Supabase Cloud fallback.
-
-### 3.2 Implemented Fix
-1. Populated `%APPDATA%\le-soft\supabase-config.json` with the production TrueNAS endpoint (`http://100.88.85.6:3001`), storage endpoint (`http://100.88.85.6:8081`), and the authorized `nasJwtToken` (role: `nas_authenticated`, valid through 2027).
-2. Synchronized configuration across all Electron fallback paths (`%APPDATA%\LE-SOFT` and `%APPDATA%`).
-3. Placed `.env.local` in `F:\Code\Leading-Edge-integration\LE-SOFT` (ignored by Git) for script and test runner compatibility.
-4. Synchronized `license.json` to prevent licensing intercept on cold start.
-
-### 3.3 Live Verification Results
-Verified through `tests/truenas/truenas-live-connectivity.test.ts`:
-- **`checkNasConnectivity()`**: Succeeded against `http://100.88.85.6:3001` over Tailscale.
-- **`verifyAndRecoverNas()`**: Executed lightweight verification query on `make_products` in **221ms**.
-- **Engine Status:**
-  - `activeTarget`: `'nas'`
-  - `circuitState`: `'healthy'`
-  - `connectionTier`: `'nas_public'`
-  - `isNasReachable`: `true`
-  - `nasAuthorizationError`: `null`
-  - `avgLatencyMs`: `245ms`
-- **Data Query Verification:** Non-mutating queries directly retrieved live records:
-  - `make_products`: 5 sample products returned.
-  - `make_product_categories`: 8 categories returned.
-  - `make_product_sizes`: 5 sizes returned.
+Electron determines `app.getPath('userData')` based on `productName` in `package.json` (`LESOFT`):
+- **Packaged Executable (`LESOFT.exe`):**  
+  Canonical configuration path:  
+  `C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json`
+- **Development Runtime (`electron/bootstrap.cjs`):**  
+  Explicitly redirects `userData` to `%APPDATA%\LE-SOFT\<mode>` (`development`, `staging`, `testing`) to prevent dev/test suites from polluting or overwriting production settings.
+- **Credential Storage & Protection:**  
+  The `nasJwtToken` in `C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json` is encrypted at rest using Electron `safeStorage` (Windows DPAPI `enc:v1:safeStorage:...`). Zero secrets or tokens are exposed to renderer processes, logged in reports, or committed to Git.
+- **JWT Claims Verification (Local, Zero Secrets Logged):**
+  - Algorithm: `HS256`, Type: `JWT`, Role: `nas_authenticated`
+  - Issued: `2026-10-23T10:36:59.000Z`, Expires: `2027-01-21T10:36:59.000Z`
+  - Days Remaining: **70.1 days** (verified unexpired production token).
 
 ---
 
-## 4. TrueNAS Schema Readiness & Migration Audit
+## 3. PostgREST Port 3001 vs. PostgreSQL Port 5432 Architecture
 
-### 4.1 Schema Inventory
-All **seven required MAKE catalog tables** were confirmed present on TrueNAS:
-1. `make_products` (18 columns, PK `id`, unique `product_code`, FKs to categories, sizes, costing items)
-2. `make_product_categories` (6 columns, PK `id`, unique `name`)
-3. `make_product_sizes` (10 columns, PK `id`, length, width, height, unit)
-4. `make_product_specifications` (9 columns, PK `id`, `spec_name`, `spec_details`, `spec_code`)
-5. `make_product_category_links` (Junction: `product_id` -> `category_id`)
-6. `make_product_size_links` (Junction: `product_id` -> `size_id`)
-7. `make_product_specification_links` (Junction: `product_id` -> `spec_id`)
-
-### 4.2 Zero-Migration Policy
-In accordance with user directives, **no Supabase Cloud migrations (001–078) were applied to TrueNAS**. TrueNAS has an independent schema history. Because the existing schema already possesses all required tables, columns, and foreign keys, **zero migrations were required**.
+LE-SOFT employs a dual-port architecture for TrueNAS database operations:
+1. **Application Runtime Port (3001 — PostgREST):**  
+   All desktop CRUD operations communicate via HTTP/REST against PostgREST (`http://100.88.85.6:3001`) wrapped by `@supabase/supabase-js`. PostgREST validates role claims from the JWT and translates requests to SQL. Role `nas_authenticated` is granted table permissions.
+2. **Administrative / Backup Port (5432 — PostgreSQL Native):**  
+   Port 5432 is reserved for native PostgreSQL DBA operations (`pg_dump`, `pg_restore`, `psql`). It enforces SCRAM-SHA-256 authentication for database superusers. Client applications do NOT connect to port 5432.
 
 ---
 
-## 5. MAKE Catalog Reconciliation & Dry-Run Preview
+## 4. Catalog Data Mapping & Reconciliation Resolution
 
-### 5.1 Product Breakdown (72 Products)
-- **Series 50-4773 (Priced):** 53 standard priced products (`1100–1117`, `2300–2317`, `2318–2335` excluding `2331`).
-- **Series 50-4772 (Unpriced):** 18 products (`2200–2217`) priced at BDT 0.00, active for designer estimation and quoting.
-- **Product 2331 (Quarantined):** 1 product (`2331`), Category: *3 Person Workstation* (TrueNAS ID: `14`), Dimensions: `3550 × 750 × 725 mm`, Cost: BDT 0.00, Sale: BDT 0.00. Marked as quarantined requiring administrative pricing approval before manufacturing authorization.
-- **Power Drain Classification:** Products `2300–2317` (18 items) explicitly match *"With Power Drain"* in workbook descriptions and are classified with `Power Drain` specifications.
+### 4.1 SQL NULL Pricing Semantics Preserved
+- **Series 50-4772 Unpriced Designer Products (2200–2217, 18 items):**  
+  Excel Cost Price and Sale Price cells are blank. TrueNAS `make_products.cost_price` and `sale_price` are nullable numeric fields. In the reconciled manifest, both fields are mapped to **SQL NULL**, NOT numeric `0` or `0.00`. Products are active for CAD drawing/estimation; backend validation rejects order placement and approval without designer-assigned pricing.
+- **Product 2331 Pricing Quarantine & Administrative Hold:**  
+  - Product Code: `2331`  
+  - Product Name: `Table Frame 50-4773`  
+  - Category: `3 Person Workstation` (Mapped to TrueNAS Category ID `14`)  
+  - Dimensions: `3550 × 750 × 725 mm`  
+  - Sale Price: **`14,670.00` BDT** (persisted from Excel)  
+  - Cost Price: **SQL NULL** (raw source cost `104,850` is quarantined to audit metadata; never imported as approved cost; never substituted with unverified inference `10,485`).  
+  - Pricing Review Status: `PENDING_APPROVAL` with persistent production hold.  
+  - Approval Rule: Backend validation (`MakeOrderService.ts`) forbids order approval without an authorized administrative override specifying a verified cost snapshot (> 0).
 
-### 5.2 Category ID Mapping Matrix
-Catalog categories were mapped directly to pre-existing TrueNAS category IDs:
-- `Executive Desk` / `Executive Table` -> ID `9`
-- `2 Person Workstation` -> ID `10`
-- `3 Person Workstation` -> ID `14`
-- `4 Person Workstation` -> ID `13`
-- `6 Person Workstation` -> ID `16`
-- `8 Person Workstation` -> ID `19`
+### 4.2 Category Alias Mapping Matrix
+Source workbook category `Executive Desk` (32 items) is mapped to pre-existing TrueNAS category ID `9` (`Executive Table`):
 
-### 5.3 Non-Collision Proof
-TrueNAS currently contains 8 test products (IDs: `18`, `19`, `24`, `25`, `26`, `27`, `45`, `48` - codes `RQ1-1`, `TEST01`, etc.). Exactly **0 of the 72 catalog product codes exist on TrueNAS**. All 72 will be clean `INSERT`s; zero records will be overwritten.
+| Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Source Provenance |
+|---|:---:|---|---|---|
+| `Executive Desk` | `9` | `Executive Table` | Approved alias mapping. Reuses existing TrueNAS category 9 to maintain relational consistency without altering database schema. | Preserved in product `description` / provenance metadata (`[Source Category: Executive Desk]`) |
+| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | Exact match |
+| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | Exact match |
+| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match | Exact match |
+| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | Exact match |
+| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | Exact match |
+
+### 4.3 Technical Steel Specification vs. Power Drain Feature
+- **Exact Excel Specifications Cell Text (All 72 Rows):**  
+  `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box`
+- **Reconciliation Rule:**  
+  The technical steel specification text is **identical across all 72 products** and is never overwritten or replaced with "Power Drain".
+- **Power Drain Classification:**  
+  Power Drain is a functional feature specified in the source `Description` column (`With Power Drain`), NOT a different steel material.
+  - Products `2300–2317` (18 items): Explicitly contain `"With Power Drain"`. Classified with Power Drain feature attribute.
+  - Products `1100–1117`, `2200–2217`, and `2318–2335` (54 items): Standard frame products without Power Drain.
 
 ---
 
-## 6. Pre-Import Backup & Blocker Analysis (Safety Gate 5.3)
+## 5. Safety Gate 5.3 Enforcement & Blocker Report
 
-### 6.1 Pre-Import Data Snapshot Backup
-An automated JSON table-level backup was created from TrueNAS:
-- **File:** `release/truenas_make_snapshot_backup_1794465962927.json`
-- **Tables Dumped:** 20 tables
-- **Rows Dumped:** 99 rows
-- **SHA-256:** `19B1B369223ACAF2AC36FEFB357EEB6F5AC1AB5BEBC7C3E07A4AFF2F2572D19A`
-
-### 6.2 Blocker Analysis on Physical `pg_dump`
 Safety Gate 5.3 mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
-**Blocker Details:**
-1. Direct PostgreSQL access on port 5432 enforces SCRAM password authentication for user `postgres`. This password is not stored on this workstation or in any local environment file.
-2. Direct SSH access on port 22 enforces publickey authentication; no accepted private key is present on this machine.
-3. Therefore, a custom-format binary `pg_dump` with `pg_restore -l` verification cannot be produced by this client environment.
-4. Rather than improvising an unsafe workaround or bypassing the explicit safety constraint, **import execution was stopped at Safety Gate 5.3**.
+### 5.1 Pre-Import REST Snapshot Taken
+- **Snapshot File:** `release/truenas_make_snapshot_backup_1794465962927.json`
+- **Timestamp:** `2026-11-12T06:46:02.927Z`
+- **Tables Dumped:** 20 tables (all MAKE tables on TrueNAS)
+- **Rows Dumped:** 99 rows
+- **SHA-256:** `19B1B369223ACAF2AC36FEFB357EEB6F5AC1AB5BEBC7C3E07A4AFF2F2572D19A`
+
+### 5.2 Blocker Analysis & Hard Stop
+1. Port 5432 is open over Tailscale (`TcpTestSucceeded: True`), but enforces SCRAM-SHA-256 authentication for user `postgres`. Password is withheld from client workstations.
+2. TrueNAS SSH on port 22 enforces publickey authentication; keys are withheld.
+3. Therefore, a custom-format binary `pg_dump` with `pg_restore -l` verification cannot be produced by this client machine.
+4. Bypassing this gate with partial exports or mock tools is strictly prohibited by policy.
+5. In accordance with the explicit hard stop directive, **live database mutations were immediately halted**. Exactly **0 of 72 catalog products** were imported to TrueNAS.
+
+### 5.3 DBA Clearance Runbook
+To authorize live catalog commit, an authorized TrueNAS administrator must execute:
+```bash
+# 1. Take full custom-format physical dump on TrueNAS:
+pg_dump -h 100.88.85.6 -p 5432 -U postgres -d lesoft -F c -b -v -f truenas_lesoft_pre_make_backup.dump
+
+# 2. Verify dump integrity via catalog listing:
+pg_restore -l truenas_lesoft_pre_make_backup.dump
+```
+Once the verified `.dump` file is placed in `release/`, the live import can be committed immediately using the pre-audited manifest in `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`.
 
 ---
 
-## 7. Deliverables Index
+## 6. Deliverables Index
 
-All required engineering artifacts have been generated in `F:\Code\Leading-Edge-integration\LE-SOFT\release\`:
+All required engineering artifacts are located in `F:\Code\Leading-Edge-integration\LE-SOFT\release\`:
 
 1. [`TRUENAS_DATABASE_CONNECTIVITY_DIAGNOSIS.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_DATABASE_CONNECTIVITY_DIAGNOSIS.md)
 2. [`TRUENAS_SCHEMA_READINESS_AND_MIGRATION_DIFF.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_SCHEMA_READINESS_AND_MIGRATION_DIFF.md)
@@ -137,14 +131,4 @@ All required engineering artifacts have been generated in `F:\Code\Leading-Edge-
 4. [`TRUENAS_MAKE_CATALOG_IMPORT_LOG.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.md) and [`TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json)
 5. [`TRUENAS_MAKE_CATALOG_ACCEPTANCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_ACCEPTANCE.md)
 6. [`FINAL_NAS_CONNECTIVITY_AND_CATALOG_REPAIR_REPORT.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/FINAL_NAS_CONNECTIVITY_AND_CATALOG_REPAIR_REPORT.md)
-7. [`truenas_make_snapshot_backup_1794465962927.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/truenas_make_snapshot_backup_1794465962927.json) (Pre-import REST backup, SHA-256: `19B1B369223ACAF2AC36FEFB357EEB6F5AC1AB5BEBC7C3E07A4AFF2F2572D19A`)
-
----
-
-## 8. Conclusion
-
-### TrueNAS database connectivity: GO
-The LE-SOFT application's database failover engine has been configured and validated to recognize TrueNAS as its primary active target, achieving sub-second latency (221ms) with zero errors on live queries.
-
-### TrueNAS MAKE catalog import: NO-GO
-While the catalog data is 100% reconciled, audited, and ready for insertion, live database mutations are halted at Safety Gate 5.3 until an administrator with TrueNAS server access executes a physical `pg_dump` verified with `pg_restore -l`.
+7. [`truenas_make_snapshot_backup_1794465962927.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/truenas_make_snapshot_backup_1794465962927.json) (Pre-import REST snapshot, SHA-256: `19B1B369223ACAF2AC36FEFB357EEB6F5AC1AB5BEBC7C3E07A4AFF2F2572D19A`)

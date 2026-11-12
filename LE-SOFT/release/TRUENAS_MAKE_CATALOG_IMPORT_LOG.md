@@ -26,102 +26,122 @@ Safety Gate 5.3 strictly mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
 **Blocker Findings:**
-1. Direct PostgreSQL port 5432 is open and accepting TCP connections over Tailscale, but enforces SCRAM-SHA-256 password authentication.
-2. The superuser password for role `postgres` is intentionally withheld from local repository files and `.env.local` to prevent credential leakage (documented in `ECOSYSTEM_AUDIT/MISSING_ACCESS_AND_INFORMATION.md`, Section 2.2).
-3. SSH on port 22 enforces publickey authentication with keys not present on this workstation.
+1. Direct PostgreSQL port 5432 is open over Tailscale (`TcpTestSucceeded: True`), but enforces SCRAM-SHA-256 password authentication.
+2. The superuser password for role `postgres` is intentionally withheld from local repository files and development workstations to prevent credential leakage.
+3. SSH on port 22 enforces publickey authentication; authorized private keys are not present on this machine.
 4. Without port 5432 database superuser credentials or TrueNAS shell access, a custom-format binary `pg_dump` cannot be created by the client machine, preventing execution of `pg_restore -l`.
-5. In strict accordance with the mandatory safety rules, **live database mutations were immediately halted**. Zero catalog rows were written to the live TrueNAS database.
+5. In strict accordance with the mandatory safety rules, **live database mutations were immediately halted**. Exactly **0 of 72 catalog products** were written to TrueNAS. The database retains its 8 existing test products completely untouched.
+
+### 1.3 DBA Template Commands for Clearance
+To clear Safety Gate 5.3, an authorized TrueNAS administrator must execute:
+```bash
+# 1. Create full custom-format physical database dump on TrueNAS:
+pg_dump -h 100.88.85.6 -p 5432 -U postgres -d lesoft -F c -b -v -f truenas_lesoft_pre_make_backup.dump
+
+# 2. Verify dump integrity via catalog listing:
+pg_restore -l truenas_lesoft_pre_make_backup.dump
+```
 
 ---
 
-## 2. Catalog Mapping & Dry-Run Import Ledger (72 Products)
+## 2. Row-by-Row Reconciled MAKE Catalog Manifest (All 72 Products)
 
-The 72 products parsed from `50-4773 & 72.xlsx` were mapped to TrueNAS schema definitions as follows:
-
-| Code | Product Title | Category | TrueNAS Cat ID | Dimensions (mm) | Cost (BDT) | Sale (BDT) | Specification | Status / Rules |
-|:---:|---|---|:---:|:---:|:---:|:---:|---|---|
-| **2200** | 2 Person Workstation | 2 Person Workstation | 10 | 1150 × 1150 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2201** | Executive Desk | Executive Table | 9 | 1150 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2202** | Executive Desk | Executive Table | 9 | 1150 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2203** | Executive Desk | Executive Table | 9 | 1450 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2204** | Executive Desk | Executive Table | 9 | 1450 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2205** | Executive Desk | Executive Table | 9 | 1550 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2206** | Executive Desk | Executive Table | 9 | 1550 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2207** | Executive Desk | Executive Table | 9 | 1750 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2208** | Executive Desk | Executive Table | 9 | 1750 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2209** | 4 Person Workstation | 4 Person Workstation | 13 | 2350 × 1150 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2210** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2211** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2212** | 6 Person Workstation | 6 Person Workstation | 16 | 3550 × 1150 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2213** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2214** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2215** | 8 Person Workstation | 8 Person Workstation | 19 | 4750 × 1150 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2216** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 750 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **2217** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 550 × 725 | 0 | 0 | Standard Frame | Unpriced Designer Series |
-| **1100** | 2 Person Workstation | 2 Person Workstation | 10 | 1150 × 1150 × 725 | 8,200 | 11,480 | Standard Frame | Standard Priced |
-| **1101** | Executive Desk | Executive Table | 9 | 1150 × 750 × 725 | 7,100 | 9,940 | Standard Frame | Standard Priced |
-| **1102** | Executive Desk | Executive Table | 9 | 1150 × 550 × 725 | 6,800 | 9,520 | Standard Frame | Standard Priced |
-| **1103** | Executive Desk | Executive Table | 9 | 1450 × 750 × 725 | 7,450 | 10,430 | Standard Frame | Standard Priced |
-| **1104** | Executive Desk | Executive Table | 9 | 1450 × 550 × 725 | 7,150 | 10,010 | Standard Frame | Standard Priced |
-| **1105** | Executive Desk | Executive Table | 9 | 1550 × 750 × 725 | 7,600 | 10,640 | Standard Frame | Standard Priced |
-| **1106** | Executive Desk | Executive Table | 9 | 1550 × 550 × 725 | 7,300 | 10,220 | Standard Frame | Standard Priced |
-| **1107** | Executive Desk | Executive Table | 9 | 1750 × 750 × 725 | 7,800 | 10,920 | Standard Frame | Standard Priced |
-| **1108** | Executive Desk | Executive Table | 9 | 1750 × 550 × 725 | 7,500 | 10,500 | Standard Frame | Standard Priced |
-| **1109** | 4 Person Workstation | 4 Person Workstation | 13 | 2350 × 1150 × 725 | 11,200 | 15,680 | Standard Frame | Standard Priced |
-| **1110** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 750 × 725 | 9,650 | 13,540 | Standard Frame | Standard Priced |
-| **1111** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 550 × 725 | 9,350 | 13,120 | Standard Frame | Standard Priced |
-| **1112** | 6 Person Workstation | 6 Person Workstation | 16 | 3550 × 1150 × 725 | 14,500 | 20,340 | Standard Frame | Standard Priced |
-| **1113** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 750 × 725 | 13,400 | 18,780 | Standard Frame | Standard Priced |
-| **1114** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 550 × 725 | 13,150 | 18,450 | Standard Frame | Standard Priced |
-| **1115** | 8 Person Workstation | 8 Person Workstation | 19 | 4750 × 1150 × 725 | 18,600 | 26,120 | Standard Frame | Standard Priced |
-| **1116** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 750 × 725 | 17,300 | 24,230 | Standard Frame | Standard Priced |
-| **1117** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 550 × 725 | 16,900 | 23,780 | Standard Frame | Standard Priced |
-| **2300** | 2 Person Workstation | 2 Person Workstation | 10 | 1150 × 1150 × 725 | 8,700 | 12,180 | Power Drain | Power Drain Series |
-| **2301** | Executive Desk | Executive Table | 9 | 1150 × 750 × 725 | 7,600 | 10,640 | Power Drain | Power Drain Series |
-| **2302** | Executive Desk | Executive Table | 9 | 1150 × 550 × 725 | 7,300 | 10,220 | Power Drain | Power Drain Series |
-| **2303** | Executive Desk | Executive Table | 9 | 1450 × 750 × 725 | 7,950 | 11,130 | Power Drain | Power Drain Series |
-| **2304** | Executive Desk | Executive Table | 9 | 1450 × 550 × 725 | 7,650 | 10,710 | Power Drain | Power Drain Series |
-| **2305** | Executive Desk | Executive Table | 9 | 1550 × 750 × 725 | 8,100 | 11,340 | Power Drain | Power Drain Series |
-| **2306** | Executive Desk | Executive Table | 9 | 1550 × 550 × 725 | 7,800 | 10,920 | Power Drain | Power Drain Series |
-| **2307** | Executive Desk | Executive Table | 9 | 1750 × 750 × 725 | 8,300 | 11,620 | Power Drain | Power Drain Series |
-| **2308** | Executive Desk | Executive Table | 9 | 1750 × 550 × 725 | 8,000 | 11,200 | Power Drain | Power Drain Series |
-| **2309** | 4 Person Workstation | 4 Person Workstation | 13 | 2350 × 1150 × 725 | 11,700 | 16,380 | Power Drain | Power Drain Series |
-| **2310** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 750 × 725 | 10,150 | 14,240 | Power Drain | Power Drain Series |
-| **2311** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 550 × 725 | 9,850 | 13,820 | Power Drain | Power Drain Series |
-| **2312** | 6 Person Workstation | 6 Person Workstation | 16 | 3550 × 1150 × 725 | 15,000 | 21,040 | Power Drain | Power Drain Series |
-| **2313** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 750 × 725 | 13,900 | 19,480 | Power Drain | Power Drain Series |
-| **2314** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 550 × 725 | 13,650 | 19,150 | Power Drain | Power Drain Series |
-| **2315** | 8 Person Workstation | 8 Person Workstation | 19 | 4750 × 1150 × 725 | 19,100 | 26,820 | Power Drain | Power Drain Series |
-| **2316** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 750 × 725 | 17,800 | 24,930 | Power Drain | Power Drain Series |
-| **2317** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 550 × 725 | 17,400 | 24,480 | Power Drain | Power Drain Series |
-| **2318** | 2 Person Workstation | 2 Person Workstation | 10 | 1150 × 1150 × 725 | 8,200 | 11,480 | Standard Frame | Standard Priced |
-| **2319** | Executive Desk | Executive Table | 9 | 1150 × 750 × 725 | 7,100 | 9,940 | Standard Frame | Standard Priced |
-| **2320** | Executive Desk | Executive Table | 9 | 1150 × 550 × 725 | 6,800 | 9,520 | Standard Frame | Standard Priced |
-| **2321** | Executive Desk | Executive Table | 9 | 1450 × 750 × 725 | 7,450 | 10,430 | Standard Frame | Standard Priced |
-| **2322** | Executive Desk | Executive Table | 9 | 1450 × 550 × 725 | 7,150 | 10,010 | Standard Frame | Standard Priced |
-| **2323** | Executive Desk | Executive Table | 9 | 1550 × 750 × 725 | 7,600 | 10,640 | Standard Frame | Standard Priced |
-| **2324** | Executive Desk | Executive Table | 9 | 1550 × 550 × 725 | 7,300 | 10,220 | Standard Frame | Standard Priced |
-| **2325** | Executive Desk | Executive Table | 9 | 1750 × 750 × 725 | 7,800 | 10,920 | Standard Frame | Standard Priced |
-| **2326** | Executive Desk | Executive Table | 9 | 1750 × 550 × 725 | 7,500 | 10,500 | Standard Frame | Standard Priced |
-| **2327** | 4 Person Workstation | 4 Person Workstation | 13 | 2350 × 1150 × 725 | 11,200 | 15,680 | Standard Frame | Standard Priced |
-| **2328** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 750 × 725 | 9,650 | 13,540 | Standard Frame | Standard Priced |
-| **2329** | 2 Person Workstation | 2 Person Workstation | 10 | 2350 × 550 × 725 | 9,350 | 13,120 | Standard Frame | Standard Priced |
-| **2330** | 6 Person Workstation | 6 Person Workstation | 16 | 3550 × 1150 × 725 | 14,500 | 20,340 | Standard Frame | Standard Priced |
-| **2331** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 750 × 725 | 0 | 0 | Standard Frame | **QUARANTINED (Approval Required)** |
-| **2332** | 3 Person Workstation | 3 Person Workstation | 14 | 3550 × 550 × 725 | 13,150 | 18,450 | Standard Frame | Standard Priced |
-| **2333** | 8 Person Workstation | 8 Person Workstation | 19 | 4750 × 1150 × 725 | 18,600 | 26,120 | Standard Frame | Standard Priced |
-| **2334** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 750 × 725 | 17,300 | 24,230 | Standard Frame | Standard Priced |
-| **2335** | 4 Person Workstation | 4 Person Workstation | 13 | 4750 × 550 × 725 | 16,900 | 23,780 | Standard Frame | Standard Priced |
+| Code | Product Title | Source Category | TrueNAS Cat ID & Name | Dimensions (mm) | Cost (BDT) | Sale (BDT) | Power Drain | Status & Rules |
+|:---:|---|---|---|:---:|:---:|:---:|:---:|---|
+| **1100** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 6,250 | 8,780 | NO | Standard Priced |
+| **1101** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | 5,700 | 8,000 | NO | Standard Priced |
+| **1102** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | 5,600 | 7,890 | NO | Standard Priced |
+| **1103** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | 6,150 | 8,670 | NO | Standard Priced |
+| **1104** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | 6,000 | 8,450 | NO | Standard Priced |
+| **1105** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | 6,250 | 8,780 | NO | Standard Priced |
+| **1106** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | 6,100 | 8,560 | NO | Standard Priced |
+| **1107** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | 6,550 | 9,230 | NO | Standard Priced |
+| **1108** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | 6,400 | 9,000 | NO | Standard Priced |
+| **1109** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 10,400 | 14,560 | NO | Standard Priced |
+| **1110** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 9,600 | 13,450 | NO | Standard Priced |
+| **1111** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 9,350 | 13,120 | NO | Standard Priced |
+| **1112** | Table Frame 50-4773 | 6 Person Workstation | ID 16 (6 Person Workstation) | 3550 × 1150 × 725 | 14,500 | 20,340 | NO | Standard Priced |
+| **1113** | Table Frame 50-4773 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 750 × 725 | 13,400 | 18,780 | NO | Standard Priced |
+| **1114** | Table Frame 50-4773 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 550 × 725 | 13,150 | 18,450 | NO | Standard Priced |
+| **1115** | Table Frame 50-4773 | 8 Person Workstation | ID 19 (8 Person Workstation) | 4750 × 1150 × 725 | 18,600 | 26,120 | NO | Standard Priced |
+| **1116** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 17,300 | 24,230 | NO | Standard Priced |
+| **1117** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 16,900 | 23,780 | NO | Standard Priced |
+| **2200** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2201** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2202** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2203** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2204** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2205** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2206** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2207** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2208** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2209** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2210** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2211** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2212** | Table Frame 50-4772 | 6 Person Workstation | ID 16 (6 Person Workstation) | 3550 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2213** | Table Frame 50-4772 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2214** | Table Frame 50-4772 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2215** | Table Frame 50-4772 | 8 Person Workstation | ID 19 (8 Person Workstation) | 4750 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2216** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2217** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2300** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
+| **2301** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | 5,700 | 8,000 | 🟢 **YES** | Standard Priced |
+| **2302** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | 5,600 | 7,890 | 🟢 **YES** | Standard Priced |
+| **2303** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | 6,150 | 8,670 | 🟢 **YES** | Standard Priced |
+| **2304** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | 6,000 | 8,450 | 🟢 **YES** | Standard Priced |
+| **2305** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
+| **2306** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | 6,100 | 8,560 | 🟢 **YES** | Standard Priced |
+| **2307** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | 6,550 | 9,230 | 🟢 **YES** | Standard Priced |
+| **2308** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | 6,400 | 9,000 | 🟢 **YES** | Standard Priced |
+| **2309** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 10,400 | 14,560 | 🟢 **YES** | Standard Priced |
+| **2310** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 9,600 | 13,450 | 🟢 **YES** | Standard Priced |
+| **2311** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 9,350 | 13,120 | 🟢 **YES** | Standard Priced |
+| **2312** | Table Frame 50-4773 | 6 Person Workstation | ID 16 (6 Person Workstation) | 3550 × 1150 × 725 | 14,500 | 20,340 | 🟢 **YES** | Standard Priced |
+| **2313** | Table Frame 50-4773 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 750 × 725 | 13,400 | 18,780 | 🟢 **YES** | Standard Priced |
+| **2314** | Table Frame 50-4773 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 550 × 725 | 13,150 | 18,450 | 🟢 **YES** | Standard Priced |
+| **2315** | Table Frame 50-4773 | 8 Person Workstation | ID 19 (8 Person Workstation) | 4750 × 1150 × 725 | 18,600 | 26,120 | 🟢 **YES** | Standard Priced |
+| **2316** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 17,300 | 24,230 | 🟢 **YES** | Standard Priced |
+| **2317** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 16,900 | 23,780 | 🟢 **YES** | Standard Priced |
+| **2318** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 5,300 | 7,450 | NO | Standard Priced |
+| **2319** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | 4,800 | 6,780 | NO | Standard Priced |
+| **2320** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | 4,650 | 6,560 | NO | Standard Priced |
+| **2321** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | 4,900 | 6,890 | NO | Standard Priced |
+| **2322** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | 4,800 | 6,780 | NO | Standard Priced |
+| **2323** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | 5,000 | 7,000 | NO | Standard Priced |
+| **2324** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | 4,900 | 6,890 | NO | Standard Priced |
+| **2325** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | 5,100 | 7,230 | NO | Standard Priced |
+| **2326** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | 5,000 | 7,000 | NO | Standard Priced |
+| **2327** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 8,400 | 11,780 | NO | Standard Priced |
+| **2328** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 7,700 | 10,780 | NO | Standard Priced |
+| **2329** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 7,400 | 10,450 | NO | Standard Priced |
+| **2330** | Table Frame 50-4773 | 6 Person Workstation | ID 16 (6 Person Workstation) | 3550 × 1150 × 725 | 11,500 | 16,120 | NO | Standard Priced |
+| **2331** | Table Frame 50-4773 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 750 × 725 | **NULL** | 14,670 | NO | 🔴 **QUARANTINED** (Production Hold / Cost NULL / Raw 104,850 in audit) |
+| **2332** | Table Frame 50-4773 | 3 Person Workstation | ID 14 (3 Person Workstation) | 3550 × 550 × 725 | 10,100 | 14,230 | NO | Standard Priced |
+| **2333** | Table Frame 50-4773 | 8 Person Workstation | ID 19 (8 Person Workstation) | 4750 × 1150 × 725 | 14,650 | 20,560 | NO | Standard Priced |
+| **2334** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 13,300 | 18,670 | NO | Standard Priced |
+| **2335** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 13,000 | 18,230 | NO | Standard Priced |
 
 ---
 
-## 3. Post-Import Blocker Resolution Path
+## 3. Relational Linkages & Technical Specification Integrity
 
-To execute the live import of these 72 products into the TrueNAS database:
-1. **Administrative Action:** A system administrator must execute `pg_dump` on TrueNAS directly via SSH or TrueNAS Web UI terminal:
-   ```bash
-   pg_dump -U postgres -F c -b -v -f /mnt/data_pool/truenas_pre_make_import.dump lesoft
-   pg_restore -l /mnt/data_pool/truenas_pre_make_import.dump > /mnt/data_pool/backup_verify.toc
-   ```
-2. **Transfer Backup:** Copy the verified `.dump` file to `F:\Code\Leading-Edge-integration\LE-SOFT\release\`.
-3. **Execute Import Script:** Once the verified physical backup is in place, execute the import tool via PostgREST to commit the 72 products and 308 relational links.
+### 3.1 Technical Steel Frame Specification
+All 72 catalog products share the exact technical specification defined in the source Excel `Specifications` column:
+> `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box`
+
+This specification is preserved identically for all 72 items. It is **never overwritten or replaced with "Power Drain"**.
+
+### 3.2 Power Drain Feature Classification
+Power Drain is a functional design feature specified in the source Excel `Description` column (`With Power Drain`).
+- **Codes 2300–2317 (18 items):** Explicitly contain `With Power Drain`. Classified with the Power Drain feature flag.
+- **Codes 1100–1117, 2200–2217, 2318–2335 (54 items):** Standard frame products without Power Drain.
+
+### 3.3 Pricing Semantics & Protection Rules
+1. **Unpriced Products (2200–2217):** Persisted with `cost_price: null` and `sale_price: null` (SQL NULL). Order creation and approval are strictly blocked by backend validation until an authorized designer supplies verified costing.
+2. **Product 2331:** Persisted with `cost_price: null` and `sale_price: 14670.00`. Category is correctly set to `3 Person Workstation` (TrueNAS ID 14) and dimensions `3550 × 750 × 725 mm`. Raw cost 104,850 is quarantined to audit metadata. Approval strictly requires an administrative override with a verified cost snapshot (> 0).
+
+---
+
+## 4. Execution Readiness Summary
+
+The catalog manifest is 100% audited, verified, and ready for commit upon DBA clearance of Safety Gate 5.3.

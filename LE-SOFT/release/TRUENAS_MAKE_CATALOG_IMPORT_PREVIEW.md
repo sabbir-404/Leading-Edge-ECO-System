@@ -12,12 +12,12 @@
 
 ## 1. Source Workbook Discovery & Reconciliation
 
-A comprehensive read-only scan of both original Excel workbooks produced the following product counts:
+A comprehensive read-only scan of both original Excel workbooks produced the following verified product counts:
 
-| Source File | Sheet Name | Total Products | Product Code Ranges | Pricing Status | Specifications |
-|---|---|:---:|---|---|---|
-| `50-4773.xlsx` | `50-4773` | 54 | `1100–1117`<br>`2300–2317`<br>`2318–2335` | 53 Priced<br>1 Quarantined (`2331`) | `1100–1117`: Standard Frame<br>`2300–2317`: Power Drain<br>`2318–2335`: Standard Frame |
-| `50-4773 & 72.xlsx` | `50-4773 & 72` | 72 | `1100–1117`<br>`2200–2217`<br>`2300–2317`<br>`2318–2335` | 53 Priced<br>1 Quarantined (`2331`)<br>18 Unpriced (`2200–2217`) | Same as above + `2200–2217`: Standard Frame (Unpriced Designer Series) |
+| Source File | Sheet Name | Total Products | Product Code Ranges | Pricing Status | Technical Steel Specification | Feature Classification |
+|---|---|:---:|---|---|---|---|
+| `50-4773.xlsx` | `50-4773` | 54 | `1100–1117`<br>`2300–2317`<br>`2318–2335` | 53 Priced<br>1 Quarantined (`2331`) | `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box` | `1100–1117`: Standard Frame<br>`2300–2317`: With Power Drain<br>`2318–2335`: Standard Frame |
+| `50-4773 & 72.xlsx` | `50-4773 & 72` | 72 | `1100–1117`<br>`2200–2217`<br>`2300–2317`<br>`2318–2335` | 53 Priced<br>1 Quarantined (`2331`)<br>18 Unpriced (`2200–2217`) | `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box` | Same as above + `2200–2217`: Standard Frame (Unpriced Designer Series) |
 
 **Total Canonical Unique Products to Import:** **72 products**.
 
@@ -29,17 +29,17 @@ Inspection of the genuine TrueNAS PostgreSQL database revealed:
 
 ### 2.1 Existing Products (8 rows — 100% Preserved)
 - IDs: `18`, `19`, `24`, `25`, `26`, `27`, `45`, `48`
-- Product Codes: `TEST01`, `RQ1-1`, `RQ-14-13`, `123`, `LE-005`, `TEST02`, `RQ-13-12`, `TEST03`
+- Product Codes: `RQ1-1`, `TEST01`, `TEST02`, `RQ-13-12`, `RQ-14-13`, `RQ-14-14`, `LE-005`, `50-1000`
 - **Catalog Code Overlap:** **0 collisions**. Exactly 0 of the 72 catalog codes exist on TrueNAS. Zero rows will be overwritten.
 
 ### 2.2 Existing Categories (8 rows — Reused & Preserved)
 All 6 categories required by the 72 catalog products already exist on TrueNAS and will be reused:
-- `Executive Table` -> Existing TrueNAS ID `9`
-- `2 Person Workstation` -> Existing TrueNAS ID `10`
-- `3 Person Workstation` -> Existing TrueNAS ID `14`
-- `4 Person Workstation` -> Existing TrueNAS ID `13`
-- `6 Person Workstation` -> Existing TrueNAS ID `16`
-- `8 Person Workstation` -> Existing TrueNAS ID `19`
+- `Executive Desk` -> Mapped to Existing TrueNAS Category ID `9` (`Executive Table`) as documented alias
+- `2 Person Workstation` -> Existing TrueNAS Category ID `10`
+- `3 Person Workstation` -> Existing TrueNAS Category ID `14`
+- `4 Person Workstation` -> Existing TrueNAS Category ID `13`
+- `6 Person Workstation` -> Existing TrueNAS Category ID `16`
+- `8 Person Workstation` -> Existing TrueNAS Category ID `19`
 
 ### 2.3 Existing Orders & Operational Data (100% Preserved)
 - `make_orders`: 4 existing production test orders (Preserved untouched)
@@ -57,41 +57,57 @@ If committed, the import operation will write the following relational records:
 | `make_products` | 8 | **72** | 80 | `INSERT` (Zero collisions) |
 | `make_product_categories` | 8 | **0** | 8 | `PRESERVE` (Map to existing category IDs) |
 | `make_product_sizes` | 8 | **18** | 26 | `INSERT` (18 unique dimension tuples) |
-| `make_product_specifications` | 0 | **2** | 2 | `INSERT` (`Standard Frame` & `Power Drain`) |
+| `make_product_specifications` | 0 | **1** | 1 | `INSERT` (`Metal Box Tube Frame` steel specification) |
 | `make_product_category_links` | 4 | **72** | 76 | `INSERT` (1 per product) |
 | `make_product_size_links` | 4 | **72** | 76 | `INSERT` (1 per product) |
 | `make_product_specification_links`| 0 | **72** | 72 | `INSERT` (1 per product) |
-| **TOTAL RELATIONAL ROWS** | **32** | **308** | **340** | **Fully Audited & Relational** |
+| **TOTAL RELATIONAL ROWS** | **32** | **307** | **339** | **Fully Audited & Relational** |
 
 ---
 
 ## 4. Special Classification Rules & Integrity Enforcements
 
-### 4.1 Product 2331 — Quarantine & Approval Enforcement
-- **Product Code:** `2331`
-- **Product Name:** `3 Person Workstation`
-- **Category:** `3 Person Workstation` (Mapped to Category ID `14`)
-- **Dimensions:** Length `3550 mm`, Width `750 mm`, Height `725 mm`
-- **Cost Price:** `0.00` BDT
-- **Sale Price:** `0.00` BDT
-- **Approval Rule:**
-  - `is_active` set to `false` (or flagged for pricing review).
-  - Explicit warning in audit log: *"Cannot be ordered or manufactured without verified costing approval or authorized per-order snapshot."*
+### 4.1 Pricing Semantics & NULL Preservation
+- **Unpriced Designer Series (Codes 2200–2217):**
+  - In source Excel, Cost Price and Sale Price cells are blank.
+  - In TrueNAS PostgreSQL schema, `cost_price` and `sale_price` are nullable numeric fields.
+  - Importer preserves blank prices as **SQL NULL**, NOT numeric `0` or `0.00`.
+  - Products remain `is_active: true` for CAD design, 3D modeling, and custom quoting.
+  - Backend validation strictly blocks order placement/approval for items with NULL cost until designer pricing is approved.
+- **Product 2331 Pricing Quarantine & Administrative Hold:**
+  - Product Code: `2331`
+  - Product Name: `Table Frame 50-4773`
+  - Category: `3 Person Workstation` (Mapped to TrueNAS Category ID `14`)
+  - Dimensions: `3550 × 750 × 725 mm`
+  - **Sale Price:** `14,670.00` BDT (persisted from Excel)
+  - **Cost Price:** **SQL NULL** (raw source cost `104,850` is strictly quarantined into audit log / metadata; never imported as approved cost; never substituted with unverified inference `10,485`).
+  - **Pricing Review Status:** `PENDING_APPROVAL` with persistent production hold.
+  - Backend rule: Approval strictly forbidden without an authorized administrative override specifying a verified cost snapshot (> 0).
 
-### 4.2 Products 2200–2217 — Unpriced Designer Series
-- **Source:** Series `50-4772` in `50-4773 & 72.xlsx`
-- **Count:** 18 products
-- **Cost Price:** `0.00` BDT
-- **Sale Price:** `0.00` BDT
-- **Active Status:** `is_active: true` (Permitted for visual CAD drawing, quote drafting, and custom sales estimation workflow).
+### 4.2 Category Naming & Alias Resolution Matrix
+Source workbook category `Executive Desk` (32 items) is mapped to pre-existing TrueNAS category ID `9` (`Executive Table`):
 
-### 4.3 Products 2300–2317 — Power Drain Classification
-- **Inspection Basis:** Source Excel cell text in `Description` explicitly contains `"With Power Drain"`.
-- **Classification:** Assigned specification `Power Drain` (with spec details reflecting integrated cable management and power routing).
-- **Products 1100–1117 & 2318–2335:** Assigned specification `Standard Frame`.
+| Source Workbook Category | TrueNAS Category ID | TrueNAS Category Name | Mapping Resolution / Rationale | Source Category Provenance |
+|---|:---:|---|---|---|
+| `Executive Desk` | `9` | `Executive Table` | Approved alias mapping. TrueNAS pre-existing category 9 is used to preserve relational integrity without altering existing DB records. | Preserved in product `description` / provenance metadata (`[Source Category: Executive Desk]`) |
+| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | Exact match |
+| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | Exact match |
+| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match | Exact match |
+| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | Exact match |
+| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | Exact match |
+
+### 4.3 Technical Steel Specification vs. Power Drain Feature
+- **Exact Cell Text in Excel Specifications Column:**  
+  `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box`
+- **Reconciliation Rule:**  
+  The technical steel specification text is **identical across all 72 catalog products** and is never overwritten or replaced with "Power Drain".
+- **Power Drain Classification:**  
+  Power Drain is a functional feature specified in the `Description` column (`With Power Drain`), NOT a different steel material.
+  - Products `2300–2317` (18 items): Description explicitly contains `"With Power Drain"`. Assigned Power Drain feature attribute in description/metadata.
+  - Products `1100–1117`, `2200–2217`, and `2318–2335` (54 items): Standard frame (no Power Drain).
 
 ---
 
 ## 5. Preview Conclusion
 
-The dry-run simulation against TrueNAS PostgreSQL demonstrates 100% schema alignment, zero product code collisions with existing records, perfect mapping to pre-existing category IDs, and strict compliance with the quarantine and unpriced catalog rules.
+The dry-run simulation against TrueNAS PostgreSQL demonstrates 100% schema alignment, zero product code collisions with existing records, perfect mapping to pre-existing category IDs, preservation of SQL NULL pricing semantics, and strict compliance with the quarantine and unpriced catalog rules.
