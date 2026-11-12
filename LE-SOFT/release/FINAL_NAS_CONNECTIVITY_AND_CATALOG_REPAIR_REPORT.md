@@ -65,17 +65,17 @@ LE-SOFT employs a dual-port architecture for TrueNAS database operations:
   - Pricing Review Status: `PENDING_APPROVAL` with persistent production hold.  
   - Approval Rule: Backend validation (`MakeOrderService.ts`) forbids order approval without an authorized administrative override specifying a verified cost snapshot (> 0).
 
-### 4.2 Category Alias Mapping Matrix
-Source workbook category `Executive Desk` (32 items) is mapped to pre-existing TrueNAS category ID `9` (`Executive Table`):
+### 4.2 Category Mapping Matrix & Executive Desk Approval Gate
+Source workbook category `Executive Desk` (32 items) is **proposed** to map to pre-existing TrueNAS category ID `9` (`Executive Table`). This mapping is **NOT an approved business decision** and remains pending explicit user/business-owner authorization. Zero products depending on this mapping may be imported until approval is granted. Existing TrueNAS categories will NOT be renamed.
 
-| Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Source Provenance |
-|---|:---:|---|---|---|
-| `Executive Desk` | `9` | `Executive Table` | Approved alias mapping. Reuses existing TrueNAS category 9 to maintain relational consistency without altering database schema. | Preserved in product `description` / provenance metadata (`[Source Category: Executive Desk]`) |
-| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | Exact match |
-| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | Exact match |
-| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match | Exact match |
-| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | Exact match |
-| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | Exact match |
+| Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Affected Products | Approval Status |
+|---|:---:|---|---|:---:|:---:|
+| `Executive Desk` | `9` | `Executive Table` | Proposed alias mapping to reuse Category 9. Requires explicit business decision before importing. | 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326) | 🟡 **PROPOSED (HELD)** |
+| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | 12 items | 🟢 **APPROVED** |
+| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match (Includes Product 2331) | 8 items | 🟢 **APPROVED** |
+| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | 12 items | 🟢 **APPROVED** |
+| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | 4 items | 🟢 **APPROVED** |
+| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | 4 items | 🟢 **APPROVED** |
 
 ### 4.3 Technical Steel Specification vs. Power Drain Feature
 - **Exact Excel Specifications Cell Text (All 72 Rows):**  
@@ -94,8 +94,8 @@ Source workbook category `Executive Desk` (32 items) is mapped to pre-existing T
 Safety Gate 5.3 mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
-### 5.1 Native PostgreSQL Backup Executed on TrueNAS
-Following authorization and credential resolution, an interactive SSH session to TrueNAS (`100.88.85.6`) was established. A full custom-format physical backup of the production database was generated directly from container `lesoft-postgres`:
+### 5.1 Native PostgreSQL Logical Backup Executed on TrueNAS
+Following authorization and credential resolution, an interactive SSH session to TrueNAS (`100.88.85.6`) was established. A full custom-format native PostgreSQL logical database backup of the production database was generated directly from container `lesoft-postgres`:
 
 - **Host Backup File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
 - **Creation Timestamp:** `2026-11-12T17:23:02Z` (UTC) / `2026-11-12 23:23:02 +06:00` (Local)
@@ -108,20 +108,33 @@ Following authorization and credential resolution, an interactive SSH session to
 ### 5.2 Archive Integrity Verification (`pg_restore --list`)
 - **Verification Command:** `docker exec -i lesoft-postgres pg_restore --list < /home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
 - **`pg_restore --list` Exit Status:** `0` (Success)
-- **TOC Database Objects Verified:** **1,017 database objects** (Schemas `public`, `extensions`, `le_portal_private`, Extensions `pgcrypto`, `uuid-ossp`, 20 MAKE tables, 18 sequences, triggers, foreign keys, and RLS policies).
+- **Archive TOC Entries Verified:** **1,017 Table-of-Contents entries** (Distinguished from database entities: includes schemas, DDL definitions, table data blocks, sequences, triggers, foreign keys, and RLS policies).
 - **TOC File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.toc` (66,296 bytes)
 
-### 5.3 Cryptographic Hash & Local Transfer Validation
+### 5.3 Cryptographic Hash, Local Transfer & Security Validation
 - **TrueNAS Authoritative SHA-256:**  
   `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`
 - **Local Mirror:** Downloaded via SFTP to `release/lesoft_production_backup_20261112_232257.dump`.
 - **Local SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` (100% byte match).
 - **Local TOC Mirror:** `release/lesoft_production_backup_20261112_232257.toc`.
-- **TrueNAS File Security:** Re-applied `chmod 600` on host backup directory.
+- **TrueNAS File Security:** Re-applied `chmod 600` on host backup directory (`/home/truenas_admin/backups/lesoft`). Outside web server roots and public shares.
+- **Git & Packaging Security:** Verified untracked in Git (`git ls-files` empty), ignored by `.gitignore:25:release/*`, excluded from commit `a53c192`, and excluded from installer `LESOFT-Setup-1.9.2.exe`. Zero credentials or data values exposed.
 
-### 5.4 Pre-Import Status & Clearance Verdict
+### 5.4 Table-by-Table Projected Insert Counts & Baselines
+
+| Target Table | Existing TrueNAS Rows | Projected Inserts (All 72 Products) | Projected Inserts (40 Workstations Only) | Schema & Idempotency Rules |
+|---|:---:|:---:|:---:|---|
+| `make_products` | 8 | +72 | +40 | `product_code` UNIQUE constraint enforces idempotency; FKs to `category_id`, `size_id` verified. |
+| `make_product_categories` | 8 | +0 | +0 | Existing categories preserved; zero categories renamed. Reuses IDs 9, 10, 13, 14, 16, 19. |
+| `make_product_sizes` | 5 | +18 canonical sizes | +10 canonical sizes | Shared dimension insertion: `product_id` and `spec_id` are NULLABLE. Can be inserted once with NULL product/spec IDs without FK violation. |
+| `make_product_category_links` | 8 | +72 | +40 | Junction table with UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| `make_product_size_links` | 0 | +72 | +40 | Junction table with UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| `make_product_specification_links` | 0 | +72 | +40 | Junction table with UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| `make_product_specifications` | 0 | +1 shared (+72 product-owned) | +1 shared (+40 product-owned) | `product_id` is nullable. Common steel specification identical across all 72 products. |
+
+### 5.5 Pre-Import Status & Clearance Verdict
 **Safety Gate 5.3 is officially CLEARED and PASSED.**
-In strict accordance with release safety policy, live catalog mutations remain paused awaiting explicit user review and confirmation. Exactly **0 of 72 catalog products** have been imported to TrueNAS. The database retains its 8 existing test products in pristine condition.
+In strict accordance with release safety policy, live catalog mutations remain paused awaiting explicit user review and confirmation. Exactly **0 of 72 catalog products** have been imported to TrueNAS. **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
 
 ---
 
@@ -136,6 +149,6 @@ All required engineering artifacts are located in `F:\Code\Leading-Edge-integrat
 5. [`TRUENAS_MAKE_CATALOG_IMPORT_LOG.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.md) and [`TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json)
 6. [`TRUENAS_MAKE_CATALOG_ACCEPTANCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_ACCEPTANCE.md)
 7. [`FINAL_NAS_CONNECTIVITY_AND_CATALOG_REPAIR_REPORT.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/FINAL_NAS_CONNECTIVITY_AND_CATALOG_REPAIR_REPORT.md)
-8. [`lesoft_production_backup_20261112_232257.dump`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.dump) (Native physical backup, SHA-256: `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`)
+8. [`lesoft_production_backup_20261112_232257.dump`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.dump) (Native PostgreSQL logical database backup, SHA-256: `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`)
 9. [`lesoft_production_backup_20261112_232257.toc`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.toc) (Archive Table of Contents, 1,017 entries)
 10. [`truenas_make_snapshot_backup_1794465962927.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/truenas_make_snapshot_backup_1794465962927.json) (Pre-import REST snapshot, SHA-256: `19B1B369...`)

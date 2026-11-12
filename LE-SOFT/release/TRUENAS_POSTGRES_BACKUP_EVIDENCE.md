@@ -11,9 +11,9 @@
 
 ## 1. Executive Summary
 
-In compliance with **Safety Gate 5.3**, a full native PostgreSQL physical database backup was successfully executed directly on the live TrueNAS SCALE server hosting the LE-SOFT production database prior to any catalog data insertion.
+In compliance with **Safety Gate 5.3**, a full native PostgreSQL logical database backup was successfully executed directly on the live TrueNAS SCALE server hosting the LE-SOFT production database prior to any catalog data insertion.
 
-The backup was generated using native `pg_dump` in Custom Archive format (`-F c -b -v`), written to persistent host NVMe storage, cryptographically hashed via SHA-256, verified with `pg_restore --list` (cataloging 1,017 database objects with zero errors), and mirrored to the local release directory with byte-for-byte fidelity.
+The backup was generated using native `pg_dump` in Custom Archive format (`-F c -b -v`), written to persistent host NVMe storage, cryptographically hashed via SHA-256, verified with `pg_restore --list` (cataloging 1,017 archive TOC entries with zero errors), and mirrored to the local release directory with byte-for-byte fidelity.
 
 ---
 
@@ -70,11 +70,21 @@ docker exec -i lesoft-postgres pg_restore --list < /home/truenas_admin/backups/l
 ```
 
 - **Exit Status:** `0` (Clean archive validation)
-- **Total Catalog Objects Restorable:** **1,017 database objects**
-- **Object Breakdown:**
+- **Total Archive Table-of-Contents (TOC) Entries:** **1,017 entries**
+- **Distinction Between Archive TOC Entries and Database Objects:**
+  In a PostgreSQL Custom Format (`-F c`) dump, `pg_restore --list` enumerates the archive's Table of Contents (TOC). Each TOC entry represents a discrete restorable archive segment rather than a 1:1 database table. A single relational entity encompasses multiple TOC items:
+  1. Structural DDL (`TABLE`, `SCHEMA`, `TYPE`, `EXTENSION`)
+  2. Data payloads (`TABLE DATA` segments for all tables)
+  3. Sequences and sequence ownership bindings (`SEQUENCE`, `SEQUENCE OWNED BY`)
+  4. Access Control Lists (`ACL` / role permissions)
+  5. Constraints (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` constraints)
+  6. Database functions and procedural triggers (`FUNCTION`, `TRIGGER`)
+  7. Row-Level Security rules (`POLICY`, `ROW SECURITY`)
+- **Verified Archive Breakdown:**
   - **Schemas (2):** `extensions`, `le_portal_private`
   - **Extensions (2):** `pgcrypto`, `uuid-ossp`
   - **Tables:** All 20 MAKE tables (`make_products`, `make_product_categories`, `make_product_sizes`, `make_product_category_links`, `make_product_size_links`, `make_product_specification_links`, `make_orders`, etc.) and system tables (`app_license`, `audit_logs`, `auth_throttle`, etc.)
+  - **Table Data Segments:** Complete table data for all populated production relations
   - **Sequences:** 18 sequence objects
   - **Functions & Triggers:** Category sync triggers (`trg_sync_make_product_category`, `trg_sync_make_product_category_rename`), UUID generators, quote generators
   - **Foreign Key Constraints:** 38 relational constraints fully intact
@@ -83,7 +93,7 @@ docker exec -i lesoft-postgres pg_restore --list < /home/truenas_admin/backups/l
 
 ---
 
-## 6. Cryptographic Hash & Mirror Verification
+## 6. Cryptographic Hash, Mirror & Security Verification
 
 Both the binary dump and its table of contents were mirrored to the local release directory and cryptographically verified:
 
@@ -92,6 +102,14 @@ Both the binary dump and its table of contents were mirrored to the local releas
 | **TrueNAS Host:**<br>`/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump` | 397,668 | `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` | ✅ **AUTHORITATIVE** |
 | **Local Release Mirror:**<br>`F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.dump` | 397,668 | `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` | ✅ **100% BYTE MATCH** |
 | **Local TOC Mirror:**<br>`F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.toc` | 66,296 | `b7837bc21eb837a7b8e11a37c3ee3b2164d505972740bc4042898b9e67d26eb1` | ✅ **1,017 ENTRIES** |
+
+### 6.1 Backup Security Audit
+- **Git Tracking Status:** Verified **UNTRACKED**. `git ls-files` returns 0 entries for `.dump` and `.toc`.
+- **Git Ignore Rule:** Matched by `.gitignore:25:release/*`.
+- **Commit History Check:** Confirmed **NOT INCLUDED** in commit `a53c192` or any Git commit.
+- **Installer Package Isolation:** Electron-builder configuration in `package.json` specifies `"files": ["resource/**/*", "core/**/*"]`. The `release/` directory is the build destination, NOT a package source. The production dump is not bundled into `LESOFT-Setup-1.9.2.exe` or any client binary.
+- **Storage Protection:** Remote storage at `/home/truenas_admin/backups/lesoft` is protected by `chmod 700` (directory) and `chmod 600` (files). It is located entirely outside web server root paths and public shares.
+- **Zero Secrets Exposure:** No passwords, connection strings, JWTs, or private database row contents are exposed in logs, commits, or reports.
 
 ---
 
@@ -106,3 +124,4 @@ Both the binary dump and its table of contents were mirrored to the local releas
 
 **Verdict:** **Safety Gate 5.3 is officially CLEARED and SATISFIED.**  
 Per instructions, the import operation is currently paused pending explicit user review and authorization.
+

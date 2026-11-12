@@ -16,8 +16,8 @@
 Safety Gate 5.3 strictly mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
-### 1.1 Native PostgreSQL Production Backup Executed
-On November 12, 2026 at 23:23:02 +06:00 (17:23:02 UTC), an interactive administrative session to TrueNAS (`100.88.85.6`) was established. A full native custom-format PostgreSQL dump was executed inside the authoritative container `lesoft-postgres`:
+### 1.1 Native PostgreSQL Production Logical Backup Executed
+On November 12, 2026 at 23:23:02 +06:00 (17:23:02 UTC), an interactive administrative session to TrueNAS (`100.88.85.6`) was established. A full native PostgreSQL logical database backup in custom-format was executed inside the authoritative container `lesoft-postgres`:
 
 - **Host Backup File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
 - **File Size:** `397,668 bytes` (~388.3 KiB)
@@ -29,18 +29,23 @@ On November 12, 2026 at 23:23:02 +06:00 (17:23:02 UTC), an interactive administr
 ### 1.2 Archive Integrity Verification (`pg_restore --list`)
 - **Verification Command:** `docker exec -i lesoft-postgres pg_restore --list < /home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
 - **`pg_restore --list` Exit Status:** `0` (Success)
-- **Verified TOC Entries:** **1,017 database objects** cataloged and saved to `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.toc`.
+- **Verified TOC Entries:** **1,017 archive Table-of-Contents entries** (Distinguished from individual database entities: covers schemas, table definitions, table data segments, sequences, triggers, foreign keys, and RLS policies) cataloged and saved to `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.toc`.
 
-### 1.3 Cryptographic Hash & Local Transfer Validation
+### 1.3 Cryptographic Hash, Local Transfer & Security Validation
 - **TrueNAS Authoritative SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`
 - **Local Mirror:** Downloaded to `F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.dump`
 - **Local SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` (100% byte-for-byte match)
 - **Local TOC Mirror:** `F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.toc` (66,296 bytes)
 - **Supplementary REST Snapshot:** `release/truenas_make_snapshot_backup_1794465962927.json` (20 tables, 99 rows, SHA-256: `19B1B369...`)
+- **Security Audit:** Dump is untracked in Git (`git ls-files` empty), ignored via `.gitignore:25:release/*`, not committed in commit `a53c192`, not bundled in `LESOFT-Setup-1.9.2.exe`, stored under `chmod 700 / 600` on host, outside web roots. Zero credentials exposed.
 - **Safety Gate 5.3 Verdict:** 🟢 **OFFICIALLY CLEARED & SATISFIED**
 
-### 1.4 Pre-Import Mutation Pause Maintained
-In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and gives explicit authorization to commit. Exactly **0 of 72 catalog products** have been written to TrueNAS. The database retains its 8 existing test products in pristine condition.
+### 1.4 Pre-Import Mutation Pause & Executive Desk Decision Gate
+In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the import:
+- Exactly **0 of 72 catalog products** have been written to TrueNAS.
+- **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
+- **Executive Desk Mapping Gate:** 32 products (1101–1108, 2201–2208, 2301–2308, 2319–2326) depend on mapping `Executive Desk` to `Executive Table` (ID 9). This is a proposal, not an approved business decision. These 32 products will NOT be imported until explicit approval is granted.
+- **40 Workstation Products:** Match existing categories exactly (12 in ID 10, 8 in ID 14, 12 in ID 13, 4 in ID 16, 4 in ID 19).
 
 ---
 

@@ -194,10 +194,29 @@ Safety Gate 5.3 mandates:
 
 ### 6.1 Status: Safety Gate 5.3 Cleared & Verified
 - **Native Dump Executed:** Created `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump` (397,668 bytes) on TrueNAS from container `lesoft-postgres`.
-- **Archive Verified:** `pg_restore -l` executed inside `lesoft-postgres` verified 1,017 database objects without errors (`lesoft_production_backup_20261112_232257.toc`).
+- **Archive Verified:** `pg_restore -l` executed inside `lesoft-postgres` verified 1,017 archive TOC entries without errors (`lesoft_production_backup_20261112_232257.toc`).
 - **Cryptographic Checksum:** SHA-256 `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`.
 - **Local Mirror:** Downloaded to `release/lesoft_production_backup_20261112_232257.dump` with verified byte-for-byte SHA-256 match.
 - **Evidence Reference:** Full documentation provided in [`TRUENAS_POSTGRES_BACKUP_EVIDENCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_POSTGRES_BACKUP_EVIDENCE.md).
 
-### 6.2 Pre-Import Halt Maintained
-In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the 72 products and 307 relational rows. Exactly **0 of 72 catalog products** have been written to TrueNAS. The database retains its 8 existing test products in pristine condition.
+### 6.2 Executive Desk Category Mapping Decision Gate
+- **Affected Products:** 32 products (1101–1108, 2201–2208, 2301–2308, 2319–2326).
+- **Proposed Mapping:** Source workbook category `Executive Desk` -> TrueNAS category ID `9` (`Executive Table`).
+- **Policy Enforcement:** This mapping is strictly a **proposal** and NOT an approved business decision. Existing categories will not be renamed. None of these 32 products will be imported until explicit business approval is granted.
+- **Workstations with Exact Matches:** 40 products (12 in ID 10, 8 in ID 14, 12 in ID 13, 4 in ID 16, 4 in ID 19) match pre-existing TrueNAS categories exactly.
+
+### 6.3 Projected Insert Counts & Schema Nullability Verification
+- **Shared Dimensions:** In `make_product_sizes`, foreign keys `product_id` and `spec_id` are verified nullable. The 18 shared dimensions can be inserted as canonical records with NULL foreign keys without schema constraint violations.
+- **Projected Table Inserts:**
+  | Target Table | Existing TrueNAS Rows | Projected Inserts (All 72 Products) | Projected Inserts (40 Workstations Only) | Nullable FKs / Idempotency Rules |
+  |---|:---:|:---:|:---:|---|
+  | `make_products` | 8 | +72 | +40 | `product_code` UNIQUE key; FKs to `category_id`, `size_id`. |
+  | `make_product_categories` | 8 | +0 | +0 | Existing categories preserved; zero categories renamed. Reuses IDs 9, 10, 13, 14, 16, 19. |
+  | `make_product_sizes` | 5 | +18 canonical sizes | +10 canonical sizes | `product_id` and `spec_id` are nullable. |
+  | `make_product_category_links` | 8 | +72 | +40 | UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+  | `make_product_size_links` | 0 | +72 | +40 | UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+  | `make_product_specification_links` | 0 | +72 | +40 | UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+  | `make_product_specifications` | 0 | +1 shared (+72 product-owned) | +1 shared (+40 product-owned) | `product_id` nullable. Common specification across all 72 items. |
+
+### 6.4 Pre-Import Halt Maintained & Zero Writes Confirmation
+In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the import. Exactly **0 of 72 catalog products** have been written to TrueNAS. **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
