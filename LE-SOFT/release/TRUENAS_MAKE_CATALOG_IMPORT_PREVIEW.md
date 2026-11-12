@@ -1,12 +1,12 @@
-# LE-SOFT 1.9.2 — TrueNAS MAKE Catalog Import Dry-Run Preview
+# LE-SOFT 1.9.2 — TrueNAS MAKE Catalog Import Dry-Run Preview & Manifest
 
-**Date:** November 12, 2026  
-**Target Environment:** TrueNAS PostgreSQL Database (`100.88.85.6:3001` via PostgREST)  
+**Date:** November 12, 2026
+**Target Environment:** TrueNAS SCALE PostgreSQL Database (`100.88.85.6:3001` via PostgREST)
 **Source Excel Workbooks:**
 - `50-4773.xlsx` (SHA-256: `A0DD57982B4AF06D19F0E9C170B5325012DAD5D211BB70497F65433D6380BD95`)
-- `50-4773 & 72.xlsx` (SHA-256: `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3`)  
-**Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
-**Execution Mode:** Dry-Run Simulation (Zero Live Database Mutations)
+- `50-4773 & 72.xlsx` (SHA-256: `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3`)
+**Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`
+**Execution Mode:** Dry-Run Simulation (Zero Live Database Mutations — Safety Gate 5.3 Enforced)
 
 ---
 
@@ -16,14 +16,14 @@ A comprehensive read-only scan of both original Excel workbooks produced the fol
 
 | Source File | Sheet Name | Total Products | Product Code Ranges | Pricing Status | Technical Steel Specification | Feature Classification |
 |---|---|:---:|---|---|---|---|
-| `50-4773.xlsx` | `50-4773` | 54 | `1100–1117`<br>`2300–2317`<br>`2318–2335` | 53 Priced<br>1 Quarantined (`2331`) | `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box` | `1100–1117`: Standard Frame<br>`2300–2317`: With Power Drain<br>`2318–2335`: Standard Frame |
-| `50-4773 & 72.xlsx` | `50-4773 & 72` | 72 | `1100–1117`<br>`2200–2217`<br>`2300–2317`<br>`2318–2335` | 53 Priced<br>1 Quarantined (`2331`)<br>18 Unpriced (`2200–2217`) | `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box` | Same as above + `2200–2217`: Standard Frame (Unpriced Designer Series) |
+| `50-4773.xlsx` | `Code` | 18 | `1100–1117` | 18 Priced | `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box` | Standard Frame (Codes 1100–1117) |
+| `50-4773 & 72.xlsx` | `Code` | 54 | `2200–2217`<br>`2300–2317`<br>`2318–2335` | 35 Priced<br>1 Quarantined (`2331`)<br>18 Unpriced (`2200–2217`) | `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box` | `2200–2217`: Standard Frame (Unpriced Designer Series)<br>`2300–2317`: With Power Drain<br>`2318–2335`: Standard Frame |
 
 **Total Canonical Unique Products to Import:** **72 products**.
 
 ---
 
-## 2. Existing Records on TrueNAS Database
+## 2. Existing Records on TrueNAS Database Baseline
 
 Inspection of the genuine TrueNAS PostgreSQL database revealed:
 
@@ -56,7 +56,7 @@ If committed, the import operation will write the following relational records:
 |---|:---:|:---:|:---:|---|
 | `make_products` | 8 | **72** | 80 | `INSERT` (Zero collisions) |
 | `make_product_categories` | 8 | **0** | 8 | `PRESERVE` (Map to existing category IDs) |
-| `make_product_sizes` | 8 | **18** | 26 | `INSERT` (18 unique dimension tuples) |
+| `make_product_sizes` | 8 | **18** | 26 | `INSERT / RECONCILE` (18 unique dimension tuples) |
 | `make_product_specifications` | 0 | **1** | 1 | `INSERT` (`Metal Box Tube Frame` steel specification) |
 | `make_product_category_links` | 4 | **72** | 76 | `INSERT` (1 per product) |
 | `make_product_size_links` | 4 | **72** | 76 | `INSERT` (1 per product) |
@@ -97,17 +97,115 @@ Source workbook category `Executive Desk` (32 items) is mapped to pre-existing T
 | `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | Exact match |
 
 ### 4.3 Technical Steel Specification vs. Power Drain Feature
-- **Exact Cell Text in Excel Specifications Column:**  
+- **Exact Cell Text in Excel Specifications Column (All 72 Items):**
   `Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box`
-- **Reconciliation Rule:**  
+- **Reconciliation Rule:**
   The technical steel specification text is **identical across all 72 catalog products** and is never overwritten or replaced with "Power Drain".
-- **Power Drain Classification:**  
+- **Power Drain Classification:**
   Power Drain is a functional feature specified in the `Description` column (`With Power Drain`), NOT a different steel material.
   - Products `2300–2317` (18 items): Description explicitly contains `"With Power Drain"`. Assigned Power Drain feature attribute in description/metadata.
   - Products `1100–1117`, `2200–2217`, and `2318–2335` (54 items): Standard frame (no Power Drain).
 
 ---
 
-## 5. Preview Conclusion
+## 5. Row-by-Row Reconciled MAKE Catalog Manifest (All 72 Products)
 
-The dry-run simulation against TrueNAS PostgreSQL demonstrates 100% schema alignment, zero product code collisions with existing records, perfect mapping to pre-existing category IDs, preservation of SQL NULL pricing semantics, and strict compliance with the quarantine and unpriced catalog rules.
+| Code | Source Workbook & Row | Product Name | Description | Source Category | TrueNAS Category | Cost (BDT) | Sale (BDT) | Dimensions (mm) | Size Match | Power Drain | Status & Rules |
+|:---:|---|---|---|---|---|:---:|:---:|:---:|---|:---:|---|
+| **1100** | `50-4773.xlsx` (R2) | Table Frame 50-4773 | 2 side Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 6,250 | 8,780 | 1150 × 1150 × 725 | Match (ID 23) | NO | Standard Priced |
+| **1101** | `50-4773.xlsx` (R3) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,700 | 8,000 | 1150 × 750 × 725 | Match (ID 24) | NO | Standard Priced |
+| **1102** | `50-4773.xlsx` (R4) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,600 | 7,890 | 1150 × 550 × 725 | Match (ID 25) | NO | Standard Priced |
+| **1103** | `50-4773.xlsx` (R5) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,150 | 8,670 | 1450 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1104** | `50-4773.xlsx` (R6) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,000 | 8,450 | 1450 × 550 × 725 | Match (ID 27) | NO | Standard Priced |
+| **1105** | `50-4773.xlsx` (R7) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,250 | 8,780 | 1550 × 750 × 725 | Match (ID 28) | NO | Standard Priced |
+| **1106** | `50-4773.xlsx` (R8) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,100 | 8,560 | 1550 × 550 × 725 | Match (ID 29) | NO | Standard Priced |
+| **1107** | `50-4773.xlsx` (R9) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,550 | 9,230 | 1750 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1108** | `50-4773.xlsx` (R10) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,400 | 9,000 | 1750 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **1109** | `50-4773.xlsx` (R11) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 10,400 | 14,560 | 2350 × 1150 × 725 | New Tuple | NO | Standard Priced |
+| **1110** | `50-4773.xlsx` (R12) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,600 | 13,450 | 2350 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1111** | `50-4773.xlsx` (R13) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,350 | 13,120 | 2350 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **1112** | `50-4773.xlsx` (R14) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg | 6 Person Workstation | ID 16 (6 Person Workstation) | 14,500 | 20,340 | 3550 × 1150 × 725 | New Tuple | NO | Standard Priced |
+| **1113** | `50-4773.xlsx` (R15) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg | 3 Person Workstation | ID 14 (3 Person Workstation) | 13,400 | 18,780 | 3550 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1114** | `50-4773.xlsx` (R16) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg | 3 Person Workstation | ID 14 (3 Person Workstation) | 13,150 | 18,450 | 3550 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **1115** | `50-4773.xlsx` (R17) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 8 Person Workstation | ID 19 (8 Person Workstation) | 18,600 | 26,120 | 4750 × 1150 × 725 | New Tuple | NO | Standard Priced |
+| **1116** | `50-4773.xlsx` (R18) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 17,300 | 24,230 | 4750 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1117** | `50-4773.xlsx` (R19) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 16,900 | 23,780 | 4750 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **2200** | `50-4773 & 72.xlsx` (R2) | Table Frame 50-4772 | 2 side Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | **NULL** | **NULL** | 1150 × 1150 × 725 | Match (ID 23) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2201** | `50-4773 & 72.xlsx` (R3) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1150 × 750 × 725 | Match (ID 24) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2202** | `50-4773 & 72.xlsx` (R4) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1150 × 550 × 725 | Match (ID 25) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2203** | `50-4773 & 72.xlsx` (R5) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1450 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2204** | `50-4773 & 72.xlsx` (R6) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1450 × 550 × 725 | Match (ID 27) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2205** | `50-4773 & 72.xlsx` (R7) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1550 × 750 × 725 | Match (ID 28) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2206** | `50-4773 & 72.xlsx` (R8) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1550 × 550 × 725 | Match (ID 29) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2207** | `50-4773 & 72.xlsx` (R9) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1750 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2208** | `50-4773 & 72.xlsx` (R10) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1750 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2209** | `50-4773 & 72.xlsx` (R11) | Table Frame 50-4772 | 2 side Leg + 1 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | **NULL** | **NULL** | 2350 × 1150 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2210** | `50-4773 & 72.xlsx` (R12) | Table Frame 50-4772 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | **NULL** | **NULL** | 2350 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2211** | `50-4773 & 72.xlsx` (R13) | Table Frame 50-4772 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | **NULL** | **NULL** | 2350 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2212** | `50-4773 & 72.xlsx` (R14) | Table Frame 50-4772 | 2 side Leg + 2 Middle Leg | 6 Person Workstation | ID 16 (6 Person Workstation) | **NULL** | **NULL** | 3550 × 1150 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2213** | `50-4773 & 72.xlsx` (R15) | Table Frame 50-4772 | 2 side Leg + 2 Middle Leg | 3 Person Workstation | ID 14 (3 Person Workstation) | **NULL** | **NULL** | 3550 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2214** | `50-4773 & 72.xlsx` (R16) | Table Frame 50-4772 | 2 side Leg + 2 Middle Leg | 3 Person Workstation | ID 14 (3 Person Workstation) | **NULL** | **NULL** | 3550 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2215** | `50-4773 & 72.xlsx` (R17) | Table Frame 50-4772 | 2 side Leg + 3 Middle Leg | 8 Person Workstation | ID 19 (8 Person Workstation) | **NULL** | **NULL** | 4750 × 1150 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2216** | `50-4773 & 72.xlsx` (R18) | Table Frame 50-4772 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | **NULL** | **NULL** | 4750 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2217** | `50-4773 & 72.xlsx` (R19) | Table Frame 50-4772 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | **NULL** | **NULL** | 4750 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2300** | `50-4773 & 72.xlsx` (R20) | Table Frame 50-4773 | 2 side Leg with Power Drain | 2 Person Workstation | ID 10 (2 Person Workstation) | 6,250 | 8,780 | 1150 × 1150 × 725 | Match (ID 23) | 🟢 YES | Standard Priced |
+| **2301** | `50-4773 & 72.xlsx` (R21) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 5,700 | 8,000 | 1150 × 750 × 725 | Match (ID 24) | 🟢 YES | Standard Priced |
+| **2302** | `50-4773 & 72.xlsx` (R22) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 5,600 | 7,890 | 1150 × 550 × 725 | Match (ID 25) | 🟢 YES | Standard Priced |
+| **2303** | `50-4773 & 72.xlsx` (R23) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,150 | 8,670 | 1450 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2304** | `50-4773 & 72.xlsx` (R24) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,000 | 8,450 | 1450 × 550 × 725 | Match (ID 27) | 🟢 YES | Standard Priced |
+| **2305** | `50-4773 & 72.xlsx` (R25) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,250 | 8,780 | 1550 × 750 × 725 | Match (ID 28) | 🟢 YES | Standard Priced |
+| **2306** | `50-4773 & 72.xlsx` (R26) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,100 | 8,560 | 1550 × 550 × 725 | Match (ID 29) | 🟢 YES | Standard Priced |
+| **2307** | `50-4773 & 72.xlsx` (R27) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,550 | 9,230 | 1750 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2308** | `50-4773 & 72.xlsx` (R28) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,400 | 9,000 | 1750 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2309** | `50-4773 & 72.xlsx` (R29) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg with Power Drain | 4 Person Workstation | ID 13 (4 Person Workstation) | 10,400 | 14,560 | 2350 × 1150 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2310** | `50-4773 & 72.xlsx` (R30) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg with Power Drain | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,600 | 13,450 | 2350 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2311** | `50-4773 & 72.xlsx` (R31) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg with Power Drain | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,350 | 13,120 | 2350 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2312** | `50-4773 & 72.xlsx` (R32) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg with Power Drain | 6 Person Workstation | ID 16 (6 Person Workstation) | 14,500 | 20,340 | 3550 × 1150 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2313** | `50-4773 & 72.xlsx` (R33) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg with Power Drain | 3 Person Workstation | ID 14 (3 Person Workstation) | 13,400 | 18,780 | 3550 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2314** | `50-4773 & 72.xlsx` (R34) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg with Power Drain | 3 Person Workstation | ID 14 (3 Person Workstation) | 13,150 | 18,450 | 3550 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2315** | `50-4773 & 72.xlsx` (R35) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg with Power Drain | 8 Person Workstation | ID 19 (8 Person Workstation) | 18,600 | 26,120 | 4750 × 1150 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2316** | `50-4773 & 72.xlsx` (R36) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg with Power Drain | 4 Person Workstation | ID 13 (4 Person Workstation) | 17,300 | 24,230 | 4750 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2317** | `50-4773 & 72.xlsx` (R37) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg with Power Drain | 4 Person Workstation | ID 13 (4 Person Workstation) | 16,900 | 23,780 | 4750 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2318** | `50-4773 & 72.xlsx` (R38) | Table Frame 50-4773 | 2 side Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 5,300 | 7,450 | 1150 × 1150 × 725 | Match (ID 23) | NO | Standard Priced |
+| **2319** | `50-4773 & 72.xlsx` (R39) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,800 | 6,780 | 1150 × 750 × 725 | Match (ID 24) | NO | Standard Priced |
+| **2320** | `50-4773 & 72.xlsx` (R40) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,650 | 6,560 | 1150 × 550 × 725 | Match (ID 25) | NO | Standard Priced |
+| **2321** | `50-4773 & 72.xlsx` (R41) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,900 | 6,890 | 1450 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **2322** | `50-4773 & 72.xlsx` (R42) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,800 | 6,780 | 1450 × 550 × 725 | Match (ID 27) | NO | Standard Priced |
+| **2323** | `50-4773 & 72.xlsx` (R43) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,000 | 7,000 | 1550 × 750 × 725 | Match (ID 28) | NO | Standard Priced |
+| **2324** | `50-4773 & 72.xlsx` (R44) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,900 | 6,890 | 1550 × 550 × 725 | Match (ID 29) | NO | Standard Priced |
+| **2325** | `50-4773 & 72.xlsx` (R45) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,100 | 7,230 | 1750 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **2326** | `50-4773 & 72.xlsx` (R46) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,000 | 7,000 | 1750 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **2327** | `50-4773 & 72.xlsx` (R47) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 8,400 | 11,780 | 2350 × 1150 × 725 | New Tuple | NO | Standard Priced |
+| **2328** | `50-4773 & 72.xlsx` (R48) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 7,700 | 10,780 | 2350 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **2329** | `50-4773 & 72.xlsx` (R49) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 7,400 | 10,450 | 2350 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **2330** | `50-4773 & 72.xlsx` (R50) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg | 6 Person Workstation | ID 16 (6 Person Workstation) | 11,500 | 16,120 | 3550 × 1150 × 725 | New Tuple | NO | Standard Priced |
+| **2331** | `50-4773 & 72.xlsx` (R51) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg | 3 Person Workstation | ID 14 (3 Person Workstation) | **NULL** | 14,670 | 3550 × 750 × 725 | New Tuple | NO | 🔴 **QUARANTINED** (Production Hold / Raw Cost 104,850 in Audit) |
+| **2332** | `50-4773 & 72.xlsx` (R52) | Table Frame 50-4773 | 2 side Leg + 2 Middle Leg | 3 Person Workstation | ID 14 (3 Person Workstation) | 10,100 | 14,230 | 3550 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **2333** | `50-4773 & 72.xlsx` (R53) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 8 Person Workstation | ID 19 (8 Person Workstation) | 14,650 | 20,560 | 4750 × 1150 × 725 | New Tuple | NO | Standard Priced |
+| **2334** | `50-4773 & 72.xlsx` (R54) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 13,300 | 18,670 | 4750 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **2335** | `50-4773 & 72.xlsx` (R55) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 13,000 | 18,230 | 4750 × 550 × 725 | New Tuple | NO | Standard Priced |
+
+---
+
+## 6. Safety Gate 5.3 Enforcement & Blocker Report
+
+Safety Gate 5.3 mandates:
+> *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
+
+### 6.1 Status: Live Mutation Halted (Zero Writes)
+- A non-destructive REST table snapshot of all 20 MAKE tables was captured:
+  `release/truenas_make_snapshot_backup_1794465962927.json` (SHA-256: `19B1B369...`, 99 rows).
+- However, Safety Gate 5.3 strictly forbids substituting JSON snapshots for a verified physical binary PostgreSQL `pg_dump` verified with `pg_restore -l`.
+- Because PostgreSQL superuser credentials on port 5432 and TrueNAS SSH keys on port 22 are intentionally withheld from client workstations by enterprise security policy, the physical backup could not be generated from this workstation.
+- In strict adherence to Safety Gate 5.3, **zero catalog rows have been written to TrueNAS**.
+
+### 6.2 DBA Clearance Runbook
+To clear Safety Gate 5.3 and permit live insertion, an authorized TrueNAS administrator must execute:
+```bash
+umask 077
+BACKUP_FILE="/approved/backup/path/lesoft-pre-make-catalog-$(date +%Y%m%d-%H%M%S).dump"
+pg_dump -Fc -v -h 127.0.0.1 -p 5432 -U postgres -d lesoft -W -f "$BACKUP_FILE"
+pg_restore -l "$BACKUP_FILE" >/dev/null
+sha256sum "$BACKUP_FILE"
+```
+Once the verified `.dump` file is placed in `release/`, live insertion can proceed using the manifest in `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`.
