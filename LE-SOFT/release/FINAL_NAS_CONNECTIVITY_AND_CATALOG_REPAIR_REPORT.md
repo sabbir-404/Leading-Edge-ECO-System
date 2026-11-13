@@ -66,14 +66,18 @@ LE-SOFT employs a dual-port architecture for TrueNAS database operations:
   - Approval Rule: Backend validation (`MakeOrderService.ts`) forbids order approval without an authorized administrative override specifying an explicit reason and a verified cost snapshot (> 0).
 
 ### 4.2 Category Mapping Matrix & Option C Dynamic Category Architecture
-Under approved Option C, `Executive Desk` (32 items) is preserved as a distinct modular category rather than being aliased to existing Category ID `9` (`Executive Table`). The category is created dynamically within an atomic transaction:
+Under approved Option C, `Executive Desk` (32 items) is preserved as a distinct modular category rather than being aliased to existing Category ID `9` (`Executive Table`). The category is created dynamically within an atomic transaction using safe non-mutating conflict handling:
 ```sql
-INSERT INTO public.make_product_categories (name, description, is_active)
-VALUES ('Executive Desk', 'Modular executive desk frame systems', true)
-ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+-- Step 1: Attempt non-destructive insert returning id
+INSERT INTO public.make_product_categories (name, code, description, is_active)
+VALUES ('Executive Desk', 'ED', 'Modular category: Executive Desk', true)
+ON CONFLICT (name) DO NOTHING
 RETURNING id;
+
+-- Step 2: If category already existed (0 rows returned), select existing ID inside the same transaction
+SELECT id FROM public.make_product_categories WHERE name = 'Executive Desk' LIMIT 1;
 ```
-The returned integer ID is dynamically bound to all 32 products and junction links, completely eliminating hardcoded IDs (e.g. ID 22) and avoiding sequence-gap vulnerability.
+This guarantees that existing category attributes are never overwritten while dynamically capturing the allocated ID for all 32 products and junction links, completely eliminating hardcoded IDs and avoiding sequence-gap vulnerability.
 
 | Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Affected Products | Approval Status |
 |---|:---:|---|---|:---:|:---:|

@@ -519,17 +519,19 @@ class MakeCatalogImporter {
                         this.report.executionSummary.categoriesInserted++;
                     }
                 } else if (typeof client.query === 'function') {
-                    const existing = await client.query('SELECT id, name FROM public.make_product_categories WHERE name = $1', [cat.name]);
-                    if (existing.rows && existing.rows.length > 0) {
-                        catId = existing.rows[0].id;
-                    } else {
-                        const ins = await client.query(
-                            'INSERT INTO public.make_product_categories (name, code, description, is_active) VALUES ($1, $2, $3, $4) RETURNING id',
-                            [cat.name, cat.code, cat.description, cat.is_active]
-                        );
+                    // Execute INSERT ... ON CONFLICT (name) DO NOTHING RETURNING id
+                    const ins = await client.query(
+                        'INSERT INTO public.make_product_categories (name, code, description, is_active) VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO NOTHING RETURNING id',
+                        [cat.name, cat.code, cat.description, cat.is_active]
+                    );
+                    if (ins.rows && ins.rows.length > 0) {
                         catId = ins.rows[0].id;
                         this.report.executionSummary.categoriesInserted++;
                         this.report.executionSummary.databaseWritesCommitted++;
+                    } else {
+                        // If no ID returned (conflict hit / category already exists), SELECT existing ID inside the same transaction without mutating any attributes
+                        const existing = await client.query('SELECT id FROM public.make_product_categories WHERE name = $1 LIMIT 1', [cat.name]);
+                        catId = (existing.rows && existing.rows.length > 0) ? existing.rows[0].id : null;
                     }
                 }
                 categoryMap.set(cat.name, catId);
