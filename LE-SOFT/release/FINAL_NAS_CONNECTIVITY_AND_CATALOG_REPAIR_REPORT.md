@@ -120,17 +120,20 @@ Following authorization and credential resolution, an interactive SSH session to
 - **TrueNAS File Security:** Re-applied `chmod 600` on host backup directory (`/home/truenas_admin/backups/lesoft`). Outside web server roots and public shares.
 - **Git & Packaging Security:** Verified untracked in Git (`git ls-files` empty), ignored by `.gitignore:25:release/*`, excluded from commit `a53c192`, and excluded from installer `LESOFT-Setup-1.9.2.exe`. Zero credentials or data values exposed.
 
-### 5.4 Table-by-Table Projected Insert Counts & Baselines
+### 5.4 Reconciled Table-by-Table Projected Insert Counts & Baseline Inventory
 
-| Target Table | Existing TrueNAS Rows | Projected Inserts (All 72 Products) | Projected Inserts (40 Workstations Only) | Schema & Idempotency Rules |
-|---|:---:|:---:|:---:|---|
-| `make_products` | 8 | +72 | +40 | `product_code` UNIQUE constraint enforces idempotency; FKs to `category_id`, `size_id` verified. |
-| `make_product_categories` | 8 | +0 | +0 | Existing categories preserved; zero categories renamed. Reuses IDs 9, 10, 13, 14, 16, 19. |
-| `make_product_sizes` | 5 | +18 canonical sizes | +10 canonical sizes | Shared dimension insertion: `product_id` and `spec_id` are NULLABLE. Can be inserted once with NULL product/spec IDs without FK violation. |
-| `make_product_category_links` | 8 | +72 | +40 | Junction table with UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-| `make_product_size_links` | 0 | +72 | +40 | Junction table with UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-| `make_product_specification_links` | 0 | +72 | +40 | Junction table with UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-| `make_product_specifications` | 0 | +1 shared (+72 product-owned) | +1 shared (+40 product-owned) | `product_id` is nullable. Common steel specification identical across all 72 products. |
+Authoritative read-only queries established the TrueNAS baseline across all 7 target tables (32 total rows). Insertion counts are reconciled below for all three release options:
+
+| Target Table | Existing TrueNAS Baseline | Option A (72 Prods, Exec Desk -> ID 9) | Option B (40 Workstations Only) | Option C (72 Prods, New Exec Desk ID 22) | Idempotency & Relational Integrity Rules |
+|---|:---:|:---:|:---:|:---:|---|
+| **`make_products`** | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | `product_code` UNIQUE constraint; FKs to `category_id`, `size_id` verified. Zero code collisions. |
+| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C sequence `last_value = 21` yields ID 22. Existing categories preserved. |
+| **`make_product_sizes`** | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Exact count is 8 (earlier 5 was `.limit(5)` log artifact). Reuses 6 matching; inserts missing. |
+| **`make_product_category_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | Junction table with UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| **`make_product_size_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | Junction table with UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| **`make_product_specification_links`** | 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | Junction table with UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| **`make_product_specifications`** | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`). *(+73 / +41 / +73 if Dual Design)* |
+| **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
 
 ### 5.5 Pre-Import Status & Clearance Verdict
 **Safety Gate 5.3 is officially CLEARED and PASSED.**

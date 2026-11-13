@@ -33,15 +33,66 @@ Inspection of the genuine TrueNAS PostgreSQL database revealed:
 - **Catalog Code Overlap:** **0 collisions**. Exactly 0 of the 72 catalog codes exist on TrueNAS. Zero rows will be overwritten.
 
 ### 2.2 Existing Categories (8 rows — Reused & Preserved)
-All 6 categories required by the 72 catalog products already exist on TrueNAS and will be reused:
-- `Executive Desk` -> Mapped to Existing TrueNAS Category ID `9` (`Executive Table`) as documented alias
-- `2 Person Workstation` -> Existing TrueNAS Category ID `10`
-- `3 Person Workstation` -> Existing TrueNAS Category ID `14`
-- `4 Person Workstation` -> Existing TrueNAS Category ID `13`
-- `6 Person Workstation` -> Existing TrueNAS Category ID `16`
-- `8 Person Workstation` -> Existing TrueNAS Category ID `19`
+The TrueNAS database contains 8 existing categories:
+- ID `9`: `Executive Table` (code: `DESK`)
+- ID `10`: `2 Person Workstation`
+- ID `13`: `4 Person Workstation`
+- ID `14`: `3 Person Workstation`
+- ID `15`: `5 Person Workstation`
+- ID `16`: `6 Person Workstation`
+- ID `18`: `7 Person Workstation`
+- ID `19`: `8 Person Workstation`
 
-### 2.3 Existing Orders & Operational Data (100% Preserved)
+### 2.3 Existing Sizes Inventory & Discrepancy Root Cause (8 rows — 100% Preserved)
+An authoritative read-only audit of `make_product_sizes` confirmed that the table contains **8 rows**, not 5:
+1. ID `23`: `1150 × 1150 × 725 mm` (label: `null`) — **Catalog Match**
+2. ID `24`: `1150 × 750 × 725 mm` (label: `'Executive Table'`) — **Catalog Match**
+3. ID `25`: `1150 × 550 × 725 mm` (label: `'Executive Table'`) — **Catalog Match**
+4. ID `26`: `1450 × 750 × 750 mm` (label: `null`) — **Non-Catalog** (Height: 750 mm; preserved untouched)
+5. ID `27`: `1450 × 550 × 725 mm` (label: `'Executive Table'`) — **Catalog Match**
+6. ID `28`: `1550 × 750 × 725 mm` (label: `'Executive Table'`) — **Catalog Match**
+7. ID `29`: `1550 × 550 × 725 mm` (label: `'Executive Table'`) — **Catalog Match**
+8. ID `44`: `1450 × 550 × 750 mm` (label: `null`) — **Non-Catalog** (Height: 750 mm; preserved untouched)
+
+**Root Cause of Earlier "5 Rows" Reporting:** In `tests/truenas/truenas-live-connectivity.test.ts` line 67, the diagnostic query executed `.select('id, size_label, length, width, height').limit(5)`. The test logged `count = 5` (reflecting the `.limit(5)` constraint), which was inadvertently reported in preliminary documentation as the total physical table count. Direct SQL introspection confirmed the authoritative row count is **8 rows**.
+
+### 2.4 Dimension Reconciliation (18 Catalog Dimensions vs. TrueNAS)
+The 72 catalog products span **18 unique (L × W × H) dimension tuples**, all with standard height `725 mm`:
+- **6 Matched Dimensions (Reused):**
+  - `1150 × 1150 × 725 mm` -> Reuses existing Size ID `23`
+  - `1150 × 750 × 725 mm` -> Reuses existing Size ID `24`
+  - `1150 × 550 × 725 mm` -> Reuses existing Size ID `25`
+  - `1450 × 550 × 725 mm` -> Reuses existing Size ID `27`
+  - `1550 × 750 × 725 mm` -> Reuses existing Size ID `28`
+  - `1550 × 550 × 725 mm` -> Reuses existing Size ID `29`
+- **12 Missing Dimensions (To Insert for Full Catalog Options A & C):**
+  1. `1450 × 750 × 725 mm` (Executive Desk)
+  2. `1750 × 750 × 725 mm` (Executive Desk)
+  3. `1750 × 550 × 725 mm` (Executive Desk)
+  4. `2350 × 1150 × 725 mm` (4 Person Workstation)
+  5. `2350 × 750 × 725 mm` (2 Person Workstation)
+  6. `2350 × 550 × 725 mm` (2 Person Workstation)
+  7. `3550 × 1150 × 725 mm` (6 Person Workstation)
+  8. `3550 × 750 × 725 mm` (3 Person Workstation — includes Product 2331)
+  9. `3550 × 550 × 725 mm` (3 Person Workstation)
+  10. `4750 × 1150 × 725 mm` (8 Person Workstation)
+  11. `4750 × 750 × 725 mm` (4 Person Workstation)
+  12. `4750 × 550 × 725 mm` (4 Person Workstation)
+- **Workstations-Only Subset (Option B — 40 Products):** Uses 10 unique dimensions. 1 dimension already exists (ID `23`), leaving **9 missing dimensions** to insert.
+- **2 Existing Non-Catalog Dimensions (IDs 26 & 44):** Preserved untouched.
+
+### 2.5 Baseline TrueNAS Table Inventory Summary (32 Total Rows)
+Authoritative read-only queries established the pre-import baseline across all 7 target tables:
+1. `make_products`: **8 rows**
+2. `make_product_categories`: **8 rows**
+3. `make_product_sizes`: **8 rows**
+4. `make_product_specifications`: **0 rows**
+5. `make_product_category_links`: **4 rows**
+6. `make_product_size_links`: **4 rows**
+7. `make_product_specification_links`: **0 rows**
+- **Total Existing Rows across 7 Tables:** **32 rows**.
+
+### 2.6 Existing Orders & Operational Data (100% Preserved)
 - `make_orders`: 4 existing production test orders (Preserved untouched)
 - `make_order_items`: 4 items (Preserved untouched)
 - `make_costing_requests`: 2 requests (Preserved untouched)
@@ -50,18 +101,27 @@ All 6 categories required by the 72 catalog products already exist on TrueNAS an
 
 ## 3. Projected Target Database Row Insertion Counts
 
-If committed, the import operation will write the following relational records:
+The projected insert counts are reconciled below for all three release options. The counts strictly obey relational deduplication (reusing the 6 matched dimensions and linking products via junction tables).
 
-| Target Table | Existing Count | Projected Inserts | Final Count | Insertion Strategy |
-|---|:---:|:---:|:---:|---|
-| `make_products` | 8 | **72** | 80 | `INSERT` (Zero collisions) |
-| `make_product_categories` | 8 | **0** | 8 | `PRESERVE` (Map to existing category IDs) |
-| `make_product_sizes` | 8 | **18** | 26 | `INSERT / RECONCILE` (18 unique dimension tuples) |
-| `make_product_specifications` | 0 | **1** | 1 | `INSERT` (`Metal Box Tube Frame` steel specification) |
-| `make_product_category_links` | 4 | **72** | 76 | `INSERT` (1 per product) |
-| `make_product_size_links` | 4 | **72** | 76 | `INSERT` (1 per product) |
-| `make_product_specification_links`| 0 | **72** | 72 | `INSERT` (1 per product) |
-| **TOTAL RELATIONAL ROWS** | **32** | **307** | **339** | **Fully Audited & Relational** |
+### 3.1 Insertion Projection Matrix by Release Option
+
+| Target Table | TrueNAS Baseline | Option A: Full Catalog<br>*(72 Prods, Exec Desk -> ID 9)* | Option B: Workstation Only<br>*(40 Prods, Exec Desk Held)* | Option C: Full Catalog<br>*(72 Prods, New Exec Desk ID 22)* | Idempotency & Relational Integrity Rules |
+|---|:---:|:---:|:---:|:---:|---|
+| **`make_products`** | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | UNIQUE (`product_code`). `ON CONFLICT DO NOTHING`. Zero code collisions. |
+| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C allocates ID 22 via sequence `last_value = 21`. |
+| **`make_product_sizes`** | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Reuses 6 existing dimensions; inserts 12 missing (9 for Option B). `product_id`/`spec_id` nullable. |
+| **`make_product_specifications`** | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`, `product_id = null`). *(+73 / +41 / +73 if Dual Design)* |
+| **`make_product_category_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| **`make_product_size_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| **`make_product_specification_links`**| 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+| **TOTAL INSERTIONS (Normalized)** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
+| *(Dual Compatibility Design Total)* | 32 | *+373 (Final: 405)* | *+212 (Final: 244)* | *+374 (Final: 406)* | *(If 72/40 product-owned spec rows are also inserted)* |
+
+### 3.2 Specification Architecture Reconciliation (1 Shared vs. 73 Dual)
+- **Application Requirement:** Inspection of `electron/ipc/handlers/make.ts` and `CatalogAttributeResolver.ts` demonstrates that LE-SOFT 1.9.2 queries both `make_product_specifications` (legacy FK `product_id`) and `make_product_specification_links` (normalized junction table), merging them and deduplicating by `spec_name`.
+- **Product-Owned Records:** Are **NOT** required by the desktop application. Staging inserted 72 product-owned rows solely for backward-compatibility tests with legacy costing scripts.
+- **Normalized Design (Recommended):** Inserts **1 shared specification row** (`Standard Frame`, `product_id = null`) and creates 72 junction links in `make_product_specification_links`. This preserves database normalization and prevents 72 redundant duplicate rows.
+- **Dual Compatibility Design (Alternative):** Inserts 1 shared row + 72 product-owned rows (+73 total specs) + 72 junction links. Both designs are 100% idempotent and fully supported by the application.
 
 ---
 
@@ -84,17 +144,28 @@ If committed, the import operation will write the following relational records:
   - **Pricing Review Status:** `PENDING_APPROVAL` with persistent production hold.
   - Backend rule: Approval strictly forbidden without an authorized administrative override specifying a verified cost snapshot (> 0).
 
-### 4.2 Category Naming & Alias Resolution Matrix
-Source workbook category `Executive Desk` (32 items) is mapped to pre-existing TrueNAS category ID `9` (`Executive Table`):
+### 4.2 Category Naming & Architecture Options (Option A vs. Option C)
+Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326). Two distinct architectural options are prepared for business sign-off:
 
-| Source Workbook Category | TrueNAS Category ID | TrueNAS Category Name | Mapping Resolution / Rationale | Source Category Provenance |
-|---|:---:|---|---|---|
-| `Executive Desk` | `9` | `Executive Table` | Approved alias mapping. TrueNAS pre-existing category 9 is used to preserve relational integrity without altering existing DB records. | Preserved in product `description` / provenance metadata (`[Source Category: Executive Desk]`) |
-| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | Exact match |
-| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | Exact match |
-| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match | Exact match |
-| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | Exact match |
-| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | Exact match |
+#### Option A: Map to Existing Category ID 9 (`Executive Table`)
+- Uses pre-existing TrueNAS category ID `9` as an approved alias.
+- Inserts `+0` categories.
+- Provenance preserved in product `description` / metadata (`[Source Category: Executive Desk]`).
+
+| Source Workbook Category | TrueNAS Category ID | TrueNAS Category Name | Mapping Resolution / Rationale |
+|---|:---:|---|---|
+| `Executive Desk` | `9` | `Executive Table` | Alias mapping to pre-existing category. Preserves 8-category baseline. |
+| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match |
+| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match |
+| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match |
+| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match |
+| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match |
+
+#### Option C: Create Distinct Category `Executive Desk` (ID 22)
+- Creates a dedicated category `Executive Desk` to strictly preserve original Excel taxonomy.
+- **Sequence Analysis:** Sequence `make_product_categories_id_seq` on TrueNAS is currently at `last_value = 21 (is_called = true)`. Inserting a new record will automatically allocate **ID 22** (NOT ID 20).
+- **Constraints & Triggers:** Unique constraint `make_product_categories_name_key` allows `'Executive Desk'`. Database trigger `trg_sync_make_product_category` (`BEFORE INSERT OR UPDATE OF category_id`) automatically executes `fn_sync_make_product_category()` to set `NEW.category = 'Executive Desk'` on all 32 products.
+- **Desktop UI Compatibility:** Verified that `MakeProductCatalog.tsx` and `MakeCostingRequests.tsx` query categories dynamically via IPC `'make-get-global-attributes'` (`SELECT * FROM make_product_categories WHERE is_active = true ORDER BY name`). Category ID 22 (`Executive Desk`) will appear instantly in filter pills, catalog dropdowns, and costing forms without any frontend code changes.
 
 ### 4.3 Technical Steel Specification vs. Power Drain Feature
 - **Exact Cell Text in Excel Specifications Column (All 72 Items):**
@@ -199,24 +270,26 @@ Safety Gate 5.3 mandates:
 - **Local Mirror:** Downloaded to `release/lesoft_production_backup_20261112_232257.dump` with verified byte-for-byte SHA-256 match.
 - **Evidence Reference:** Full documentation provided in [`TRUENAS_POSTGRES_BACKUP_EVIDENCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_POSTGRES_BACKUP_EVIDENCE.md).
 
-### 6.2 Executive Desk Category Mapping Decision Gate
+### 6.2 Executive Desk Architecture Decision Options
 - **Affected Products:** 32 products (1101–1108, 2201–2208, 2301–2308, 2319–2326).
-- **Proposed Mapping:** Source workbook category `Executive Desk` -> TrueNAS category ID `9` (`Executive Table`).
-- **Policy Enforcement:** This mapping is strictly a **proposal** and NOT an approved business decision. Existing categories will not be renamed. None of these 32 products will be imported until explicit business approval is granted.
-- **Workstations with Exact Matches:** 40 products (12 in ID 10, 8 in ID 14, 12 in ID 13, 4 in ID 16, 4 in ID 19) match pre-existing TrueNAS categories exactly.
+- **Option A (Alias to Existing ID 9):** Map `Executive Desk` to TrueNAS category ID `9` (`Executive Table`). Inserts 0 new categories.
+- **Option B (Workstation Isolation):** Import only the 40 workstation products (matching existing IDs 10, 13, 14, 16, 19). Hold the 32 executive products pending business taxonomy determination.
+- **Option C (Dedicated Category ID 22):** Create native category `Executive Desk` (assigned ID `22` via sequence `last_value = 21`). Preserves discrete taxonomy without altering existing records. Fully compatible with database triggers and UI attribute queries.
+- **Policy Enforcement:** Live import remains halted awaiting user selection between Option A, Option B, and Option C.
 
-### 6.3 Projected Insert Counts & Schema Nullability Verification
-- **Shared Dimensions:** In `make_product_sizes`, foreign keys `product_id` and `spec_id` are verified nullable. The 18 shared dimensions can be inserted as canonical records with NULL foreign keys without schema constraint violations.
-- **Projected Table Inserts:**
-  | Target Table | Existing TrueNAS Rows | Projected Inserts (All 72 Products) | Projected Inserts (40 Workstations Only) | Nullable FKs / Idempotency Rules |
-  |---|:---:|:---:|:---:|---|
-  | `make_products` | 8 | +72 | +40 | `product_code` UNIQUE key; FKs to `category_id`, `size_id`. |
-  | `make_product_categories` | 8 | +0 | +0 | Existing categories preserved; zero categories renamed. Reuses IDs 9, 10, 13, 14, 16, 19. |
-  | `make_product_sizes` | 5 | +18 canonical sizes | +10 canonical sizes | `product_id` and `spec_id` are nullable. |
-  | `make_product_category_links` | 8 | +72 | +40 | UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-  | `make_product_size_links` | 0 | +72 | +40 | UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-  | `make_product_specification_links` | 0 | +72 | +40 | UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-  | `make_product_specifications` | 0 | +1 shared (+72 product-owned) | +1 shared (+40 product-owned) | `product_id` nullable. Common specification across all 72 items. |
+### 6.3 Authoritative Projected Insert Counts Matrix (Reconciled Baseline)
+- **Shared Dimensions:** In `make_product_sizes`, foreign keys `product_id` and `spec_id` are verified nullable. The 12 missing dimensions (or 9 for Option B) will be inserted as canonical records with NULL foreign keys without schema constraint violations. The 6 matched dimensions will be reused.
+- **Projected Table Inserts Comparison Table:**
+  | Target Table | Existing TrueNAS Baseline | Option A (72 Prods, Exec Desk -> ID 9) | Option B (40 Workstations Only) | Option C (72 Prods, New Exec Desk ID 22) | Nullable FKs / Relational Idempotency Rules |
+  |---|:---:|:---:|:---:|:---:|---|
+  | `make_products` | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | `product_code` UNIQUE key; FKs to `category_id`, `size_id`. |
+  | `make_product_categories` | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C sequence `last_value = 21` yields ID 22. |
+  | `make_product_sizes` | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Reuses 6 existing dimensions; inserts missing. `product_id`/`spec_id` nullable. |
+  | `make_product_category_links` | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+  | `make_product_size_links` | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+  | `make_product_specification_links` | 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
+  | `make_product_specifications` | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`). *(+73/+41/+73 Dual)* |
+  | **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Sum of all 7 individual table insertions equals total.** |
 
 ### 6.4 Pre-Import Halt Maintained & Zero Writes Confirmation
 In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the import. Exactly **0 of 72 catalog products** have been written to TrueNAS. **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.

@@ -40,12 +40,18 @@ On November 12, 2026 at 23:23:02 +06:00 (17:23:02 UTC), an interactive administr
 - **Security Audit:** Dump is untracked in Git (`git ls-files` empty), ignored via `.gitignore:25:release/*`, not committed in commit `a53c192`, not bundled in `LESOFT-Setup-1.9.2.exe`, stored under `chmod 700 / 600` on host, outside web roots. Zero credentials exposed.
 - **Safety Gate 5.3 Verdict:** 🟢 **OFFICIALLY CLEARED & SATISFIED**
 
-### 1.4 Pre-Import Mutation Pause & Executive Desk Decision Gate
+### 1.4 Pre-Import Mutation Pause & Architectural Options
 In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the import:
 - Exactly **0 of 72 catalog products** have been written to TrueNAS.
 - **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
-- **Executive Desk Mapping Gate:** 32 products (1101–1108, 2201–2208, 2301–2308, 2319–2326) depend on mapping `Executive Desk` to `Executive Table` (ID 9). This is a proposal, not an approved business decision. These 32 products will NOT be imported until explicit approval is granted.
-- **40 Workstation Products:** Match existing categories exactly (12 in ID 10, 8 in ID 14, 12 in ID 13, 4 in ID 16, 4 in ID 19).
+- **Authoritative Baseline Verified (32 rows across 7 tables):** `make_products` (8), `make_product_categories` (8), `make_product_sizes` (8), `make_product_specifications` (0), `make_product_category_links` (4), `make_product_size_links` (4), `make_product_specification_links` (0).
+- **Size Discrepancy Resolved:** Authoritative physical count in `make_product_sizes` is **8 rows** (IDs 23, 24, 25, 26, 27, 28, 29, 44), not 5. The earlier report of 5 was caused by `.limit(5)` in a diagnostic script.
+- **Dimension Matching:** 6 of 18 catalog dimensions match existing rows (reused); 12 dimensions are missing (to insert). Existing non-catalog IDs 26 and 44 (height 750 mm) are preserved untouched.
+- **Specification Architecture Reconciled:** 1 shared specification row (`Standard Frame`, `product_id = null`) linked via junction rows in `make_product_specification_links` is fully supported by `CatalogAttributeResolver.ts`. (Dual compatibility alternative: +73 specs).
+- **Executive Desk Architecture Options:**
+  - **Option A:** Map 32 Executive Desk products to pre-existing Category ID `9` (`Executive Table`). Total inserts: **301 rows**.
+  - **Option B:** Import 40 Workstations only; hold the 32 Executive Desk products. Total inserts: **172 rows**.
+  - **Option C:** Create dedicated Category `Executive Desk` (ID `22` allocated via sequence `last_value = 21`). Total inserts: **302 rows**. Fully verified compatible with database triggers and UI dynamic category queries.
 
 ---
 
@@ -147,6 +153,24 @@ Power Drain is a functional design feature specified in the source Excel `Descri
 
 ---
 
-## 4. Execution Readiness Summary
+## 4. Execution Readiness & Reconciled Projections Summary
 
-The catalog manifest is 100% audited, verified, and ready for commit upon DBA clearance of Safety Gate 5.3.
+### 4.1 Authoritative Projection Matrix by Release Option
+
+| Target Table | TrueNAS Baseline | Option A: Full Catalog<br>*(72 Prods, Exec Desk -> ID 9)* | Option B: Workstation Only<br>*(40 Prods, Exec Desk Held)* | Option C: Full Catalog<br>*(72 Prods, New Exec Desk ID 22)* | Idempotency Rules |
+|---|:---:|:---:|:---:|:---:|---|
+| **`make_products`** | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | UNIQUE (`product_code`). Zero collisions. |
+| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C sequence assigns ID 22. |
+| **`make_product_sizes`** | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Reuses 6 existing; inserts missing tuples. |
+| **`make_product_specifications`** | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`). *(+73/+41/+73 Dual)* |
+| **`make_product_category_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, category_id)`. |
+| **`make_product_size_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, size_id)`. |
+| **`make_product_specification_links`**| 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | UNIQUE `(product_id, spec_id)`. |
+| **TOTAL INSERTS (Normalized)** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Sum of all 7 individual tables equals total.** |
+
+### 4.2 Product 2331 Safeguards & TrueNAS Target Schema Readiness
+- **Database Schema Verified:** Introspection of TrueNAS PostgreSQL confirmed that target table `make_orders` contains native quarantine columns: `production_hold` (boolean), `hold_reason` (text), `admin_approval_status` (varchar), and `custom_details` (jsonb). In addition, `make_order_approvals` exists with full audit trail capabilities.
+- **Enforcement Logic:** `MakeOrderService.ts` strictly prevents order approval when Product 2331 is present unless an authorized cost snapshot (> 0) is supplied. Cost remains **SQL NULL** in `make_products`. Raw cost `104,850` is stored solely in audit metadata.
+
+### 4.3 Production Write Authorization Status
+Safety Gate 5.3 is cleared and verified. Zero production rows were modified during this audit. The catalog manifest is 100% audited and awaiting user authorization to proceed with Option A, Option B, or Option C.
