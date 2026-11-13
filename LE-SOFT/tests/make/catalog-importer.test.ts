@@ -160,7 +160,7 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
         const unpriced = report.validationWarnings.filter((w: any) => w.reason.includes('Unpriced item'));
         expect(unpriced.length).toBe(18);
 
-        // Product 2331 pricing anomaly handled safely (cost null, requires_pricing_review true)
+        // Product 2331 unverified source cost anomaly handled safely (cost null, requires_pricing_review true)
         const prod2331 = report.plannedInserts.products.find((p: any) => p.product_code === '2331');
         expect(prod2331).toBeDefined();
         expect(prod2331.cost_price).toBeNull(); // Not imported as approved price

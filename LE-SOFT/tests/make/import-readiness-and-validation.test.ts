@@ -185,7 +185,7 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
                 'Test order containing Product 2331',
                 'Designer Test',
                 14670.00,
-                'Product 2331 pricing anomaly quarantined (cost BDT 104,850 > sale BDT 14,670); requires administrative pricing review before approval.',
+                'Product 2331 unverified source cost anomaly quarantined (raw source cost BDT 104,850 is unverified; sale BDT 14,670); requires administrative pricing review before approval.',
                 JSON.stringify({
                     product_code: '2331',
                     raw_source_cost: 104850,
@@ -199,7 +199,7 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             expect(order.production_hold).toBe(true);
             expect(order.admin_approval_status).toBe('pending_review');
             expect(order.is_approved).toBe(false);
-            expect(order.hold_reason).toContain('Product 2331 pricing anomaly quarantined');
+            expect(order.hold_reason).toContain('Product 2331 unverified source cost anomaly quarantined');
             expect(order.custom_details.raw_source_cost).toBe(104850);
             expect(order.custom_details.pricing_review_status).toBe('PENDING_APPROVAL');
 
@@ -225,10 +225,12 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             expect(invalidOverrideAttempt.allowed).toBe(false);
             expect(invalidOverrideAttempt.error).toContain('A reason alone cannot authorize production');
 
-            // 6. Test Safeguard: Admin override WITH valid reason and verified cost (> 0) succeeds
+            // 6. Test Safeguard: Admin override WITH valid reason and clearly synthetic verified cost fixture (> 0) succeeds
+            // SYNTHETIC TEST FIXTURE: Explicitly synthetic, unrelated to source workbook values, used solely to verify governance
+            const SYNTHETIC_VERIFIED_COST_FIXTURE = 9250.75;
             const validOverride = {
-                reason: 'Authorized by management after factory BOM recalculation',
-                verifiedCost: 10485.00
+                reason: 'Synthetic test override: authorized by management after independent BOM recalculation',
+                verifiedCost: SYNTHETIC_VERIFIED_COST_FIXTURE
             };
             const validOverrideResult = validateOverride(validOverride);
             expect(validOverrideResult.allowed).toBe(true);
@@ -242,7 +244,7 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
                     admin_approval_decision_by = 'admin_user',
                     admin_approval_decision_at = NOW(),
                     admin_approval_notes = $1,
-                    custom_details = jsonb_set(custom_details, '{cost_snapshot}', '10485.00'::jsonb)
+                    custom_details = jsonb_set(custom_details, '{cost_snapshot}', '9250.75'::jsonb)
                 WHERE id = $2
             `, [approvalAuditNotes, order.id]);
 
@@ -263,8 +265,8 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             expect(o.admin_approval_status).toBe('approved');
             expect(o.admin_approval_decision_by).toBe('admin_user');
             expect(o.admin_approval_notes).toContain('Product 2331 override approved');
-            expect(o.admin_approval_notes).toContain('10,485');
-            expect(Number(o.custom_details.cost_snapshot)).toBe(10485.00);
+            expect(o.admin_approval_notes).toContain('9,250.75');
+            expect(Number(o.custom_details.cost_snapshot)).toBe(SYNTHETIC_VERIFIED_COST_FIXTURE);
 
             // Verify immutable audit log in make_order_approvals
             const auditRes = await client.query(`
@@ -277,7 +279,12 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             expect(audit.acted_by).toBe('admin_user');
             expect(audit.user_role).toBe('admin');
             expect(audit.notes_or_reason).toContain('Product 2331 override approved with verified cost');
-            expect(audit.notes_or_reason).toContain('10,485');
+            expect(audit.notes_or_reason).toContain('9,250.75');
+
+            // 8. Invariant check: Underlying Product 2331 catalog record remains untouched (cost=NULL, sale=14670)
+            const prod2331DbCheck = await client.query("SELECT cost_price, sale_price FROM public.make_products WHERE id = $1", [prodId]);
+            expect(prod2331DbCheck.rows[0].cost_price).toBeNull();
+            expect(Number(prod2331DbCheck.rows[0].sale_price)).toBe(14670.00);
         } finally {
             if (orderId) {
                 await client.query('DELETE FROM public.make_order_approvals WHERE order_id = $1', [orderId]).catch(() => {});
@@ -534,7 +541,9 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             }
             expect(failureCaught).toBe(true);
 
-            // Assert that row counts returned 100% to baseline
+            // Assert that relational row counts returned 100% to baseline.
+            // Architectural Distinction: PostgreSQL sequences (nextval) are explicitly non-transactional
+            // and do not roll back, potentially leaving a sequence gap. Relational table data IS 100% rolled back.
             const afterRollback = await getExactRowCounts();
             expect(afterRollback.make_products).toBe(8);
             expect(afterRollback.make_product_categories).toBe(8);

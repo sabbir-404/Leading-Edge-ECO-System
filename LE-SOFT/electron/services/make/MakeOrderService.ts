@@ -404,7 +404,7 @@ export class MakeOrderService {
 
         if (contains2331) {
             payment.productionHold = true;
-            payment.holdReason = 'Product 2331 pricing anomaly quarantined (cost BDT 104,850 > sale BDT 14,670); requires administrative pricing review before approval.';
+            payment.holdReason = 'Product 2331 unverified source cost anomaly quarantined (raw source cost BDT 104,850 is unverified; sale BDT 14,670); requires administrative pricing review before approval.';
             initialStatus = 'Awaiting Pricing Review';
             initialApprovalStatus = 'pending_pricing_review';
         }

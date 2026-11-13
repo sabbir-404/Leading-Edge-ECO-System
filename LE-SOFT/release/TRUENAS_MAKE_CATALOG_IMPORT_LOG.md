@@ -171,7 +171,8 @@ Power Drain is a functional design feature specified in the source Excel `Descri
 
 ### 4.2 Product 2331 Safeguards & TrueNAS Target Schema Readiness
 - **Database Schema Verified:** Introspection of TrueNAS PostgreSQL confirmed that target table `make_orders` contains native quarantine columns: `production_hold` (boolean), `hold_reason` (text), `admin_approval_status` (varchar), and `custom_details` (jsonb). In addition, `make_order_approvals` exists with full audit trail capabilities.
-- **Enforcement Logic:** `MakeOrderService.ts` strictly prevents order approval when Product 2331 is present unless an authorized cost snapshot (> 0) is supplied. Cost remains **SQL NULL** in `make_products`. Raw cost `104,850` is stored solely in audit metadata.
+- **Enforcement Logic:** `MakeOrderService.ts` strictly prevents order approval when Product 2331 is present unless an authorized cost snapshot (> 0) is supplied. Cost remains **SQL NULL** in `make_products`. Raw cost `104,850` is stored solely in audit metadata as an unverified original source cost anomaly; no inferred cost (such as 10,485) is applied.
+- **Transaction Atomicity & Sequence Non-Transactionality:** In PostgreSQL, relational table inserts (`make_products`, `make_product_categories`, `make_product_sizes`, junction links) are fully transactional; executing `ROLLBACK` undoes 100% of row mutations across all tables. PostgreSQL sequences (`nextval`) are non-transactional and consume sequence numbers permanently even if a transaction aborts. Option C's dynamic `RETURNING id` mechanism captures whatever ID is allocated, eliminating hardcoded ID assumptions and ensuring foreign key integrity even across sequence gaps.
 
 ### 4.3 Production Write Authorization Status
 Safety Gate 5.3 is cleared and verified. Zero production rows were modified during this audit. The catalog manifest is 100% audited and awaiting user authorization to proceed with Option A, Option B, or Option C.

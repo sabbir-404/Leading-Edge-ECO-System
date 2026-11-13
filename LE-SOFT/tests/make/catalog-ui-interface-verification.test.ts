@@ -217,10 +217,10 @@ describe('LE-SOFT MAKE Interface & Catalog Data Presentation Suite', () => {
             expect(approvalCheck.error).toContain('defined sale price');
         });
 
-        it('preserves Product 2331 pricing anomaly in quarantined state requiring administrative review', () => {
+        it('preserves Product 2331 unverified source cost anomaly in quarantined state requiring administrative review', () => {
             const p2331 = sampleImportedProducts.find(p => p.product_code === '2331')!;
             expect(p2331.requires_pricing_review).toBe(true);
-            expect(p2331.cost_price).toBeNull(); // Never imported as 104,850 or auto-inferred 10,485
+            expect(p2331.cost_price).toBeNull(); // Strictly NULL; raw source cost 104,850 is unverified and no inferred cost is applied
             expect(p2331.unapproved_cost_price).toBe(104850);
             expect(p2331.sale_price).toBe(14670.00);
         });

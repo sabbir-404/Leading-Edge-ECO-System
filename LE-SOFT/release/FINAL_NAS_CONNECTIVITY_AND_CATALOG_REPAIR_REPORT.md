@@ -61,16 +61,23 @@ LE-SOFT employs a dual-port architecture for TrueNAS database operations:
   - Category: `3 Person Workstation` (Mapped to TrueNAS Category ID `14`)  
   - Dimensions: `3550 × 750 × 725 mm`  
   - Sale Price: **`14,670.00` BDT** (persisted from Excel)  
-  - Cost Price: **SQL NULL** (raw source cost `104,850` is quarantined to audit metadata; never imported as approved cost; never substituted with unverified inference `10,485`).  
+  - Cost Price: **SQL NULL** (raw source cost `104,850` is an unverified original source cost anomaly quarantined to audit metadata; its correct manufacturing cost has not been independently established; no inferred cost is assumed or applied).  
   - Pricing Review Status: `PENDING_APPROVAL` with persistent production hold.  
-  - Approval Rule: Backend validation (`MakeOrderService.ts`) forbids order approval without an authorized administrative override specifying a verified cost snapshot (> 0).
+  - Approval Rule: Backend validation (`MakeOrderService.ts`) forbids order approval without an authorized administrative override specifying an explicit reason and a verified cost snapshot (> 0).
 
-### 4.2 Category Mapping Matrix & Executive Desk Approval Gate
-Source workbook category `Executive Desk` (32 items) is **proposed** to map to pre-existing TrueNAS category ID `9` (`Executive Table`). This mapping is **NOT an approved business decision** and remains pending explicit user/business-owner authorization. Zero products depending on this mapping may be imported until approval is granted. Existing TrueNAS categories will NOT be renamed.
+### 4.2 Category Mapping Matrix & Option C Dynamic Category Architecture
+Under approved Option C, `Executive Desk` (32 items) is preserved as a distinct modular category rather than being aliased to existing Category ID `9` (`Executive Table`). The category is created dynamically within an atomic transaction:
+```sql
+INSERT INTO public.make_product_categories (name, description, is_active)
+VALUES ('Executive Desk', 'Modular executive desk frame systems', true)
+ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+RETURNING id;
+```
+The returned integer ID is dynamically bound to all 32 products and junction links, completely eliminating hardcoded IDs (e.g. ID 22) and avoiding sequence-gap vulnerability.
 
 | Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Affected Products | Approval Status |
 |---|:---:|---|---|:---:|:---:|
-| `Executive Desk` | `9` | `Executive Table` | Proposed alias mapping to reuse Category 9. Requires explicit business decision before importing. | 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326) | 🟡 **PROPOSED (HELD)** |
+| `Executive Desk` | **Dynamic ID** *(via `RETURNING id`)* | `Executive Desk` | Dedicated category dynamically inserted under Option C. Preserves distinct classification. | 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326) | 🟢 **OPTION C APPROVED** |
 | `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | 12 items | 🟢 **APPROVED** |
 | `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match (Includes Product 2331) | 8 items | 🟢 **APPROVED** |
 | `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | 12 items | 🟢 **APPROVED** |
@@ -136,7 +143,12 @@ Authoritative read-only queries established the TrueNAS baseline across all 7 ta
 | **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+170** *(Final: 202)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
 | *(Dual Compatibility Design Total)* | 32 | *+373 (Final: 405)* | *+210 (Final: 242)* | *+374 (Final: 406)* | *(If 72/40 product-owned spec rows are also inserted)* |
 
-### 5.5 Pre-Import Status & Clearance Verdict
+### 5.5 Transaction Atomicity & PostgreSQL Sequence Behavior
+- **100% Relational Rollback Guarantee:** In PostgreSQL, all relational table writes (`make_products`, `make_product_categories`, `make_product_sizes`, junction links) participate in MVCC transactions. If an unhandled exception or abort occurs prior to `COMMIT`, executing `ROLLBACK` reverts 100% of row insertions across all tables. The relational tables are guaranteed to return to their exact pre-transaction state.
+- **Sequence Consumption Non-Transactionality:** In accordance with standard PostgreSQL architecture, sequences (`nextval`) are non-transactional to enable high-concurrency locking-free ID generation. If an aborted transaction called `nextval` (via `INSERT INTO make_product_categories ... RETURNING id`), that sequence value is consumed and will not be rolled back. Sequence gaps are normal and expected in PostgreSQL.
+- **Dynamic Allocation Resiliency:** Option C dynamically allocates `category_id` via `RETURNING id`. It dynamically captures whatever sequence ID is generated (projected 22, or higher if prior aborted operations advanced the sequence), eliminating hardcoded ID assumptions and ensuring foreign key integrity even in the presence of sequence gaps.
+
+### 5.6 Pre-Import Status & Clearance Verdict
 **Safety Gate 5.3 is officially CLEARED and PASSED.**
 In strict accordance with release safety policy, live catalog mutations remain paused awaiting explicit user review and confirmation. Exactly **0 of 72 catalog products** have been imported to TrueNAS. **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
 

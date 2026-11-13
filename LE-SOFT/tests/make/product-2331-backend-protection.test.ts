@@ -43,7 +43,7 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         approval_status: 'pending_pricing_review',
         admin_approval_status: 'pending_review',
         production_hold: true,
-        hold_reason: 'Product 2331 pricing anomaly quarantined (cost BDT 104,850 > sale BDT 14,670); requires administrative pricing review before approval.',
+        hold_reason: 'Product 2331 unverified source cost anomaly quarantined (raw source cost BDT 104,850 is unverified; sale BDT 14,670); requires administrative pricing review before approval.',
         amount_due: 0, // Fully paid or zero outstanding balance, yet STILL BLOCKED by pricing review
         custom_details: {
             pricing_review_required: true,
@@ -96,7 +96,6 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(dbProduct2331.product_code).toBe('2331');
         expect(dbProduct2331.cost_price).toBeNull();
         expect(dbProduct2331.sale_price).toBe(14670.00);
-        expect(dbProduct2331.cost_price).not.toBe(10485);
     });
 
     it('order creation flags Product 2331 into pending_pricing_review and places production_hold', async () => {
@@ -139,7 +138,7 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(insertedOrderPayload.approval_status).toBe('pending_pricing_review');
         expect(insertedOrderPayload.admin_approval_status).toBe('pending_review');
         expect(insertedOrderPayload.production_hold).toBe(true);
-        expect(insertedOrderPayload.hold_reason).toContain('Product 2331 pricing anomaly quarantined');
+        expect(insertedOrderPayload.hold_reason).toContain('Product 2331 unverified source cost anomaly quarantined');
         expect(insertedOrderPayload.custom_details.pricing_review_required).toBe(true);
     });
 
@@ -375,8 +374,7 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(timelinePayload.note).toMatch(/verified cost ৳9,800/i);
     });
 
-    it('guarantees that unverified inference of BDT 10,485 is never automatically set as order cost', async () => {
+    it('guarantees that unverified original raw source cost (104,850) is quarantined and order cost_price remains NULL', async () => {
         expect(liveOrder2331.cost_price).toBeNull();
-        expect(liveOrder2331.cost_price).not.toBe(10485);
     });
 });

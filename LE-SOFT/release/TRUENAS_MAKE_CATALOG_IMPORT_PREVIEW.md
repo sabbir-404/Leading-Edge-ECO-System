@@ -140,9 +140,9 @@ The projected insert counts are reconciled below for all three release options. 
   - Category: `3 Person Workstation` (Mapped to TrueNAS Category ID `14`)
   - Dimensions: `3550 × 750 × 725 mm`
   - **Sale Price:** `14,670.00` BDT (persisted from Excel)
-  - **Cost Price:** **SQL NULL** (raw source cost `104,850` is strictly quarantined into audit log / metadata; never imported as approved cost; never substituted with unverified inference `10,485`).
+  - **Cost Price:** **SQL NULL** (raw source cost `104,850` is quarantined in audit metadata as an unverified original source cost anomaly; its correct manufacturing cost has not been independently established; no inferred or assumed cost is applied).
   - **Pricing Review Status:** `PENDING_APPROVAL` with persistent production hold.
-  - Backend rule: Approval strictly forbidden without an authorized administrative override specifying a verified cost snapshot (> 0).
+  - Backend rule: Approval strictly forbidden without an authorized administrative override specifying an independently verified positive cost snapshot (> 0).
 
 ### 4.2 Category Naming & Architecture Options (Option A vs. Option C)
 Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326). Two distinct architectural options are prepared for business sign-off:
@@ -163,7 +163,8 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 
 #### Option C: Create Distinct Category `Executive Desk` (Dynamic Sequence Allocation)
 - Creates a dedicated category `Executive Desk` to strictly preserve original Excel taxonomy.
-- **Dynamic Sequence Allocation & Atomic Transaction:** At execution time, the importer inserts `Executive Desk` only if it does not already exist, capturing the dynamic ID via `RETURNING id` (expected ID 22 based on sequence `last_value = 21`, but never hardcoded). Category creation and product insertion are wrapped within the exact same atomic transaction (`BEGIN`/`COMMIT`/`ROLLBACK`); if any required step fails, everything rolls back. The production sequence is never manually reset or advanced.
+- **Dynamic Sequence Allocation & Atomic Transaction:** At execution time, the importer inserts `Executive Desk` only if it does not already exist, capturing the dynamic ID via `RETURNING id` (never hardcoding any ID). Category creation and product insertion are wrapped within the exact same atomic transaction (`BEGIN`/`COMMIT`/`ROLLBACK`). If any required step fails, all relational table rows (products, categories, sizes, specifications, links) roll back 100%.
+- **Sequence Rollback Distinction:** Note that in PostgreSQL, sequence increments (`nextval`) are explicitly non-transactional and are not rolled back when a transaction aborts, potentially leaving a sequence gap. Dynamic category ID allocation (`INSERT ... RETURNING id`) remains fully correct and unaffected even when sequence gaps occur. The production sequence is never manually reset or advanced.
 - **Constraints & Triggers:** Unique constraint `make_product_categories_name_key` allows `'Executive Desk'`. Database trigger `trg_sync_make_product_category` (`BEFORE INSERT OR UPDATE OF category_id`) automatically executes `fn_sync_make_product_category()` to set `NEW.category = 'Executive Desk'` on all 32 products.
 - **Desktop UI Compatibility:** Verified that `MakeProductCatalog.tsx` and `MakeCostingRequests.tsx` query categories dynamically via IPC `'make-get-global-attributes'` (`SELECT * FROM make_product_categories WHERE is_active = true ORDER BY name`). Category `Executive Desk` will appear instantly in filter pills, catalog dropdowns, and costing forms without any frontend code changes.
 
@@ -274,7 +275,7 @@ Safety Gate 5.3 mandates:
 - **Affected Products:** 32 products (1101–1108, 2201–2208, 2301–2308, 2319–2326).
 - **Option A (Alias to Existing ID 9):** Map `Executive Desk` to TrueNAS category ID `9` (`Executive Table`). Inserts 0 new categories.
 - **Option B (Workstation Isolation):** Import only the 40 workstation products (matching existing IDs 10, 13, 14, 16, 19). Hold the 32 executive products pending business taxonomy determination. Total inserts: **170 rows** (Final: 202; dual alternative: 210 inserts, 242 final rows).
-- **Option C (Dedicated Category via Dynamic ID Allocation):** Create native category `Executive Desk` (assigned dynamically via `RETURNING id`, projected as ID `22` from sequence `last_value = 21`). Wrapped in an atomic transaction with rollback protection and zero hardcoded IDs. Preserves discrete taxonomy without altering existing records. Fully compatible with database triggers and UI attribute queries.
+- **Option C (Dedicated Category via Dynamic ID Allocation):** Create native category `Executive Desk` (assigned dynamically via `RETURNING id`, capturing sequence allocation without hardcoded IDs). Wrapped in an atomic transaction with complete relational row rollback protection (noting that PostgreSQL sequence increments are non-transactional). Dynamic ID allocation remains fully resilient even if sequence gaps occur. Preserves discrete taxonomy without altering existing records. Fully compatible with database triggers and UI attribute queries.
 - **Policy Enforcement:** Live import remains halted awaiting user selection between Option A, Option B, and Option C.
 
 ### 6.3 Authoritative Projected Insert Counts Matrix (Reconciled Baseline)

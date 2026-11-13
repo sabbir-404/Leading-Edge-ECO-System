@@ -376,7 +376,7 @@ class MakeCatalogImporter {
             if (item.product_code === '2331') {
                 this.report.validationWarnings.push({
                     record: item,
-                    reason: `Product 2331 pricing anomaly: Cost BDT ${item.cost_price} exceeds Sale BDT ${item.sale_price}. Quarantining cost price to NULL pending administrative approval.`
+                    reason: `Product 2331 unverified source cost anomaly: Raw source cost BDT ${item.cost_price} is unverified against sale BDT ${item.sale_price}. Quarantining cost price to NULL pending administrative approval.`
                 });
             } else if (item.cost_price !== null && item.sale_price !== null) {
                 if (item.cost_price > item.sale_price) {
@@ -458,8 +458,7 @@ class MakeCatalogImporter {
                     raw_source_cost: rec.cost_price,
                     raw_source_sale: rec.sale_price,
                     pricing_review_status: 'PENDING_APPROVAL',
-                    pricing_review_reason: 'Negative margin anomaly (cost BDT 104,850 > sale BDT 14,670); requires explicit administrative approval before setting price.',
-                    suggested_inference: '10,485 (unverified inference, not applied)'
+                    pricing_review_reason: 'Unverified source cost anomaly: raw source cost BDT 104,850 is unverified while sale price is BDT 14,670; requires explicit administrative approval and verified cost snapshot before setting price.'
                 };
             }
 
