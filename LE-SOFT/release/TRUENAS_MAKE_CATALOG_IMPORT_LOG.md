@@ -60,14 +60,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | Code | Product Title | Source Category | TrueNAS Cat ID & Name | Dimensions (mm) | Cost (BDT) | Sale (BDT) | Power Drain | Status & Rules |
 |:---:|---|---|---|:---:|:---:|:---:|:---:|---|
 | **1100** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 6,250 | 8,780 | NO | Standard Priced |
-| **1101** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | 5,700 | 8,000 | NO | Standard Priced |
-| **1102** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | 5,600 | 7,890 | NO | Standard Priced |
-| **1103** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | 6,150 | 8,670 | NO | Standard Priced |
-| **1104** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | 6,000 | 8,450 | NO | Standard Priced |
-| **1105** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | 6,250 | 8,780 | NO | Standard Priced |
-| **1106** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | 6,100 | 8,560 | NO | Standard Priced |
-| **1107** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | 6,550 | 9,230 | NO | Standard Priced |
-| **1108** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | 6,400 | 9,000 | NO | Standard Priced |
+| **1101** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | 5,700 | 8,000 | NO | Standard Priced |
+| **1102** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | 5,600 | 7,890 | NO | Standard Priced |
+| **1103** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | 6,150 | 8,670 | NO | Standard Priced |
+| **1104** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | 6,000 | 8,450 | NO | Standard Priced |
+| **1105** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | 6,250 | 8,780 | NO | Standard Priced |
+| **1106** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | 6,100 | 8,560 | NO | Standard Priced |
+| **1107** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | 6,550 | 9,230 | NO | Standard Priced |
+| **1108** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | 6,400 | 9,000 | NO | Standard Priced |
 | **1109** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 10,400 | 14,560 | NO | Standard Priced |
 | **1110** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 9,600 | 13,450 | NO | Standard Priced |
 | **1111** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 9,350 | 13,120 | NO | Standard Priced |
@@ -78,14 +78,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | **1116** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 17,300 | 24,230 | NO | Standard Priced |
 | **1117** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 16,900 | 23,780 | NO | Standard Priced |
 | **2200** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2201** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2202** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2203** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2204** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2205** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2206** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2207** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2208** | Table Frame 50-4772 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2201** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2202** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2203** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2204** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2205** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2206** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2207** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2208** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2209** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2210** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2211** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
@@ -96,14 +96,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | **2216** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2217** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2300** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
-| **2301** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | 5,700 | 8,000 | 🟢 **YES** | Standard Priced |
-| **2302** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | 5,600 | 7,890 | 🟢 **YES** | Standard Priced |
-| **2303** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | 6,150 | 8,670 | 🟢 **YES** | Standard Priced |
-| **2304** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | 6,000 | 8,450 | 🟢 **YES** | Standard Priced |
-| **2305** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
-| **2306** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | 6,100 | 8,560 | 🟢 **YES** | Standard Priced |
-| **2307** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | 6,550 | 9,230 | 🟢 **YES** | Standard Priced |
-| **2308** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | 6,400 | 9,000 | 🟢 **YES** | Standard Priced |
+| **2301** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | 5,700 | 8,000 | 🟢 **YES** | Standard Priced |
+| **2302** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | 5,600 | 7,890 | 🟢 **YES** | Standard Priced |
+| **2303** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | 6,150 | 8,670 | 🟢 **YES** | Standard Priced |
+| **2304** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | 6,000 | 8,450 | 🟢 **YES** | Standard Priced |
+| **2305** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
+| **2306** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | 6,100 | 8,560 | 🟢 **YES** | Standard Priced |
+| **2307** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | 6,550 | 9,230 | 🟢 **YES** | Standard Priced |
+| **2308** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | 6,400 | 9,000 | 🟢 **YES** | Standard Priced |
 | **2309** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 10,400 | 14,560 | 🟢 **YES** | Standard Priced |
 | **2310** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 9,600 | 13,450 | 🟢 **YES** | Standard Priced |
 | **2311** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 9,350 | 13,120 | 🟢 **YES** | Standard Priced |
@@ -114,14 +114,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | **2316** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 17,300 | 24,230 | 🟢 **YES** | Standard Priced |
 | **2317** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 16,900 | 23,780 | 🟢 **YES** | Standard Priced |
 | **2318** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 5,300 | 7,450 | NO | Standard Priced |
-| **2319** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 750 × 725 | 4,800 | 6,780 | NO | Standard Priced |
-| **2320** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1150 × 550 × 725 | 4,650 | 6,560 | NO | Standard Priced |
-| **2321** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 750 × 725 | 4,900 | 6,890 | NO | Standard Priced |
-| **2322** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1450 × 550 × 725 | 4,800 | 6,780 | NO | Standard Priced |
-| **2323** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 750 × 725 | 5,000 | 7,000 | NO | Standard Priced |
-| **2324** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1550 × 550 × 725 | 4,900 | 6,890 | NO | Standard Priced |
-| **2325** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 750 × 725 | 5,100 | 7,230 | NO | Standard Priced |
-| **2326** | Table Frame 50-4773 | Executive Desk | ID 9 (Executive Table) | 1750 × 550 × 725 | 5,000 | 7,000 | NO | Standard Priced |
+| **2319** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | 4,800 | 6,780 | NO | Standard Priced |
+| **2320** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | 4,650 | 6,560 | NO | Standard Priced |
+| **2321** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | 4,900 | 6,890 | NO | Standard Priced |
+| **2322** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | 4,800 | 6,780 | NO | Standard Priced |
+| **2323** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | 5,000 | 7,000 | NO | Standard Priced |
+| **2324** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | 4,900 | 6,890 | NO | Standard Priced |
+| **2325** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | 5,100 | 7,230 | NO | Standard Priced |
+| **2326** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | 5,000 | 7,000 | NO | Standard Priced |
 | **2327** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 8,400 | 11,780 | NO | Standard Priced |
 | **2328** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 7,700 | 10,780 | NO | Standard Priced |
 | **2329** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 7,400 | 10,450 | NO | Standard Priced |

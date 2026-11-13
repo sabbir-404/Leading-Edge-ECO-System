@@ -297,6 +297,9 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
         try {
             await client.query('BEGIN');
 
+            // Clean any leftover test category
+            await client.query("DELETE FROM public.make_product_categories WHERE name = 'Executive Desk'");
+
             // Pre-condition: Check if Executive Desk exists
             const existingCat = await client.query("SELECT id FROM public.make_product_categories WHERE name = 'Executive Desk'");
             expect(existingCat.rows.length).toBe(0);
@@ -397,5 +400,229 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             expect(p.cost_price).toBeNull();
             expect(p.sale_price).toBeNull();
         });
+    });
+
+    it('Directive 3: Demonstrates transaction rollback, live staging import (302 inserts -> 334 final rows), idempotency re-run, and conflict quarantine in disposable staging', async () => {
+        const client = new Client(STAGING_CONFIG);
+        await client.connect();
+
+        async function getExactRowCounts() {
+            const p = await client.query('SELECT count(*) FROM public.make_products');
+            const c = await client.query('SELECT count(*) FROM public.make_product_categories');
+            const s = await client.query('SELECT count(*) FROM public.make_product_sizes');
+            const sp = await client.query('SELECT count(*) FROM public.make_product_specifications');
+            const cl = await client.query('SELECT count(*) FROM public.make_product_category_links');
+            const sl = await client.query('SELECT count(*) FROM public.make_product_size_links');
+            const spl = await client.query('SELECT count(*) FROM public.make_product_specification_links');
+
+            const counts = {
+                make_products: Number(p.rows[0].count),
+                make_product_categories: Number(c.rows[0].count),
+                make_product_sizes: Number(s.rows[0].count),
+                make_product_specifications: Number(sp.rows[0].count),
+                make_product_category_links: Number(cl.rows[0].count),
+                make_product_size_links: Number(sl.rows[0].count),
+                make_product_specification_links: Number(spl.rows[0].count)
+            };
+            const total = Object.values(counts).reduce((a, b) => a + b, 0);
+            return { ...counts, total };
+        }
+
+        async function seedBaseline() {
+            await client.query('TRUNCATE TABLE public.make_product_specification_links, public.make_product_size_links, public.make_product_category_links, public.make_product_specifications, public.make_products, public.make_product_sizes, public.make_product_categories CASCADE');
+
+            const categories = [
+                [9, 'Executive Table', 'DESK', null, true],
+                [10, '2 Person Workstation', null, null, true],
+                [13, '4 Person Workstation', null, null, true],
+                [14, '3 Person Workstation', null, null, true],
+                [15, '5 Person Workstation', null, null, true],
+                [16, '6 Person Workstation', null, null, true],
+                [18, '7 Person Workstation', null, null, true],
+                [19, '8 Person Workstation', null, null, true]
+            ];
+            for (const [id, name, code, desc, active] of categories) {
+                await client.query('INSERT INTO public.make_product_categories (id, name, code, description, is_active) VALUES ($1, $2, $3, $4, $5)', [id, name, code, desc, active]);
+            }
+            await client.query("SELECT setval('make_product_categories_id_seq', 21, true)");
+
+            const sizes = [
+                [23, null, 1150, 1150, 725, null, 'mm', true],
+                [24, 'Executive Table', 1150, 750, 725, null, 'mm', true],
+                [25, 'Executive Table', 1150, 550, 725, null, 'mm', true],
+                [26, null, 1450, 750, 750, null, 'mm', true],
+                [27, 'Executive Table', 1450, 550, 725, null, 'mm', true],
+                [28, 'Executive Table', 1550, 750, 725, null, 'mm', true],
+                [29, 'Executive Table', 1550, 550, 725, null, 'mm', true],
+                [44, null, 1450, 550, 750, null, 'mm', true]
+            ];
+            for (const [id, label, l, w, h, dia, u, active] of sizes) {
+                await client.query('INSERT INTO public.make_product_sizes (id, size_label, length, width, height, diameter, unit, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)', [id, label, l, w, h, dia, u, active]);
+            }
+            await client.query("SELECT setval('make_product_sizes_id_seq', 50, true)");
+
+            const products = [
+                [18, 'TEST01', 'test', null, '2 Person Workstation', 10, 28, 1000, 1500, true],
+                [19, 'RQ1-1', '123', 'Created from costing request RQ-000001', null, null, null, 110, 120, true],
+                [24, 'RQ-14-13', 'Workstation', 'Created from costing request RQ-000014', '2 Person Workstation', 10, null, 5000, 6000, true],
+                [25, 'RQ-14-14', 'Dining Table', 'Created from costing request RQ-000014', 'Executive Table', 9, null, 0, 9000, true],
+                [26, 'LE-005', 'Single Square Post 50-4663', 'Created from costing request RQ-000006', '8 Person Workstation', 19, null, 0, 7500, true],
+                [27, '50-1000', 'SINGLE SQUARE POST 50-4663', null, null, null, null, 0, 10500, true],
+                [45, 'TEST02', 'test 2', null, '2 Person Workstation', 10, 28, 2000, 2500, true],
+                [48, 'RQ-13-12', 'table', 'Created from costing request RQ-000013', null, null, null, 1000, 1500, true]
+            ];
+            for (const [id, code, name, desc, cat, catId, sizeId, cost, sale, active] of products) {
+                await client.query('INSERT INTO public.make_products (id, product_code, product_name, description, category, category_id, size_id, cost_price, sale_price, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)', [id, code, name, desc, cat, catId, sizeId, cost, sale, active]);
+            }
+            await client.query("SELECT setval('make_products_id_seq', 50, true)");
+
+            const catLinks = [
+                [2, 18, 10],
+                [3, 45, 10],
+                [7, 25, 9],
+                [8, 26, 19]
+            ];
+            for (const [id, pid, cid] of catLinks) {
+                await client.query('INSERT INTO public.make_product_category_links (id, product_id, category_id) VALUES ($1, $2, $3)', [id, pid, cid]);
+            }
+
+            const sizeLinks = [
+                [8, 18, 28],
+                [79, 45, 28],
+                [10, 27, 44],
+                [13, 27, 26]
+            ];
+            for (const [id, pid, sid] of sizeLinks) {
+                await client.query('INSERT INTO public.make_product_size_links (id, product_id, size_id) VALUES ($1, $2, $3)', [id, pid, sid]);
+            }
+        }
+
+        try {
+            // Step 0: Seed baseline & verify 32 rows
+            await seedBaseline();
+            const baseline = await getExactRowCounts();
+            expect(baseline.make_products).toBe(8);
+            expect(baseline.make_product_categories).toBe(8);
+            expect(baseline.make_product_sizes).toBe(8);
+            expect(baseline.make_product_specifications).toBe(0);
+            expect(baseline.make_product_category_links).toBe(4);
+            expect(baseline.make_product_size_links).toBe(4);
+            expect(baseline.make_product_specification_links).toBe(0);
+            expect(baseline.total).toBe(32);
+
+            // Step 1-5: Deliberate failure injection before commit -> verify complete rollback
+            let failureCaught = false;
+            const failingClient = {
+                query: async (text: string, params: any[]) => {
+                    if (typeof text === 'string' && text.includes('COMMIT')) {
+                        throw new Error('DELIBERATE_TEST_FAILURE: Injected abort right before commit');
+                    }
+                    return client.query(text, params);
+                }
+            };
+            const failingImporter = new MakeCatalogImporter({
+                dryRun: false,
+                normalizedSpecifications: true,
+                allowedDatabases: ['lesoft'],
+                dbClient: failingClient
+            });
+            try {
+                await failingImporter.execute();
+            } catch (err: any) {
+                failureCaught = true;
+                expect(err.message).toContain('DELIBERATE_TEST_FAILURE');
+            }
+            expect(failureCaught).toBe(true);
+
+            // Assert that row counts returned 100% to baseline
+            const afterRollback = await getExactRowCounts();
+            expect(afterRollback.make_products).toBe(8);
+            expect(afterRollback.make_product_categories).toBe(8);
+            expect(afterRollback.make_product_sizes).toBe(8);
+            expect(afterRollback.make_product_specifications).toBe(0);
+            expect(afterRollback.make_product_category_links).toBe(4);
+            expect(afterRollback.make_product_size_links).toBe(4);
+            expect(afterRollback.make_product_specification_links).toBe(0);
+            expect(afterRollback.total).toBe(32);
+
+            // Step 6: Successful staging import -> verify 302 inserts and 334 total rows
+            const liveImporter = new MakeCatalogImporter({
+                dryRun: false,
+                normalizedSpecifications: true,
+                allowedDatabases: ['lesoft'],
+                dbClient: client
+            });
+            const report = await liveImporter.execute();
+            expect(report.status).toBe('COMPLETED');
+            expect(report.executionSummary.productsInserted).toBe(72);
+            expect(report.executionSummary.categoriesInserted).toBe(1);
+            expect(report.executionSummary.sizesInserted).toBe(12);
+            expect(report.executionSummary.specificationsInserted).toBe(1);
+
+            const afterImport = await getExactRowCounts();
+            expect(afterImport.make_products).toBe(80); // 8 + 72
+            expect(afterImport.make_product_categories).toBe(9); // 8 + 1 (Executive Desk)
+            expect(afterImport.make_product_sizes).toBe(20); // 8 + 12
+            expect(afterImport.make_product_specifications).toBe(1); // 0 + 1
+            expect(afterImport.make_product_category_links).toBe(76); // 4 + 72
+            expect(afterImport.make_product_size_links).toBe(76); // 4 + 72
+            expect(afterImport.make_product_specification_links).toBe(72); // 0 + 72
+            expect(afterImport.total).toBe(334); // 32 + 302
+
+            // Verify Executive Desk category ID was dynamically assigned
+            const execDeskCat = await client.query("SELECT id, name FROM public.make_product_categories WHERE name = 'Executive Desk'");
+            expect(execDeskCat.rows.length).toBe(1);
+            const dynamicCatId = execDeskCat.rows[0].id;
+            expect(dynamicCatId).toBeDefined();
+
+            // Verify all 32 Executive Desk products received this dynamic category ID
+            const execProds = await client.query("SELECT id, product_code, category_id, category FROM public.make_products WHERE category = 'Executive Desk'");
+            expect(execProds.rows.length).toBe(32);
+            execProds.rows.forEach(p => {
+                expect(Number(p.category_id)).toBe(Number(dynamicCatId));
+            });
+
+            // Step 7: Idempotency re-run -> verify 0 duplicates, 72 skipped, total remains 334
+            const rerunImporter = new MakeCatalogImporter({
+                dryRun: false,
+                normalizedSpecifications: true,
+                allowedDatabases: ['lesoft'],
+                dbClient: client
+            });
+            const rerunReport = await rerunImporter.execute();
+            expect(rerunReport.status).toBe('COMPLETED');
+            expect(rerunReport.executionSummary.productsInserted).toBe(0);
+            expect(rerunReport.executionSummary.productsSkipped).toBe(72);
+            expect(rerunReport.executionSummary.categoriesInserted).toBe(0);
+            expect(rerunReport.executionSummary.sizesInserted).toBe(0);
+            expect(rerunReport.executionSummary.specificationsInserted).toBe(0);
+
+            const afterRerun = await getExactRowCounts();
+            expect(afterRerun.total).toBe(334);
+            expect(afterRerun).toEqual(afterImport);
+
+            // Step 8: Conflict reconciliation -> modify product 1100 and verify quarantine
+            await client.query("UPDATE public.make_products SET sale_price = 99999.00 WHERE product_code = '1100'");
+            const conflictImporter = new MakeCatalogImporter({
+                dryRun: false,
+                normalizedSpecifications: true,
+                allowedDatabases: ['lesoft'],
+                dbClient: client
+            });
+            const conflictReport = await conflictImporter.execute();
+            expect(conflictReport.executionSummary.productsQuarantined).toBe(1);
+            expect(conflictReport.quarantinedProducts.length).toBe(1);
+            expect(conflictReport.quarantinedProducts[0].product_code).toBe('1100');
+            expect(conflictReport.quarantinedProducts[0].conflicts[0]).toContain('sale_price conflict');
+
+            // Verify database row was NOT overwritten
+            const prod1100 = await client.query("SELECT product_code, sale_price FROM public.make_products WHERE product_code = '1100'");
+            expect(Number(prod1100.rows[0].sale_price)).toBe(99999.00);
+
+        } finally {
+            // Clean up staging database to pristine state
+            await client.query('TRUNCATE TABLE public.make_product_specification_links, public.make_product_size_links, public.make_product_category_links, public.make_product_specifications, public.make_products, public.make_product_sizes, public.make_product_categories CASCADE').catch(() => {});
+            await client.end();
+        }
     });
 });

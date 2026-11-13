@@ -154,7 +154,7 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 
 | Source Workbook Category | TrueNAS Category ID | TrueNAS Category Name | Mapping Resolution / Rationale |
 |---|:---:|---|---|
-| `Executive Desk` | `9` | `Executive Table` | Alias mapping to pre-existing category. Preserves 8-category baseline. |
+| `Executive Desk` | `Dynamic ID` | `Executive Desk` | Option C: Dedicated category created dynamically via sequence `RETURNING id`. Preserves discrete taxonomy. |
 | `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match |
 | `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match |
 | `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match |
@@ -184,14 +184,14 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 | Code | Source Workbook & Row | Product Name | Description | Source Category | TrueNAS Category | Cost (BDT) | Sale (BDT) | Dimensions (mm) | Size Match | Power Drain | Status & Rules |
 |:---:|---|---|---|---|---|:---:|:---:|:---:|---|:---:|---|
 | **1100** | `50-4773.xlsx` (R2) | Table Frame 50-4773 | 2 side Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 6,250 | 8,780 | 1150 × 1150 × 725 | Match (ID 23) | NO | Standard Priced |
-| **1101** | `50-4773.xlsx` (R3) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,700 | 8,000 | 1150 × 750 × 725 | Match (ID 24) | NO | Standard Priced |
-| **1102** | `50-4773.xlsx` (R4) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,600 | 7,890 | 1150 × 550 × 725 | Match (ID 25) | NO | Standard Priced |
-| **1103** | `50-4773.xlsx` (R5) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,150 | 8,670 | 1450 × 750 × 725 | New Tuple | NO | Standard Priced |
-| **1104** | `50-4773.xlsx` (R6) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,000 | 8,450 | 1450 × 550 × 725 | Match (ID 27) | NO | Standard Priced |
-| **1105** | `50-4773.xlsx` (R7) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,250 | 8,780 | 1550 × 750 × 725 | Match (ID 28) | NO | Standard Priced |
-| **1106** | `50-4773.xlsx` (R8) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,100 | 8,560 | 1550 × 550 × 725 | Match (ID 29) | NO | Standard Priced |
-| **1107** | `50-4773.xlsx` (R9) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,550 | 9,230 | 1750 × 750 × 725 | New Tuple | NO | Standard Priced |
-| **1108** | `50-4773.xlsx` (R10) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 6,400 | 9,000 | 1750 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **1101** | `50-4773.xlsx` (R3) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 5,700 | 8,000 | 1150 × 750 × 725 | Match (ID 24) | NO | Standard Priced |
+| **1102** | `50-4773.xlsx` (R4) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 5,600 | 7,890 | 1150 × 550 × 725 | Match (ID 25) | NO | Standard Priced |
+| **1103** | `50-4773.xlsx` (R5) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 6,150 | 8,670 | 1450 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1104** | `50-4773.xlsx` (R6) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 6,000 | 8,450 | 1450 × 550 × 725 | Match (ID 27) | NO | Standard Priced |
+| **1105** | `50-4773.xlsx` (R7) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 6,250 | 8,780 | 1550 × 750 × 725 | Match (ID 28) | NO | Standard Priced |
+| **1106** | `50-4773.xlsx` (R8) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 6,100 | 8,560 | 1550 × 550 × 725 | Match (ID 29) | NO | Standard Priced |
+| **1107** | `50-4773.xlsx` (R9) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 6,550 | 9,230 | 1750 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **1108** | `50-4773.xlsx` (R10) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 6,400 | 9,000 | 1750 × 550 × 725 | New Tuple | NO | Standard Priced |
 | **1109** | `50-4773.xlsx` (R11) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 10,400 | 14,560 | 2350 × 1150 × 725 | New Tuple | NO | Standard Priced |
 | **1110** | `50-4773.xlsx` (R12) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,600 | 13,450 | 2350 × 750 × 725 | New Tuple | NO | Standard Priced |
 | **1111** | `50-4773.xlsx` (R13) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,350 | 13,120 | 2350 × 550 × 725 | New Tuple | NO | Standard Priced |
@@ -202,14 +202,14 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 | **1116** | `50-4773.xlsx` (R18) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 17,300 | 24,230 | 4750 × 750 × 725 | New Tuple | NO | Standard Priced |
 | **1117** | `50-4773.xlsx` (R19) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 16,900 | 23,780 | 4750 × 550 × 725 | New Tuple | NO | Standard Priced |
 | **2200** | `50-4773 & 72.xlsx` (R2) | Table Frame 50-4772 | 2 side Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | **NULL** | **NULL** | 1150 × 1150 × 725 | Match (ID 23) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2201** | `50-4773 & 72.xlsx` (R3) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1150 × 750 × 725 | Match (ID 24) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2202** | `50-4773 & 72.xlsx` (R4) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1150 × 550 × 725 | Match (ID 25) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2203** | `50-4773 & 72.xlsx` (R5) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1450 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2204** | `50-4773 & 72.xlsx` (R6) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1450 × 550 × 725 | Match (ID 27) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2205** | `50-4773 & 72.xlsx` (R7) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1550 × 750 × 725 | Match (ID 28) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2206** | `50-4773 & 72.xlsx` (R8) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1550 × 550 × 725 | Match (ID 29) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2207** | `50-4773 & 72.xlsx` (R9) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1750 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2208** | `50-4773 & 72.xlsx` (R10) | Table Frame 50-4772 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | **NULL** | **NULL** | 1750 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2201** | `50-4773 & 72.xlsx` (R3) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1150 × 750 × 725 | Match (ID 24) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2202** | `50-4773 & 72.xlsx` (R4) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1150 × 550 × 725 | Match (ID 25) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2203** | `50-4773 & 72.xlsx` (R5) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1450 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2204** | `50-4773 & 72.xlsx` (R6) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1450 × 550 × 725 | Match (ID 27) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2205** | `50-4773 & 72.xlsx` (R7) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1550 × 750 × 725 | Match (ID 28) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2206** | `50-4773 & 72.xlsx` (R8) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1550 × 550 × 725 | Match (ID 29) | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2207** | `50-4773 & 72.xlsx` (R9) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1750 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2208** | `50-4773 & 72.xlsx` (R10) | Table Frame 50-4772 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | **NULL** | **NULL** | 1750 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2209** | `50-4773 & 72.xlsx` (R11) | Table Frame 50-4772 | 2 side Leg + 1 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | **NULL** | **NULL** | 2350 × 1150 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2210** | `50-4773 & 72.xlsx` (R12) | Table Frame 50-4772 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | **NULL** | **NULL** | 2350 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2211** | `50-4773 & 72.xlsx` (R13) | Table Frame 50-4772 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | **NULL** | **NULL** | 2350 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
@@ -220,14 +220,14 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 | **2216** | `50-4773 & 72.xlsx` (R18) | Table Frame 50-4772 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | **NULL** | **NULL** | 4750 × 750 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2217** | `50-4773 & 72.xlsx` (R19) | Table Frame 50-4772 | 2 side Leg + 3 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | **NULL** | **NULL** | 4750 × 550 × 725 | New Tuple | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2300** | `50-4773 & 72.xlsx` (R20) | Table Frame 50-4773 | 2 side Leg with Power Drain | 2 Person Workstation | ID 10 (2 Person Workstation) | 6,250 | 8,780 | 1150 × 1150 × 725 | Match (ID 23) | 🟢 YES | Standard Priced |
-| **2301** | `50-4773 & 72.xlsx` (R21) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 5,700 | 8,000 | 1150 × 750 × 725 | Match (ID 24) | 🟢 YES | Standard Priced |
-| **2302** | `50-4773 & 72.xlsx` (R22) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 5,600 | 7,890 | 1150 × 550 × 725 | Match (ID 25) | 🟢 YES | Standard Priced |
-| **2303** | `50-4773 & 72.xlsx` (R23) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,150 | 8,670 | 1450 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
-| **2304** | `50-4773 & 72.xlsx` (R24) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,000 | 8,450 | 1450 × 550 × 725 | Match (ID 27) | 🟢 YES | Standard Priced |
-| **2305** | `50-4773 & 72.xlsx` (R25) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,250 | 8,780 | 1550 × 750 × 725 | Match (ID 28) | 🟢 YES | Standard Priced |
-| **2306** | `50-4773 & 72.xlsx` (R26) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,100 | 8,560 | 1550 × 550 × 725 | Match (ID 29) | 🟢 YES | Standard Priced |
-| **2307** | `50-4773 & 72.xlsx` (R27) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,550 | 9,230 | 1750 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
-| **2308** | `50-4773 & 72.xlsx` (R28) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | ID 9 (Executive Table) | 6,400 | 9,000 | 1750 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2301** | `50-4773 & 72.xlsx` (R21) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 5,700 | 8,000 | 1150 × 750 × 725 | Match (ID 24) | 🟢 YES | Standard Priced |
+| **2302** | `50-4773 & 72.xlsx` (R22) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 5,600 | 7,890 | 1150 × 550 × 725 | Match (ID 25) | 🟢 YES | Standard Priced |
+| **2303** | `50-4773 & 72.xlsx` (R23) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 6,150 | 8,670 | 1450 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2304** | `50-4773 & 72.xlsx` (R24) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 6,000 | 8,450 | 1450 × 550 × 725 | Match (ID 27) | 🟢 YES | Standard Priced |
+| **2305** | `50-4773 & 72.xlsx` (R25) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 6,250 | 8,780 | 1550 × 750 × 725 | Match (ID 28) | 🟢 YES | Standard Priced |
+| **2306** | `50-4773 & 72.xlsx` (R26) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 6,100 | 8,560 | 1550 × 550 × 725 | Match (ID 29) | 🟢 YES | Standard Priced |
+| **2307** | `50-4773 & 72.xlsx` (R27) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 6,550 | 9,230 | 1750 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
+| **2308** | `50-4773 & 72.xlsx` (R28) | Table Frame 50-4773 | 2 side Leg with Power Drain | Executive Desk | Dynamic ID (Executive Desk) | 6,400 | 9,000 | 1750 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
 | **2309** | `50-4773 & 72.xlsx` (R29) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg with Power Drain | 4 Person Workstation | ID 13 (4 Person Workstation) | 10,400 | 14,560 | 2350 × 1150 × 725 | New Tuple | 🟢 YES | Standard Priced |
 | **2310** | `50-4773 & 72.xlsx` (R30) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg with Power Drain | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,600 | 13,450 | 2350 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
 | **2311** | `50-4773 & 72.xlsx` (R31) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg with Power Drain | 2 Person Workstation | ID 10 (2 Person Workstation) | 9,350 | 13,120 | 2350 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
@@ -238,14 +238,14 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 | **2316** | `50-4773 & 72.xlsx` (R36) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg with Power Drain | 4 Person Workstation | ID 13 (4 Person Workstation) | 17,300 | 24,230 | 4750 × 750 × 725 | New Tuple | 🟢 YES | Standard Priced |
 | **2317** | `50-4773 & 72.xlsx` (R37) | Table Frame 50-4773 | 2 side Leg + 3 Middle Leg with Power Drain | 4 Person Workstation | ID 13 (4 Person Workstation) | 16,900 | 23,780 | 4750 × 550 × 725 | New Tuple | 🟢 YES | Standard Priced |
 | **2318** | `50-4773 & 72.xlsx` (R38) | Table Frame 50-4773 | 2 side Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 5,300 | 7,450 | 1150 × 1150 × 725 | Match (ID 23) | NO | Standard Priced |
-| **2319** | `50-4773 & 72.xlsx` (R39) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,800 | 6,780 | 1150 × 750 × 725 | Match (ID 24) | NO | Standard Priced |
-| **2320** | `50-4773 & 72.xlsx` (R40) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,650 | 6,560 | 1150 × 550 × 725 | Match (ID 25) | NO | Standard Priced |
-| **2321** | `50-4773 & 72.xlsx` (R41) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,900 | 6,890 | 1450 × 750 × 725 | New Tuple | NO | Standard Priced |
-| **2322** | `50-4773 & 72.xlsx` (R42) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,800 | 6,780 | 1450 × 550 × 725 | Match (ID 27) | NO | Standard Priced |
-| **2323** | `50-4773 & 72.xlsx` (R43) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,000 | 7,000 | 1550 × 750 × 725 | Match (ID 28) | NO | Standard Priced |
-| **2324** | `50-4773 & 72.xlsx` (R44) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 4,900 | 6,890 | 1550 × 550 × 725 | Match (ID 29) | NO | Standard Priced |
-| **2325** | `50-4773 & 72.xlsx` (R45) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,100 | 7,230 | 1750 × 750 × 725 | New Tuple | NO | Standard Priced |
-| **2326** | `50-4773 & 72.xlsx` (R46) | Table Frame 50-4773 | 2 side Leg | Executive Desk | ID 9 (Executive Table) | 5,000 | 7,000 | 1750 × 550 × 725 | New Tuple | NO | Standard Priced |
+| **2319** | `50-4773 & 72.xlsx` (R39) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 4,800 | 6,780 | 1150 × 750 × 725 | Match (ID 24) | NO | Standard Priced |
+| **2320** | `50-4773 & 72.xlsx` (R40) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 4,650 | 6,560 | 1150 × 550 × 725 | Match (ID 25) | NO | Standard Priced |
+| **2321** | `50-4773 & 72.xlsx` (R41) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 4,900 | 6,890 | 1450 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **2322** | `50-4773 & 72.xlsx` (R42) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 4,800 | 6,780 | 1450 × 550 × 725 | Match (ID 27) | NO | Standard Priced |
+| **2323** | `50-4773 & 72.xlsx` (R43) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 5,000 | 7,000 | 1550 × 750 × 725 | Match (ID 28) | NO | Standard Priced |
+| **2324** | `50-4773 & 72.xlsx` (R44) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 4,900 | 6,890 | 1550 × 550 × 725 | Match (ID 29) | NO | Standard Priced |
+| **2325** | `50-4773 & 72.xlsx` (R45) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 5,100 | 7,230 | 1750 × 750 × 725 | New Tuple | NO | Standard Priced |
+| **2326** | `50-4773 & 72.xlsx` (R46) | Table Frame 50-4773 | 2 side Leg | Executive Desk | Dynamic ID (Executive Desk) | 5,000 | 7,000 | 1750 × 550 × 725 | New Tuple | NO | Standard Priced |
 | **2327** | `50-4773 & 72.xlsx` (R47) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 4 Person Workstation | ID 13 (4 Person Workstation) | 8,400 | 11,780 | 2350 × 1150 × 725 | New Tuple | NO | Standard Priced |
 | **2328** | `50-4773 & 72.xlsx` (R48) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 7,700 | 10,780 | 2350 × 750 × 725 | New Tuple | NO | Standard Priced |
 | **2329** | `50-4773 & 72.xlsx` (R49) | Table Frame 50-4773 | 2 side Leg + 1 Middle Leg | 2 Person Workstation | ID 10 (2 Person Workstation) | 7,400 | 10,450 | 2350 × 550 × 725 | New Tuple | NO | Standard Priced |
