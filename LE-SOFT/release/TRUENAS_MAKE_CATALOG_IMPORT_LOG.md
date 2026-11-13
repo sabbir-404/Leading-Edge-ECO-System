@@ -49,9 +49,9 @@ In strict accordance with release safety directives, live catalog insertion rema
 - **Dimension Matching:** 6 of 18 catalog dimensions match existing rows (reused); 12 dimensions are missing (to insert). Existing non-catalog IDs 26 and 44 (height 750 mm) are preserved untouched.
 - **Specification Architecture Reconciled:** 1 shared specification row (`Standard Frame`, `product_id = null`) linked via junction rows in `make_product_specification_links` is fully supported by `CatalogAttributeResolver.ts`. (Dual compatibility alternative: +73 specs).
 - **Executive Desk Architecture Options:**
-  - **Option A:** Map 32 Executive Desk products to pre-existing Category ID `9` (`Executive Table`). Total inserts: **301 rows**.
-  - **Option B:** Import 40 Workstations only; hold the 32 Executive Desk products. Total inserts: **172 rows**.
-  - **Option C:** Create dedicated Category `Executive Desk` (ID `22` allocated via sequence `last_value = 21`). Total inserts: **302 rows**. Fully verified compatible with database triggers and UI dynamic category queries.
+  - **Option A:** Map 32 Executive Desk products to pre-existing Category ID `9` (`Executive Table`). Total inserts: **301 rows** (Final: 333).
+  - **Option B:** Import 40 Workstations only; hold the 32 Executive Desk products. Total inserts: **170 rows** (Final: 202; dual alternative: 210 inserts, 242 final rows).
+  - **Option C:** Create dedicated Category `Executive Desk` (dynamically allocated via `RETURNING id`, projected ID 22 from sequence `last_value = 21`, never hardcoded). Wrapped in an atomic transaction with rollback safety. Total inserts: **302 rows** (Final: 334). Fully verified compatible with database triggers and UI dynamic category queries.
 
 ---
 
@@ -157,16 +157,17 @@ Power Drain is a functional design feature specified in the source Excel `Descri
 
 ### 4.1 Authoritative Projection Matrix by Release Option
 
-| Target Table | TrueNAS Baseline | Option A: Full Catalog<br>*(72 Prods, Exec Desk -> ID 9)* | Option B: Workstation Only<br>*(40 Prods, Exec Desk Held)* | Option C: Full Catalog<br>*(72 Prods, New Exec Desk ID 22)* | Idempotency Rules |
+| Target Table | TrueNAS Baseline | Option A: Full Catalog<br>*(72 Prods, Exec Desk -> ID 9)* | Option B: Workstation Only<br>*(40 Prods, Exec Desk Held)* | Option C: Full Catalog<br>*(72 Prods, Dynamic Exec Desk)* | Idempotency Rules |
 |---|:---:|:---:|:---:|:---:|---|
 | **`make_products`** | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | UNIQUE (`product_code`). Zero collisions. |
-| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C sequence assigns ID 22. |
+| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, Dynamic ID)* | UNIQUE (`name`). Option C dynamically allocates category ID via `RETURNING id` (never hardcoded). |
 | **`make_product_sizes`** | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Reuses 6 existing; inserts missing tuples. |
 | **`make_product_specifications`** | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`). *(+73/+41/+73 Dual)* |
 | **`make_product_category_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, category_id)`. |
 | **`make_product_size_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, size_id)`. |
 | **`make_product_specification_links`**| 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | UNIQUE `(product_id, spec_id)`. |
-| **TOTAL INSERTS (Normalized)** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Sum of all 7 individual tables equals total.** |
+| **TOTAL INSERTS (Normalized)** | **32** | **+301** *(Final: 333)* | **+170** *(Final: 202)* | **+302** *(Final: 334)* | **Sum of all 7 individual tables equals total.** |
+| *(Dual Compatibility Design Total)* | 32 | *+373 (Final: 405)* | *+210 (Final: 242)* | *+374 (Final: 406)* | *(If 72/40 product-owned spec rows are also inserted)* |
 
 ### 4.2 Product 2331 Safeguards & TrueNAS Target Schema Readiness
 - **Database Schema Verified:** Introspection of TrueNAS PostgreSQL confirmed that target table `make_orders` contains native quarantine columns: `production_hold` (boolean), `hold_reason` (text), `admin_approval_status` (varchar), and `custom_details` (jsonb). In addition, `make_order_approvals` exists with full audit trail capabilities.

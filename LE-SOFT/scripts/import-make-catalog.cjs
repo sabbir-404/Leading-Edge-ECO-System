@@ -107,6 +107,8 @@ class MakeCatalogImporter {
         this.isDryRun = options.dryRun !== false; // Default true (safety first)
         this.targetEnv = options.targetEnv || 'staging';
         this.allowUpdates = !!options.allowUpdates;
+        this.normalizedSpecifications = !!options.normalizedSpecifications; // If true: 1 shared spec row, no product-owned duplicates
+        this.matchSizesByDimensions = options.matchSizesByDimensions !== false; // Default true: match (L,W,H) tuples
         this.dbClient = options.dbClient || null;
         this.logFile = options.logFile || null;
         this.customAllowedDbs = new Set(options.allowedDatabases || []);
@@ -498,217 +500,244 @@ class MakeCatalogImporter {
         await this.verifyStagingEnvironment(client);
         this.report.status = 'LIVE_STAGING_EXECUTION';
 
-        // 1. Process Categories
-        const categoryMap = new Map();
-        for (const cat of this.report.plannedInserts.categories) {
-            let catId = null;
-            if (typeof client.getCategoryByName === 'function') {
-                const existing = await client.getCategoryByName(cat.name);
-                if (existing) {
-                    catId = existing.id;
-                } else {
-                    const inserted = await client.insertCategory(cat);
-                    catId = inserted.id;
-                    this.report.executionSummary.categoriesInserted++;
-                }
-            } else if (typeof client.query === 'function') {
-                const existing = await client.query('SELECT id, name FROM public.make_product_categories WHERE name = $1', [cat.name]);
-                if (existing.rows && existing.rows.length > 0) {
-                    catId = existing.rows[0].id;
-                } else {
-                    const ins = await client.query(
-                        'INSERT INTO public.make_product_categories (name, code, description, is_active) VALUES ($1, $2, $3, $4) RETURNING id',
-                        [cat.name, cat.code, cat.description, cat.is_active]
-                    );
-                    catId = ins.rows[0].id;
-                    this.report.executionSummary.categoriesInserted++;
-                    this.report.executionSummary.databaseWritesCommitted++;
-                }
-            }
-            categoryMap.set(cat.name, catId);
+        const isPgClient = typeof client.query === 'function' && !client.__inTransaction;
+        if (isPgClient) {
+            await client.query('BEGIN');
         }
 
-        // 2. Process Sizes
-        const sizeMap = new Map();
-        for (const size of this.report.plannedInserts.sizes) {
-            let sizeId = null;
-            if (typeof client.getSizeByLabel === 'function') {
-                const existing = await client.getSizeByLabel(size.size_label);
-                if (existing) {
-                    sizeId = existing.id;
-                } else {
-                    const inserted = await client.insertSize(size);
-                    sizeId = inserted.id;
-                    this.report.executionSummary.sizesInserted++;
-                }
-            } else if (typeof client.query === 'function') {
-                const existing = await client.query('SELECT id, size_label FROM public.make_product_sizes WHERE size_label = $1 LIMIT 1', [size.size_label]);
-                if (existing.rows && existing.rows.length > 0) {
-                    sizeId = existing.rows[0].id;
-                } else {
-                    const ins = await client.query(
-                        'INSERT INTO public.make_product_sizes (size_label, length, width, height, diameter, unit, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
-                        [size.size_label, size.length, size.width, size.height, size.diameter, size.unit, size.is_active]
-                    );
-                    sizeId = ins.rows[0].id;
-                    this.report.executionSummary.sizesInserted++;
-                    this.report.executionSummary.databaseWritesCommitted++;
-                }
-            }
-            sizeMap.set(size.size_label, sizeId);
-        }
-
-        // 3. Process Shared Specification
-        let sharedSpecId = null;
-        const sharedSpec = this.report.plannedInserts.specifications[0];
-        if (sharedSpec) {
-            if (typeof client.getSpecificationByName === 'function') {
-                const existing = await client.getSpecificationByName(sharedSpec.spec_name);
-                if (existing) {
-                    sharedSpecId = existing.id;
-                } else {
-                    const inserted = await client.insertSpecification(sharedSpec);
-                    sharedSpecId = inserted.id;
-                    this.report.executionSummary.specificationsInserted++;
-                }
-            } else if (typeof client.query === 'function') {
-                const existing = await client.query('SELECT id, spec_name FROM public.make_product_specifications WHERE spec_name = $1 LIMIT 1', [sharedSpec.spec_name]);
-                if (existing.rows && existing.rows.length > 0) {
-                    sharedSpecId = existing.rows[0].id;
-                } else {
-                    const ins = await client.query(
-                        'INSERT INTO public.make_product_specifications (spec_name, spec_code, spec_details, is_active) VALUES ($1, $2, $3, $4) RETURNING id',
-                        [sharedSpec.spec_name, sharedSpec.spec_code, sharedSpec.spec_details, sharedSpec.is_active]
-                    );
-                    sharedSpecId = ins.rows[0].id;
-                    this.report.executionSummary.specificationsInserted++;
-                    this.report.executionSummary.databaseWritesCommitted++;
-                }
-            }
-        }
-
-        // 4. Process Products with Strict Conflict Rules
-        for (const p of this.report.plannedInserts.products) {
-            const catId = categoryMap.get(p.category_name) || null;
-            const sizeId = sizeMap.get(p.size_label) || null;
-
-            let existingProduct = null;
-            if (typeof client.getProductByCode === 'function') {
-                existingProduct = await client.getProductByCode(p.product_code);
-            } else if (typeof client.query === 'function') {
-                const res = await client.query('SELECT * FROM public.make_products WHERE product_code = $1', [p.product_code]);
-                if (res.rows && res.rows.length > 0) {
-                    existingProduct = res.rows[0];
-                }
-            }
-
-            if (!existingProduct) {
-                // CASE 1: Brand new product code -> INSERT
-                const insertPayload = {
-                    product_code: p.product_code,
-                    product_name: p.product_name,
-                    description: p.description,
-                    category: p.category_name,
-                    category_id: catId,
-                    size_id: sizeId,
-                    cost_price: p.cost_price,
-                    sale_price: p.sale_price,
-                    is_active: p.is_active
-                };
-
-                let newProductId = null;
-                if (typeof client.insertProduct === 'function') {
-                    const inserted = await client.insertProduct(insertPayload);
-                    newProductId = inserted.id;
+        try {
+            // 1. Process Categories
+            const categoryMap = new Map();
+            for (const cat of this.report.plannedInserts.categories) {
+                let catId = null;
+                if (typeof client.getCategoryByName === 'function') {
+                    const existing = await client.getCategoryByName(cat.name);
+                    if (existing) {
+                        catId = existing.id;
+                    } else {
+                        const inserted = await client.insertCategory(cat);
+                        catId = inserted.id;
+                        this.report.executionSummary.categoriesInserted++;
+                    }
                 } else if (typeof client.query === 'function') {
-                    const ins = await client.query(`
-                        INSERT INTO public.make_products (
-                            product_code, product_name, description, category, category_id, size_id, cost_price, sale_price, is_active
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id
-                    `, [
-                        insertPayload.product_code, insertPayload.product_name, insertPayload.description,
-                        insertPayload.category, insertPayload.category_id, insertPayload.size_id,
-                        insertPayload.cost_price, insertPayload.sale_price, insertPayload.is_active
-                    ]);
-                    newProductId = ins.rows[0].id;
-                    this.report.executionSummary.databaseWritesCommitted++;
-                }
-
-                // Associate junction links
-                if (newProductId) {
-                    if (catId) {
-                        if (typeof client.linkProductCategory === 'function') {
-                            await client.linkProductCategory(newProductId, catId);
-                        } else if (typeof client.query === 'function') {
-                            await client.query('INSERT INTO public.make_product_category_links (product_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, catId]).catch(() => {});
-                        }
-                    }
-                    if (sizeId) {
-                        if (typeof client.linkProductSize === 'function') {
-                            await client.linkProductSize(newProductId, sizeId);
-                        } else if (typeof client.query === 'function') {
-                            await client.query('INSERT INTO public.make_product_size_links (product_id, size_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, sizeId]).catch(() => {});
-                        }
-                    }
-                    if (sharedSpecId) {
-                        if (typeof client.linkProductSpecification === 'function') {
-                            await client.linkProductSpecification(newProductId, sharedSpecId);
-                        } else if (typeof client.query === 'function') {
-                            await client.query('INSERT INTO public.make_product_specification_links (product_id, spec_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, sharedSpecId]).catch(() => {});
-                        }
-                    }
-                    // Product-owned specification row for direct join compatibility
-                    if (typeof client.insertProductOwnedSpec === 'function') {
-                        await client.insertProductOwnedSpec(newProductId, sharedSpec);
-                    } else if (typeof client.query === 'function' && sharedSpec) {
-                        await client.query(`
-                            INSERT INTO public.make_product_specifications (product_id, spec_name, spec_details, is_active)
-                            VALUES ($1, $2, $3, $4)
-                        `, [newProductId, sharedSpec.spec_name, sharedSpec.spec_details, true]).catch(() => {});
+                    const existing = await client.query('SELECT id, name FROM public.make_product_categories WHERE name = $1', [cat.name]);
+                    if (existing.rows && existing.rows.length > 0) {
+                        catId = existing.rows[0].id;
+                    } else {
+                        const ins = await client.query(
+                            'INSERT INTO public.make_product_categories (name, code, description, is_active) VALUES ($1, $2, $3, $4) RETURNING id',
+                            [cat.name, cat.code, cat.description, cat.is_active]
+                        );
+                        catId = ins.rows[0].id;
+                        this.report.executionSummary.categoriesInserted++;
+                        this.report.executionSummary.databaseWritesCommitted++;
                     }
                 }
+                categoryMap.set(cat.name, catId);
+            }
 
-                this.report.executionSummary.productsInserted++;
-            } else {
-                // CASE 2: Existing product code -> Compare and report
-                const conflicts = [];
-
-                // Rule: Existing product prices PRESERVED (never overwrite populated prices)
-                const existingHasCost = existingProduct.cost_price !== null && existingProduct.cost_price !== undefined;
-                const existingHasSale = existingProduct.sale_price !== null && existingProduct.sale_price !== undefined;
-
-                if (existingHasCost && p.cost_price !== null && Math.abs(Number(existingProduct.cost_price) - Number(p.cost_price)) > 0.009) {
-                    conflicts.push(`cost_price conflict: DB has ${existingProduct.cost_price}, incoming has ${p.cost_price}`);
+            // 2. Process Sizes
+            const sizeMap = new Map();
+            for (const size of this.report.plannedInserts.sizes) {
+                let sizeId = null;
+                if (typeof client.getSizeByLabel === 'function') {
+                    const existing = await client.getSizeByLabel(size.size_label);
+                    if (existing) {
+                        sizeId = existing.id;
+                    } else {
+                        const inserted = await client.insertSize(size);
+                        sizeId = inserted.id;
+                        this.report.executionSummary.sizesInserted++;
+                    }
+                } else if (typeof client.query === 'function') {
+                    let existing = null;
+                    if (this.matchSizesByDimensions && size.length !== null && size.width !== null && size.height !== null) {
+                        existing = await client.query(
+                            'SELECT id, size_label FROM public.make_product_sizes WHERE length = $1 AND width = $2 AND height = $3 LIMIT 1',
+                            [size.length, size.width, size.height]
+                        );
+                    }
+                    if (!existing || !existing.rows || existing.rows.length === 0) {
+                        existing = await client.query('SELECT id, size_label FROM public.make_product_sizes WHERE size_label = $1 LIMIT 1', [size.size_label]);
+                    }
+                    if (existing.rows && existing.rows.length > 0) {
+                        sizeId = existing.rows[0].id;
+                    } else {
+                        const ins = await client.query(
+                            'INSERT INTO public.make_product_sizes (size_label, length, width, height, diameter, unit, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
+                            [size.size_label, size.length, size.width, size.height, size.diameter, size.unit, size.is_active]
+                        );
+                        sizeId = ins.rows[0].id;
+                        this.report.executionSummary.sizesInserted++;
+                        this.report.executionSummary.databaseWritesCommitted++;
+                    }
                 }
-                if (existingHasSale && p.sale_price !== null && Math.abs(Number(existingProduct.sale_price) - Number(p.sale_price)) > 0.009) {
-                    conflicts.push(`sale_price conflict: DB has ${existingProduct.sale_price}, incoming has ${p.sale_price}`);
-                }
+                sizeMap.set(size.size_label, sizeId);
+            }
 
-                // Rule: Product name conflict
-                if (existingProduct.product_name && p.product_name && existingProduct.product_name.trim().toLowerCase() !== p.product_name.trim().toLowerCase()) {
-                    conflicts.push(`product_name conflict: DB has "${existingProduct.product_name}", incoming has "${p.product_name}"`);
-                }
-
-                if (conflicts.length > 0) {
-                    // Conflicting product data -> QUARANTINE for review
-                    this.report.quarantinedProducts.push({
-                        product_code: p.product_code,
-                        dbRecord: existingProduct,
-                        incomingRecord: p,
-                        conflicts
-                    });
-                    this.report.executionSummary.productsQuarantined++;
-                } else if (this.allowUpdates) {
-                    // Explicit updates enabled and no unresolvable conflicts
-                    this.report.executionSummary.productsUpdated++;
-                } else {
-                    // Default safe idempotent path: preserve existing, skip mutation
-                    this.report.executionSummary.productsSkipped++;
+            // 3. Process Shared Specification
+            let sharedSpecId = null;
+            const sharedSpec = this.report.plannedInserts.specifications[0];
+            if (sharedSpec) {
+                if (typeof client.getSpecificationByName === 'function') {
+                    const existing = await client.getSpecificationByName(sharedSpec.spec_name);
+                    if (existing) {
+                        sharedSpecId = existing.id;
+                    } else {
+                        const inserted = await client.insertSpecification(sharedSpec);
+                        sharedSpecId = inserted.id;
+                        this.report.executionSummary.specificationsInserted++;
+                    }
+                } else if (typeof client.query === 'function') {
+                    const existing = await client.query('SELECT id, spec_name FROM public.make_product_specifications WHERE spec_name = $1 LIMIT 1', [sharedSpec.spec_name]);
+                    if (existing.rows && existing.rows.length > 0) {
+                        sharedSpecId = existing.rows[0].id;
+                    } else {
+                        const ins = await client.query(
+                            'INSERT INTO public.make_product_specifications (spec_name, spec_code, spec_details, is_active) VALUES ($1, $2, $3, $4) RETURNING id',
+                            [sharedSpec.spec_name, sharedSpec.spec_code, sharedSpec.spec_details, sharedSpec.is_active]
+                        );
+                        sharedSpecId = ins.rows[0].id;
+                        this.report.executionSummary.specificationsInserted++;
+                        this.report.executionSummary.databaseWritesCommitted++;
+                    }
                 }
             }
-        }
 
-        this.report.status = 'COMPLETED';
+            // 4. Process Products with Strict Conflict Rules
+            for (const p of this.report.plannedInserts.products) {
+                const catId = categoryMap.get(p.category_name) || null;
+                const sizeId = sizeMap.get(p.size_label) || null;
+
+                let existingProduct = null;
+                if (typeof client.getProductByCode === 'function') {
+                    existingProduct = await client.getProductByCode(p.product_code);
+                } else if (typeof client.query === 'function') {
+                    const res = await client.query('SELECT * FROM public.make_products WHERE product_code = $1', [p.product_code]);
+                    if (res.rows && res.rows.length > 0) {
+                        existingProduct = res.rows[0];
+                    }
+                }
+
+                if (!existingProduct) {
+                    // CASE 1: Brand new product code -> INSERT
+                    const insertPayload = {
+                        product_code: p.product_code,
+                        product_name: p.product_name,
+                        description: p.description,
+                        category: p.category_name,
+                        category_id: catId,
+                        size_id: sizeId,
+                        cost_price: p.cost_price,
+                        sale_price: p.sale_price,
+                        is_active: p.is_active
+                    };
+
+                    let newProductId = null;
+                    if (typeof client.insertProduct === 'function') {
+                        const inserted = await client.insertProduct(insertPayload);
+                        newProductId = inserted.id;
+                    } else if (typeof client.query === 'function') {
+                        const ins = await client.query(`
+                            INSERT INTO public.make_products (
+                                product_code, product_name, description, category, category_id, size_id, cost_price, sale_price, is_active
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id
+                        `, [
+                            insertPayload.product_code, insertPayload.product_name, insertPayload.description,
+                            insertPayload.category, insertPayload.category_id, insertPayload.size_id,
+                            insertPayload.cost_price, insertPayload.sale_price, insertPayload.is_active
+                        ]);
+                        newProductId = ins.rows[0].id;
+                        this.report.executionSummary.databaseWritesCommitted++;
+                    }
+
+                    // Associate junction links
+                    if (newProductId) {
+                        if (catId) {
+                            if (typeof client.linkProductCategory === 'function') {
+                                await client.linkProductCategory(newProductId, catId);
+                            } else if (typeof client.query === 'function') {
+                                await client.query('INSERT INTO public.make_product_category_links (product_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, catId]).catch(() => {});
+                            }
+                        }
+                        if (sizeId) {
+                            if (typeof client.linkProductSize === 'function') {
+                                await client.linkProductSize(newProductId, sizeId);
+                            } else if (typeof client.query === 'function') {
+                                await client.query('INSERT INTO public.make_product_size_links (product_id, size_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, sizeId]).catch(() => {});
+                            }
+                        }
+                        if (sharedSpecId) {
+                            if (typeof client.linkProductSpecification === 'function') {
+                                await client.linkProductSpecification(newProductId, sharedSpecId);
+                            } else if (typeof client.query === 'function') {
+                                await client.query('INSERT INTO public.make_product_specification_links (product_id, spec_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, sharedSpecId]).catch(() => {});
+                            }
+                        }
+                        // Product-owned specification row for direct join compatibility (only if normalized mode is disabled)
+                        if (!this.normalizedSpecifications) {
+                            if (typeof client.insertProductOwnedSpec === 'function') {
+                                await client.insertProductOwnedSpec(newProductId, sharedSpec);
+                            } else if (typeof client.query === 'function' && sharedSpec) {
+                                await client.query(`
+                                    INSERT INTO public.make_product_specifications (product_id, spec_name, spec_details, is_active)
+                                    VALUES ($1, $2, $3, $4)
+                                `, [newProductId, sharedSpec.spec_name, sharedSpec.spec_details, true]).catch(() => {});
+                            }
+                        }
+                    }
+
+                    this.report.executionSummary.productsInserted++;
+                } else {
+                    // CASE 2: Existing product code -> Compare and report
+                    const conflicts = [];
+
+                    // Rule: Existing product prices PRESERVED (never overwrite populated prices)
+                    const existingHasCost = existingProduct.cost_price !== null && existingProduct.cost_price !== undefined;
+                    const existingHasSale = existingProduct.sale_price !== null && existingProduct.sale_price !== undefined;
+
+                    if (existingHasCost && p.cost_price !== null && Math.abs(Number(existingProduct.cost_price) - Number(p.cost_price)) > 0.009) {
+                        conflicts.push(`cost_price conflict: DB has ${existingProduct.cost_price}, incoming has ${p.cost_price}`);
+                    }
+                    if (existingHasSale && p.sale_price !== null && Math.abs(Number(existingProduct.sale_price) - Number(p.sale_price)) > 0.009) {
+                        conflicts.push(`sale_price conflict: DB has ${existingProduct.sale_price}, incoming has ${p.sale_price}`);
+                    }
+
+                    // Rule: Product name conflict
+                    if (existingProduct.product_name && p.product_name && existingProduct.product_name.trim().toLowerCase() !== p.product_name.trim().toLowerCase()) {
+                        conflicts.push(`product_name conflict: DB has "${existingProduct.product_name}", incoming has "${p.product_name}"`);
+                    }
+
+                    if (conflicts.length > 0) {
+                        // Conflicting product data -> QUARANTINE for review
+                        this.report.quarantinedProducts.push({
+                            product_code: p.product_code,
+                            dbRecord: existingProduct,
+                            incomingRecord: p,
+                            conflicts
+                        });
+                        this.report.executionSummary.productsQuarantined++;
+                    } else if (this.allowUpdates) {
+                        // Explicit updates enabled and no unresolvable conflicts
+                        this.report.executionSummary.productsUpdated++;
+                    } else {
+                        // Default safe idempotent path: preserve existing, skip mutation
+                        this.report.executionSummary.productsSkipped++;
+                    }
+                }
+            }
+
+            if (isPgClient) {
+                await client.query('COMMIT');
+            }
+            this.report.status = 'COMPLETED';
+        } catch (err) {
+            if (isPgClient) {
+                await client.query('ROLLBACK').catch(() => {});
+            }
+            this.report.status = 'FAILED';
+            throw err;
+        }
     }
 
     async execute() {

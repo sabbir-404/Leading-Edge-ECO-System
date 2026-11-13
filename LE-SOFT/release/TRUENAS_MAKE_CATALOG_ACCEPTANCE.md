@@ -21,7 +21,7 @@
 | **AC-04** | **Schema Readiness on TrueNAS** | All 7 required tables exist with primary keys, foreign keys, and matching columns | 🟢 **PASS** | `TRUENAS_SCHEMA_READINESS_AND_MIGRATION_DIFF.md` |
 | **AC-05** | **Zero Migration Policy** | No Supabase Cloud migrations (001–078) applied to TrueNAS; existing schema preserved | 🟢 **PASS** | `TRUENAS_SCHEMA_READINESS_AND_MIGRATION_DIFF.md` |
 | **AC-06** | **Product Code Non-Collision** | 0 of 72 catalog codes exist on TrueNAS; 8 existing test products preserved | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_PREVIEW.md` |
-| **AC-07** | **Category Integrity & ID Mapping** | Executive Desk Decision Prepared: Option A (map to ID 9, +301 inserts), Option B (hold 32 products, +172 inserts), Option C (create ID 22, +302 inserts). 5 Workstation categories match IDs 10, 13, 14, 16, 19. Existing categories preserved. | 🟡 **PREPARED (Decision Gate)** | `TRUENAS_MAKE_CATALOG_IMPORT_PREVIEW.md` |
+| **AC-07** | **Category Integrity & ID Mapping** | Executive Desk Decision Prepared: Option A (map to ID 9, +301 inserts), Option B (hold 32 products, +170 inserts, Final: 202), Option C (dynamically allocate Executive Desk via `RETURNING id`, +302 inserts, Final: 334). 5 Workstation categories match IDs 10, 13, 14, 16, 19. Existing categories preserved. | 🟡 **PREPARED (Decision Gate)** | `TRUENAS_MAKE_CATALOG_IMPORT_PREVIEW.md` |
 | **AC-08** | **Product 2331 Classification** | Category: 3 Person Workstation (ID 14), 3550×750×725mm, Sale: 14,670 BDT, Cost: NULL, quarantined | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` |
 | **AC-09** | **Unpriced Products (2200–2217)** | 18 products from 50-4772 with Cost: NULL, Sale: NULL, active for designer workflow | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` |
 | **AC-10** | **Technical Specification & Power Drain** | Technical steel frame specification (`Frame legs are made with 2" x 1/2" MS Box and Beams made with 2" x 1" MS Box`) preserved across all 72 items; Power Drain classified via Description on 2300–2317 | 🟢 **PASS** | `TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` |
@@ -69,8 +69,8 @@ Although Safety Gate 5.3 is cleared and the import pipeline (`TRUENAS_MAKE_CATAL
 - **Dimension Matching (6 Reused, 12 Missing):** 6 catalog dimensions match existing sizes and will be reused; 12 missing dimensions will be inserted (9 for Option B).
 - **Specification Architecture:** Reconciled to 1 shared specification insert (`Standard Frame`, `product_id = null`) linked via junction rows, as verified with `CatalogAttributeResolver.ts`.
 - **Executive Desk Architectural Decision:**
-  - **Option A:** Map `Executive Desk` (32 products) to existing ID `9` (`Executive Table`). Total inserts: **301 rows**.
-  - **Option B:** Import 40 Workstations only; hold 32 Executive Desk products. Total inserts: **172 rows**.
-  - **Option C:** Create dedicated category `Executive Desk` (assigned ID `22` via sequence `last_value = 21`). Total inserts: **302 rows**. Triggers and dynamic UI queries verified compatible.
+  - **Option A:** Map `Executive Desk` (32 products) to existing ID `9` (`Executive Table`). Total inserts: **301 rows** (Final: 333).
+  - **Option B:** Import 40 Workstations only; hold 32 Executive Desk products. Total inserts: **170 rows** (Final: 202; dual alternative: 210 inserts, 242 final rows).
+  - **Option C:** Create dedicated category `Executive Desk` (allocated dynamically via `RETURNING id`, projected ID `22` from sequence `last_value = 21`, never hardcoded; atomic transaction wrapped). Total inserts: **302 rows** (Final: 334). Triggers and dynamic UI queries verified compatible.
 - **Product 2331 Safeguards:** Retains `cost_price: null`, `sale_price: 14670`, and production hold in `make_orders`. Target database quarantine columns (`production_hold`, `hold_reason`, `admin_approval_status`, `custom_details`) and table `make_order_approvals` verified present.
 - **Zero Writes Confirmation:** Exactly 0 live catalog rows have been inserted; **zero production rows were modified during this audit**. The TrueNAS database remains 100% pristine.

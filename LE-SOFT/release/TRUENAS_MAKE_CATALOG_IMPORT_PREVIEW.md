@@ -105,17 +105,17 @@ The projected insert counts are reconciled below for all three release options. 
 
 ### 3.1 Insertion Projection Matrix by Release Option
 
-| Target Table | TrueNAS Baseline | Option A: Full Catalog<br>*(72 Prods, Exec Desk -> ID 9)* | Option B: Workstation Only<br>*(40 Prods, Exec Desk Held)* | Option C: Full Catalog<br>*(72 Prods, New Exec Desk ID 22)* | Idempotency & Relational Integrity Rules |
+| Target Table | TrueNAS Baseline | Option A: Full Catalog<br>*(72 Prods, Exec Desk -> ID 9)* | Option B: Workstation Only<br>*(40 Prods, Exec Desk Held)* | Option C: Full Catalog<br>*(72 Prods, Dynamic Exec Desk)* | Idempotency & Relational Integrity Rules |
 |---|:---:|:---:|:---:|:---:|---|
 | **`make_products`** | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | UNIQUE (`product_code`). `ON CONFLICT DO NOTHING`. Zero code collisions. |
-| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C allocates ID 22 via sequence `last_value = 21`. |
+| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, Dynamic ID)* | UNIQUE (`name`). Option C dynamically allocates category ID via `RETURNING id` (never hardcoded). |
 | **`make_product_sizes`** | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Reuses 6 existing dimensions; inserts 12 missing (9 for Option B). `product_id`/`spec_id` nullable. |
 | **`make_product_specifications`** | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`, `product_id = null`). *(+73 / +41 / +73 if Dual Design)* |
 | **`make_product_category_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
 | **`make_product_size_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
 | **`make_product_specification_links`**| 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
-| **TOTAL INSERTIONS (Normalized)** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
-| *(Dual Compatibility Design Total)* | 32 | *+373 (Final: 405)* | *+212 (Final: 244)* | *+374 (Final: 406)* | *(If 72/40 product-owned spec rows are also inserted)* |
+| **TOTAL INSERTIONS (Normalized)** | **32** | **+301** *(Final: 333)* | **+170** *(Final: 202)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
+| *(Dual Compatibility Design Total)* | 32 | *+373 (Final: 405)* | *+210 (Final: 242)* | *+374 (Final: 406)* | *(If 72/40 product-owned spec rows are also inserted)* |
 
 ### 3.2 Specification Architecture Reconciliation (1 Shared vs. 73 Dual)
 - **Application Requirement:** Inspection of `electron/ipc/handlers/make.ts` and `CatalogAttributeResolver.ts` demonstrates that LE-SOFT 1.9.2 queries both `make_product_specifications` (legacy FK `product_id`) and `make_product_specification_links` (normalized junction table), merging them and deduplicating by `spec_name`.
@@ -161,11 +161,11 @@ Source workbook category `Executive Desk` encompasses 32 items (1101–1108, 220
 | `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match |
 | `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match |
 
-#### Option C: Create Distinct Category `Executive Desk` (ID 22)
+#### Option C: Create Distinct Category `Executive Desk` (Dynamic Sequence Allocation)
 - Creates a dedicated category `Executive Desk` to strictly preserve original Excel taxonomy.
-- **Sequence Analysis:** Sequence `make_product_categories_id_seq` on TrueNAS is currently at `last_value = 21 (is_called = true)`. Inserting a new record will automatically allocate **ID 22** (NOT ID 20).
+- **Dynamic Sequence Allocation & Atomic Transaction:** At execution time, the importer inserts `Executive Desk` only if it does not already exist, capturing the dynamic ID via `RETURNING id` (expected ID 22 based on sequence `last_value = 21`, but never hardcoded). Category creation and product insertion are wrapped within the exact same atomic transaction (`BEGIN`/`COMMIT`/`ROLLBACK`); if any required step fails, everything rolls back. The production sequence is never manually reset or advanced.
 - **Constraints & Triggers:** Unique constraint `make_product_categories_name_key` allows `'Executive Desk'`. Database trigger `trg_sync_make_product_category` (`BEFORE INSERT OR UPDATE OF category_id`) automatically executes `fn_sync_make_product_category()` to set `NEW.category = 'Executive Desk'` on all 32 products.
-- **Desktop UI Compatibility:** Verified that `MakeProductCatalog.tsx` and `MakeCostingRequests.tsx` query categories dynamically via IPC `'make-get-global-attributes'` (`SELECT * FROM make_product_categories WHERE is_active = true ORDER BY name`). Category ID 22 (`Executive Desk`) will appear instantly in filter pills, catalog dropdowns, and costing forms without any frontend code changes.
+- **Desktop UI Compatibility:** Verified that `MakeProductCatalog.tsx` and `MakeCostingRequests.tsx` query categories dynamically via IPC `'make-get-global-attributes'` (`SELECT * FROM make_product_categories WHERE is_active = true ORDER BY name`). Category `Executive Desk` will appear instantly in filter pills, catalog dropdowns, and costing forms without any frontend code changes.
 
 ### 4.3 Technical Steel Specification vs. Power Drain Feature
 - **Exact Cell Text in Excel Specifications Column (All 72 Items):**
@@ -273,23 +273,23 @@ Safety Gate 5.3 mandates:
 ### 6.2 Executive Desk Architecture Decision Options
 - **Affected Products:** 32 products (1101–1108, 2201–2208, 2301–2308, 2319–2326).
 - **Option A (Alias to Existing ID 9):** Map `Executive Desk` to TrueNAS category ID `9` (`Executive Table`). Inserts 0 new categories.
-- **Option B (Workstation Isolation):** Import only the 40 workstation products (matching existing IDs 10, 13, 14, 16, 19). Hold the 32 executive products pending business taxonomy determination.
-- **Option C (Dedicated Category ID 22):** Create native category `Executive Desk` (assigned ID `22` via sequence `last_value = 21`). Preserves discrete taxonomy without altering existing records. Fully compatible with database triggers and UI attribute queries.
+- **Option B (Workstation Isolation):** Import only the 40 workstation products (matching existing IDs 10, 13, 14, 16, 19). Hold the 32 executive products pending business taxonomy determination. Total inserts: **170 rows** (Final: 202; dual alternative: 210 inserts, 242 final rows).
+- **Option C (Dedicated Category via Dynamic ID Allocation):** Create native category `Executive Desk` (assigned dynamically via `RETURNING id`, projected as ID `22` from sequence `last_value = 21`). Wrapped in an atomic transaction with rollback protection and zero hardcoded IDs. Preserves discrete taxonomy without altering existing records. Fully compatible with database triggers and UI attribute queries.
 - **Policy Enforcement:** Live import remains halted awaiting user selection between Option A, Option B, and Option C.
 
 ### 6.3 Authoritative Projected Insert Counts Matrix (Reconciled Baseline)
 - **Shared Dimensions:** In `make_product_sizes`, foreign keys `product_id` and `spec_id` are verified nullable. The 12 missing dimensions (or 9 for Option B) will be inserted as canonical records with NULL foreign keys without schema constraint violations. The 6 matched dimensions will be reused.
 - **Projected Table Inserts Comparison Table:**
-  | Target Table | Existing TrueNAS Baseline | Option A (72 Prods, Exec Desk -> ID 9) | Option B (40 Workstations Only) | Option C (72 Prods, New Exec Desk ID 22) | Nullable FKs / Relational Idempotency Rules |
+  | Target Table | Existing TrueNAS Baseline | Option A (72 Prods, Exec Desk -> ID 9) | Option B (40 Workstations Only) | Option C (72 Prods, Dynamic Exec Desk) | Nullable FKs / Relational Idempotency Rules |
   |---|:---:|:---:|:---:|:---:|---|
   | `make_products` | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | `product_code` UNIQUE key; FKs to `category_id`, `size_id`. |
-  | `make_product_categories` | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C sequence `last_value = 21` yields ID 22. |
+  | `make_product_categories` | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, Dynamic ID)* | UNIQUE (`name`). Option C dynamically allocates via sequence `RETURNING id`. |
   | `make_product_sizes` | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Reuses 6 existing dimensions; inserts missing. `product_id`/`spec_id` nullable. |
   | `make_product_category_links` | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
   | `make_product_size_links` | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
   | `make_product_specification_links` | 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
   | `make_product_specifications` | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`). *(+73/+41/+73 Dual)* |
-  | **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Sum of all 7 individual table insertions equals total.** |
+  | **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+170** *(Final: 202)* | **+302** *(Final: 334)* | **Sum of all 7 individual table insertions equals total.** |
 
 ### 6.4 Pre-Import Halt Maintained & Zero Writes Confirmation
 In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the import. Exactly **0 of 72 catalog products** have been written to TrueNAS. **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.

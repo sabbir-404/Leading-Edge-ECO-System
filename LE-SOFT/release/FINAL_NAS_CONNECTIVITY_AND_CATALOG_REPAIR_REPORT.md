@@ -124,16 +124,17 @@ Following authorization and credential resolution, an interactive SSH session to
 
 Authoritative read-only queries established the TrueNAS baseline across all 7 target tables (32 total rows). Insertion counts are reconciled below for all three release options:
 
-| Target Table | Existing TrueNAS Baseline | Option A (72 Prods, Exec Desk -> ID 9) | Option B (40 Workstations Only) | Option C (72 Prods, New Exec Desk ID 22) | Idempotency & Relational Integrity Rules |
+| Target Table | Existing TrueNAS Baseline | Option A (72 Prods, Exec Desk -> ID 9) | Option B (40 Workstations Only) | Option C (72 Prods, Dynamic Exec Desk) | Idempotency & Relational Integrity Rules |
 |---|:---:|:---:|:---:|:---:|---|
 | **`make_products`** | 8 | **+72** *(Final: 80)* | **+40** *(Final: 48)* | **+72** *(Final: 80)* | `product_code` UNIQUE constraint; FKs to `category_id`, `size_id` verified. Zero code collisions. |
-| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, ID 22)* | UNIQUE (`name`). Option C sequence `last_value = 21` yields ID 22. Existing categories preserved. |
+| **`make_product_categories`** | 8 | **+0** *(Final: 8)* | **+0** *(Final: 8)* | **+1** *(Final: 9, Dynamic ID)* | UNIQUE (`name`). Option C sequence `RETURNING id` dynamically captures ID (never hardcoded). |
 | **`make_product_sizes`** | 8 | **+12** *(Final: 20)* | **+9** *(Final: 17)* | **+12** *(Final: 20)* | Exact count is 8 (earlier 5 was `.limit(5)` log artifact). Reuses 6 matching; inserts missing. |
 | **`make_product_category_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | Junction table with UNIQUE `(product_id, category_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
 | **`make_product_size_links`** | 4 | **+72** *(Final: 76)* | **+40** *(Final: 44)* | **+72** *(Final: 76)* | Junction table with UNIQUE `(product_id, size_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
 | **`make_product_specification_links`** | 0 | **+72** *(Final: 72)* | **+40** *(Final: 40)* | **+72** *(Final: 72)* | Junction table with UNIQUE `(product_id, spec_id)`. Idempotent via `ON CONFLICT DO NOTHING`. |
 | **`make_product_specifications`** | 0 | **+1** *(Final: 1)* | **+1** *(Final: 1)* | **+1** *(Final: 1)* | Normalized Design: 1 shared row (`Standard Frame`). *(+73 / +41 / +73 if Dual Design)* |
-| **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+172** *(Final: 204)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
+| **TOTAL RELATIONAL INSERTS** | **32** | **+301** *(Final: 333)* | **+170** *(Final: 202)* | **+302** *(Final: 334)* | **Exact sum of all 7 individual table insertions equals total.** |
+| *(Dual Compatibility Design Total)* | 32 | *+373 (Final: 405)* | *+210 (Final: 242)* | *+374 (Final: 406)* | *(If 72/40 product-owned spec rows are also inserted)* |
 
 ### 5.5 Pre-Import Status & Clearance Verdict
 **Safety Gate 5.3 is officially CLEARED and PASSED.**
