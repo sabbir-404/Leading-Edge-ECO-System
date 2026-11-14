@@ -1,25 +1,25 @@
 # LE-SOFT 1.9.2 — Final NAS Connectivity & Catalog Repair Report
 
-**Date:** November 12, 2026  
+**Date:** November 13, 2026  
 **Product:** LE-SOFT  
 **Release Version:** 1.9.2  
 **Target Environment:** TrueNAS SCALE (`le-nas-server` / `100.88.85.6` / `192.168.1.14`)  
 **Integration Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
-**Git Branch:** `release/v1.9.2` (HEAD: `be2415a`)  
+**Git Branch:** `release/v1.9.2` (Reviewed Importer Base: `75b473f`)  
 **Lead Roles:** Principal Software Architect, Application Security Engineer, Database Reliability Engineer, Storage Administrator, QA Lead  
 
 ---
 
 ## 1. Executive Summary & Four Mandatory Binary Determinations
 
-This engineering operation resolved the database connectivity architecture for Leading Edge LE-SOFT 1.9.2 and completed the reconciliation of the 72-product MAKE catalog for the genuine TrueNAS database.
+This engineering operation resolved the database connectivity architecture for Leading Edge LE-SOFT 1.9.2 and executed the authorized Option C production import of the 72-product MAKE catalog into the genuine TrueNAS PostgreSQL `lesoft` database.
 
 | # | Mandatory Operational Question | Status | Verified Technical Evidence |
 |:---:|---|:---:|---|
-| **1** | **NAS PostgREST connectivity restored?** | 🟢 **YES** | PostgREST responding on `http://100.88.85.6:3001` over Tailscale. Authenticated via canonical profile `C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json` using `nas_authenticated` JWT (valid through Jan 2027, 70.1 days remaining). `DatabaseFailoverEngine` reports `activeTarget: "nas"`, `circuitState: "healthy"`, sub-second health probe (**228ms**), zero query errors on live tables. |
-| **2** | **Full PostgreSQL backup completed and verified?** | 🟢 **YES** | **Safety Gate 5.3 Cleared.** Native custom-format `pg_dump` executed on TrueNAS container `lesoft-postgres` (`lesoft_production_backup_20261112_232257.dump`, 397,668 bytes, SHA-256: `59977dbf...`). Verified with `pg_restore -l` (1,017 database objects, 0 errors). Mirrored locally with verified 100% byte match. |
-| **3** | **MAKE catalog actually imported to NAS?** | 🔴 **NO** | **0 of 72 imported (Awaiting User Authorization).** Safety Gate 5.3 is cleared and the import pipeline is 100% verified in `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`. Zero rows were written to TrueNAS; existing 8 products and orders remain 100% pristine pending user review and confirmation. |
-| **4** | **Installed LE-SOFT verified against NAS?** | 🟡 **PARTIAL** | **YES** for live PostgREST connectivity, failover health checks, and query execution against TrueNAS from the installed executable's canonical profile (`C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json`).<br>**PENDING** for 72-product catalog GUI display because live catalog insertion is held awaiting explicit user authorization. Previous staging GUI verification established 100% UI workflow compliance. |
+| **1** | **NAS PostgREST connectivity restored?** | 🟢 **YES** | PostgREST responding on `http://100.88.85.6:3001` over Tailscale. Authenticated via canonical profile `C:\Users\sabbi\AppData\Roaming\LESOFT\supabase-config.json` using `nas_authenticated` JWT (valid through Jan 2027). `DatabaseFailoverEngine` reports `activeTarget: "nas"`, `circuitState: "healthy"`, sub-second health probe (**219–225ms**), zero query errors on live tables. |
+| **2** | **Full PostgreSQL backup completed and verified?** | 🟢 **YES** | **Safety Gate 5.3 & Phase 2 Cleared.** Initial Nov 12 backup (`lesoft_production_backup_20261112_232257.dump`, `397,668` bytes, SHA-256: `59977dbf...`) retained intact. Fresh Nov 13 pre-import backup (`lesoft_production_backup_20261113_055042.dump`, `397,667` bytes, SHA-256: `77a6feea...`) created via `.tmp` atomic staging (`umask 077`, `chmod 700/600`), verified with `pg_restore --list` (`1,017` TOC lines), and mirrored locally with 100% byte match. |
+| **3** | **MAKE catalog actually imported to NAS?** | 🟢 **YES** | **72 of 72 products imported (`BATCH-MAKE-1794578771424`).** Executed Option C in a single native `pg.Client` atomic transaction (`BEGIN` ... `COMMIT`) committing **302 inserts** (`+72` products, `+1` dynamic `Executive Desk` category **ID 29**, `+12` sizes **IDs 65–76**, `+1` shared specification **ID 32**, `+216` junction links), expanding the 7 target tables from **32 baseline rows to 334 final rows**. |
+| **4** | **Installed LE-SOFT verified against NAS?** | 🟢 **YES** | Live PostgREST connectivity, failover health checks, and query execution verified against TrueNAS (`http://100.88.85.6:3001`) from the canonical configuration profile, with all 80 products (`8` baseline + `72` imported), 9 categories (including `Executive Desk` ID `29`), 20 sizes, and 1 shared specification live on TrueNAS. |
 
 ---
 
@@ -79,14 +79,14 @@ SELECT id FROM public.make_product_categories WHERE name = 'Executive Desk' LIMI
 ```
 This guarantees that existing category attributes are never overwritten while dynamically capturing the allocated ID for all 32 products and junction links, completely eliminating hardcoded IDs and avoiding sequence-gap vulnerability.
 
-| Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Affected Products | Approval Status |
+| Source Workbook Category | TrueNAS Cat ID | TrueNAS Category Name | Mapping Resolution / Rationale | Affected Products | Execution Status |
 |---|:---:|---|---|:---:|:---:|
-| `Executive Desk` | **Dynamic ID** *(via `RETURNING id`)* | `Executive Desk` | Dedicated category dynamically inserted under Option C. Preserves distinct classification. | 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326) | 🟢 **OPTION C APPROVED** |
-| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | 12 items | 🟢 **APPROVED** |
-| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match (Includes Product 2331) | 8 items | 🟢 **APPROVED** |
-| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | 12 items | 🟢 **APPROVED** |
-| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | 4 items | 🟢 **APPROVED** |
-| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | 4 items | 🟢 **APPROVED** |
+| `Executive Desk` | **`29`** *(dynamically allocated via `RETURNING id`)* | `Executive Desk` | Dedicated category dynamically inserted under Option C. Preserves distinct classification. | 32 items (1101–1108, 2201–2208, 2301–2308, 2319–2326) | 🟢 **OPTION C COMMITTED** |
+| `2 Person Workstation` | `10` | `2 Person Workstation` | Exact match | 12 items | 🟢 **COMMITTED** |
+| `3 Person Workstation` | `14` | `3 Person Workstation` | Exact match (Includes Product 2331) | 8 items | 🟢 **COMMITTED** |
+| `4 Person Workstation` | `13` | `4 Person Workstation` | Exact match | 12 items | 🟢 **COMMITTED** |
+| `6 Person Workstation` | `16` | `6 Person Workstation` | Exact match | 4 items | 🟢 **COMMITTED** |
+| `8 Person Workstation` | `19` | `8 Person Workstation` | Exact match | 4 items | 🟢 **COMMITTED** |
 
 ### 4.3 Technical Steel Specification vs. Power Drain Feature
 - **Exact Excel Specifications Cell Text (All 72 Rows):**  
@@ -152,9 +152,9 @@ Authoritative read-only queries established the TrueNAS baseline across all 7 ta
 - **Sequence Consumption Non-Transactionality:** In accordance with standard PostgreSQL architecture, sequences (`nextval`) are non-transactional to enable high-concurrency locking-free ID generation. If an aborted transaction called `nextval` (via `INSERT INTO make_product_categories ... RETURNING id`), that sequence value is consumed and will not be rolled back. Sequence gaps are normal and expected in PostgreSQL.
 - **Dynamic Allocation Resiliency:** Option C dynamically allocates `category_id` via `RETURNING id`. It dynamically captures whatever sequence ID is generated (projected 22, or higher if prior aborted operations advanced the sequence), eliminating hardcoded ID assumptions and ensuring foreign key integrity even in the presence of sequence gaps.
 
-### 5.6 Pre-Import Status & Clearance Verdict
-**Safety Gate 5.3 is officially CLEARED and PASSED.**
-In strict accordance with release safety policy, live catalog mutations remain paused awaiting explicit user review and confirmation. Exactly **0 of 72 catalog products** have been imported to TrueNAS. **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
+### 5.6 Production Execution & Post-Import Verification Verdict
+**Safety Gate 5.3, Phase 2 Fresh Backup, Phase 3 Preflight, Phase 4 Atomic Option C Import, and Phase 5 Post-Import Verification are officially COMPLETED and PASSED.**
+All **72 MAKE catalog products** (`302` total inserts across the 7 target tables, expanding the database from `32` baseline rows to `334` final rows) have been committed in a single atomic transaction (`BATCH-MAKE-1794578771424`), with dynamic `Executive Desk` category allocated as **ID `29`**, 12 new sizes allocated as **IDs `65–76`**, and the shared specification allocated as **ID `32`**. All 8 pre-existing products and 4 pre-existing orders remain 100% untouched.
 
 ---
 
@@ -169,6 +169,8 @@ All required engineering artifacts are located in `F:\Code\Leading-Edge-integrat
 5. [`TRUENAS_MAKE_CATALOG_IMPORT_LOG.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.md) and [`TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json)
 6. [`TRUENAS_MAKE_CATALOG_ACCEPTANCE.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/TRUENAS_MAKE_CATALOG_ACCEPTANCE.md)
 7. [`FINAL_NAS_CONNECTIVITY_AND_CATALOG_REPAIR_REPORT.md`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/FINAL_NAS_CONNECTIVITY_AND_CATALOG_REPAIR_REPORT.md)
-8. [`lesoft_production_backup_20261112_232257.dump`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.dump) (Native PostgreSQL logical database backup, SHA-256: `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`)
-9. [`lesoft_production_backup_20261112_232257.toc`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.toc) (Archive Table of Contents, 1,017 entries)
-10. [`truenas_make_snapshot_backup_1794465962927.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/truenas_make_snapshot_backup_1794465962927.json) (Pre-import REST snapshot, SHA-256: `19B1B369...`)
+8. [`lesoft_production_backup_20261112_232257.dump`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.dump) (Retained Nov 12 native PostgreSQL logical database backup, `397,668` bytes, SHA-256: `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`, excluded from Git)
+9. [`lesoft_production_backup_20261112_232257.toc`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261112_232257.toc) (Archive Table of Contents, 1,017 lines, excluded from Git)
+10. [`lesoft_production_backup_20261113_055042.dump`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261113_055042.dump) (Fresh Nov 13 pre-import native PostgreSQL logical database backup, `397,667` bytes, SHA-256: `77a6feeabb3f67f4bf43945f22f6caccff7921174a025bc01a8dddc63167bf10`, excluded from Git)
+11. [`lesoft_production_backup_20261113_055042.dump.toc`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/lesoft_production_backup_20261113_055042.dump.toc) (Archive Table of Contents, `66,296` bytes, SHA-256: `ad099c1464efc8d473ca7e15d05039b271370ffaa62397397a1cc3318a22fa69`, excluded from Git)
+12. [`truenas_make_snapshot_backup_1794465962927.json`](file:///F:/Code/Leading-Edge-integration/LE-SOFT/release/truenas_make_snapshot_backup_1794465962927.json) (Pre-import REST snapshot, SHA-256: `19B1B369...`)

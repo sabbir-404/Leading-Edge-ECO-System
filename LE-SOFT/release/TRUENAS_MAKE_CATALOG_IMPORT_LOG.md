@@ -1,57 +1,41 @@
 # LE-SOFT 1.9.2 — TrueNAS MAKE Catalog Import Execution & Audit Log
 
-**Date:** November 12, 2026  
-**Target Environment:** TrueNAS PostgreSQL (`100.88.85.6:3001` via PostgREST)  
+**Date:** November 13, 2026  
+**Target Environment:** TrueNAS PostgreSQL (`100.88.85.6:5432` via SSH Loopback Bridge / `100.88.85.6:3001` via PostgREST)  
 **Source Excel Workbooks:**
 - `50-4773.xlsx` (SHA-256: `A0DD57982B4AF06D19F0E9C170B5325012DAD5D211BB70497F65433D6380BD95`)
 - `50-4773 & 72.xlsx` (SHA-256: `B08C9D40E3FA6DD8C4D739816BF1D7861CABC1396C6F768AD13F661249EC08F3`)  
 **Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
-**Structured JSON Artifact:** `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json`  
-**Execution Status:** 🟢 **SAFETY GATE 5.3 CLEARED — LIVE IMPORT READY (Awaiting User Authorization)**
+**Structured JSON Artifact:** `release/TRUENAS_MAKE_CATALOG_IMPORT_LOG.json` (`BATCH-MAKE-1794578771424`)  
+**Execution Status:** 🟢 **COMPLETED & VERIFIED — OPTION C ATOMIC IMPORT (302 INSERTS COMMITTED -> 334 FINAL ROWS)**
 
 ---
 
-## 1. Safety Gate 5.3 Compliance & Pre-Import Backup Verification
+## 1. Safety Gate 5.3 Compliance & Pre-Import Backups Verification
 
 Safety Gate 5.3 strictly mandates:
 > *"Take a full database backup of the target database BEFORE writing any catalog rows to the TrueNAS database. Document the backup filename and SHA-256. Verify the backup with pg_restore -l (or appropriate restore verification for plain SQL dump) before proceeding. If a backup cannot be taken (e.g. lack of credentials or permissions on NAS), STOP and report this as a blocker. Do not proceed to import without a verified pre-import backup."*
 
-### 1.1 Native PostgreSQL Production Logical Backup Executed
-On November 12, 2026 at 23:23:02 +06:00 (17:23:02 UTC), an interactive administrative session to TrueNAS (`100.88.85.6`) was established. A full native PostgreSQL logical database backup in custom-format was executed inside the authoritative container `lesoft-postgres`:
+### 1.1 Retained Initial & Fresh Pre-Import Production Backups Executed
+1. **Retained Initial Pre-Audit Backup (Nov 12, 2026):**
+   - **Host Backup File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump` (`397,668` bytes, `chmod 600`)
+   - **SHA-256 (TrueNAS & Local Mirror):** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` (verified unchanged before and after import)
+2. **Fresh Immediate Pre-Import Backup (Nov 13, 2026 — Phase 2):**
+   - **Host Backup File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261113_055042.dump` (`397,667` bytes, `chmod 600`)
+   - **Staging & Execution:** Written to `.tmp` with `umask 077` and directory `chmod 700` via `docker exec -i lesoft-postgres pg_dump -U admin -d lesoft -F c -b -v`, verified exit code `0` and nonzero size, then atomically renamed to `.dump`.
+   - **SHA-256 (TrueNAS & Local Mirror):** `77a6feeabb3f67f4bf43945f22f6caccff7921174a025bc01a8dddc63167bf10` (100% byte-for-byte match)
+   - **TOC Verification (`pg_restore --list`):** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261113_055042.dump.toc` (`66,296` bytes, `1,017` lines / `1,013` numbered TOC entries, SHA-256: `ad099c1464efc8d473ca7e15d05039b271370ffaa62397397a1cc3318a22fa69`).
+   - **Git Ignore Verification:** Both `.dump` and `.toc` files are excluded from Git tracking via `.gitignore:25:release/*`.
 
-- **Host Backup File:** `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
-- **File Size:** `397,668 bytes` (~388.3 KiB)
-- **Format:** Custom PostgreSQL Archive with Blobs (`-F c -b -v`)
-- **Database Superuser:** `admin` (Container DB: `lesoft`, Version: `PostgreSQL 16.15`)
-- **Execution Command:** `docker exec -i lesoft-postgres pg_dump -U admin -d lesoft -F c -b -v`
-- **`pg_dump` Exit Status:** `0` (Success, no errors)
-
-### 1.2 Archive Integrity Verification (`pg_restore --list`)
-- **Verification Command:** `docker exec -i lesoft-postgres pg_restore --list < /home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.dump`
-- **`pg_restore --list` Exit Status:** `0` (Success)
-- **Verified TOC Entries:** **1,017 archive Table-of-Contents entries** (Distinguished from individual database entities: covers schemas, table definitions, table data segments, sequences, triggers, foreign keys, and RLS policies) cataloged and saved to `/home/truenas_admin/backups/lesoft/lesoft_production_backup_20261112_232257.toc`.
-
-### 1.3 Cryptographic Hash, Local Transfer & Security Validation
-- **TrueNAS Authoritative SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e`
-- **Local Mirror:** Downloaded to `F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.dump`
-- **Local SHA-256:** `59977dbf282c83ce0c45bf8c9dd5f285165da70da69d98b29a4f338135286f9e` (100% byte-for-byte match)
-- **Local TOC Mirror:** `F:\Code\Leading-Edge-integration\LE-SOFT\release\lesoft_production_backup_20261112_232257.toc` (66,296 bytes)
-- **Supplementary REST Snapshot:** `release/truenas_make_snapshot_backup_1794465962927.json` (20 tables, 99 rows, SHA-256: `19B1B369...`)
-- **Security Audit:** Dump is untracked in Git (`git ls-files` empty), ignored via `.gitignore:25:release/*`, not committed in commit `a53c192`, not bundled in `LESOFT-Setup-1.9.2.exe`, stored under `chmod 700 / 600` on host, outside web roots. Zero credentials exposed.
-- **Safety Gate 5.3 Verdict:** 🟢 **OFFICIALLY CLEARED & SATISFIED**
-
-### 1.4 Pre-Import Mutation Pause & Architectural Options
-In strict accordance with release safety directives, live catalog insertion remains halted until the user reviews this backup evidence and authorizes committing the import:
-- Exactly **0 of 72 catalog products** have been written to TrueNAS.
-- **Zero production rows were modified during this audit**. The database retains its 8 existing test products in pristine condition.
-- **Authoritative Baseline Verified (32 rows across 7 tables):** `make_products` (8), `make_product_categories` (8), `make_product_sizes` (8), `make_product_specifications` (0), `make_product_category_links` (4), `make_product_size_links` (4), `make_product_specification_links` (0).
-- **Size Discrepancy Resolved:** Authoritative physical count in `make_product_sizes` is **8 rows** (IDs 23, 24, 25, 26, 27, 28, 29, 44), not 5. The earlier report of 5 was caused by `.limit(5)` in a diagnostic script.
-- **Dimension Matching:** 6 of 18 catalog dimensions match existing rows (reused); 12 dimensions are missing (to insert). Existing non-catalog IDs 26 and 44 (height 750 mm) are preserved untouched.
-- **Specification Architecture Reconciled:** 1 shared specification row (`Standard Frame`, `product_id = null`) linked via junction rows in `make_product_specification_links` is fully supported by `CatalogAttributeResolver.ts`. (Dual compatibility alternative: +73 specs).
-- **Executive Desk Architecture Options:**
-  - **Option A:** Map 32 Executive Desk products to pre-existing Category ID `9` (`Executive Table`). Total inserts: **301 rows** (Final: 333).
-  - **Option B:** Import 40 Workstations only; hold the 32 Executive Desk products. Total inserts: **170 rows** (Final: 202; dual alternative: 210 inserts, 242 final rows).
-  - **Option C:** Create dedicated Category `Executive Desk` (dynamically allocated via `RETURNING id`, projected ID 22 from sequence `last_value = 21`, never hardcoded). Wrapped in an atomic transaction with rollback safety. Total inserts: **302 rows** (Final: 334). Fully verified compatible with database triggers and UI dynamic category queries.
+### 1.2 Phase 4 Atomic Execution Summary (Option C — Full 72-Product Import)
+Following Phase 3 preflight verification (confirming all 32 baseline rows and 0 code collisions), Option C was executed programmatically via `MakeCatalogImporter` over an authenticated SSH loopback bridge using a single native `pg.Client` connection (`BEGIN` ... `COMMIT`):
+- **Batch ID:** `BATCH-MAKE-1794578771424` (`2026-11-13T14:06:11.424Z` -> `2026-11-13T14:06:58.290Z`, duration `46.87s`)
+- **Products Inserted:** **+72** (`make_products`: `8` baseline -> `80` final)
+- **Categories Inserted:** **+1** (`make_product_categories`: `8` baseline -> `9` final; `Executive Desk` dynamically allocated as **ID `29`** via `INSERT ... ON CONFLICT (name) DO NOTHING RETURNING id`)
+- **Sizes Inserted:** **+12** (`make_product_sizes`: `8` baseline -> `20` final; 6 existing dimensions `IDs 23, 24, 25, 27, 28, 29` reused, 12 new dimensions allocated as **IDs `65–76`**)
+- **Specifications Inserted:** **+1** (`make_product_specifications`: `0` baseline -> `1` final; shared specification allocated as **ID `32`**, `SPEC-MS-BOX-TUBE`)
+- **Junction Links Inserted:** **+216** (`+72` `make_product_category_links` -> `76` final; `+72` `make_product_size_links` -> `76` final; `+72` `make_product_specification_links` -> `72` final)
+- **Total Database Inserts Committed:** **302** (`32` baseline rows + `302` inserts = **334 final rows**)
 
 ---
 
@@ -60,14 +44,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | Code | Product Title | Source Category | TrueNAS Cat ID & Name | Dimensions (mm) | Cost (BDT) | Sale (BDT) | Power Drain | Status & Rules |
 |:---:|---|---|---|:---:|:---:|:---:|:---:|---|
 | **1100** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 6,250 | 8,780 | NO | Standard Priced |
-| **1101** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | 5,700 | 8,000 | NO | Standard Priced |
-| **1102** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | 5,600 | 7,890 | NO | Standard Priced |
-| **1103** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | 6,150 | 8,670 | NO | Standard Priced |
-| **1104** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | 6,000 | 8,450 | NO | Standard Priced |
-| **1105** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | 6,250 | 8,780 | NO | Standard Priced |
-| **1106** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | 6,100 | 8,560 | NO | Standard Priced |
-| **1107** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | 6,550 | 9,230 | NO | Standard Priced |
-| **1108** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | 6,400 | 9,000 | NO | Standard Priced |
+| **1101** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1150 × 750 × 725 | 5,700 | 8,000 | NO | Standard Priced |
+| **1102** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1150 × 550 × 725 | 5,600 | 7,890 | NO | Standard Priced |
+| **1103** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1450 × 750 × 725 | 6,150 | 8,670 | NO | Standard Priced |
+| **1104** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1450 × 550 × 725 | 6,000 | 8,450 | NO | Standard Priced |
+| **1105** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1550 × 750 × 725 | 6,250 | 8,780 | NO | Standard Priced |
+| **1106** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1550 × 550 × 725 | 6,100 | 8,560 | NO | Standard Priced |
+| **1107** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1750 × 750 × 725 | 6,550 | 9,230 | NO | Standard Priced |
+| **1108** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1750 × 550 × 725 | 6,400 | 9,000 | NO | Standard Priced |
 | **1109** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 10,400 | 14,560 | NO | Standard Priced |
 | **1110** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 9,600 | 13,450 | NO | Standard Priced |
 | **1111** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 9,350 | 13,120 | NO | Standard Priced |
@@ -78,14 +62,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | **1116** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 17,300 | 24,230 | NO | Standard Priced |
 | **1117** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 16,900 | 23,780 | NO | Standard Priced |
 | **2200** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2201** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2202** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2203** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2204** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2205** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2206** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2207** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
-| **2208** | Table Frame 50-4772 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2201** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1150 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2202** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1150 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2203** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1450 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2204** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1450 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2205** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1550 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2206** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1550 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2207** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
+| **2208** | Table Frame 50-4772 | Executive Desk | ID 29 (Executive Desk) | 1750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2209** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2210** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2211** | Table Frame 50-4772 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
@@ -96,14 +80,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | **2216** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2217** | Table Frame 50-4772 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | **NULL** | **NULL** | NO | 🟡 **UNPRICED** (Designer Pricing Required) |
 | **2300** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
-| **2301** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | 5,700 | 8,000 | 🟢 **YES** | Standard Priced |
-| **2302** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | 5,600 | 7,890 | 🟢 **YES** | Standard Priced |
-| **2303** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | 6,150 | 8,670 | 🟢 **YES** | Standard Priced |
-| **2304** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | 6,000 | 8,450 | 🟢 **YES** | Standard Priced |
-| **2305** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
-| **2306** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | 6,100 | 8,560 | 🟢 **YES** | Standard Priced |
-| **2307** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | 6,550 | 9,230 | 🟢 **YES** | Standard Priced |
-| **2308** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | 6,400 | 9,000 | 🟢 **YES** | Standard Priced |
+| **2301** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1150 × 750 × 725 | 5,700 | 8,000 | 🟢 **YES** | Standard Priced |
+| **2302** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1150 × 550 × 725 | 5,600 | 7,890 | 🟢 **YES** | Standard Priced |
+| **2303** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1450 × 750 × 725 | 6,150 | 8,670 | 🟢 **YES** | Standard Priced |
+| **2304** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1450 × 550 × 725 | 6,000 | 8,450 | 🟢 **YES** | Standard Priced |
+| **2305** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1550 × 750 × 725 | 6,250 | 8,780 | 🟢 **YES** | Standard Priced |
+| **2306** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1550 × 550 × 725 | 6,100 | 8,560 | 🟢 **YES** | Standard Priced |
+| **2307** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1750 × 750 × 725 | 6,550 | 9,230 | 🟢 **YES** | Standard Priced |
+| **2308** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1750 × 550 × 725 | 6,400 | 9,000 | 🟢 **YES** | Standard Priced |
 | **2309** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 10,400 | 14,560 | 🟢 **YES** | Standard Priced |
 | **2310** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 9,600 | 13,450 | 🟢 **YES** | Standard Priced |
 | **2311** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 9,350 | 13,120 | 🟢 **YES** | Standard Priced |
@@ -114,14 +98,14 @@ In strict accordance with release safety directives, live catalog insertion rema
 | **2316** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 750 × 725 | 17,300 | 24,230 | 🟢 **YES** | Standard Priced |
 | **2317** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 4750 × 550 × 725 | 16,900 | 23,780 | 🟢 **YES** | Standard Priced |
 | **2318** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 1150 × 1150 × 725 | 5,300 | 7,450 | NO | Standard Priced |
-| **2319** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 750 × 725 | 4,800 | 6,780 | NO | Standard Priced |
-| **2320** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1150 × 550 × 725 | 4,650 | 6,560 | NO | Standard Priced |
-| **2321** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 750 × 725 | 4,900 | 6,890 | NO | Standard Priced |
-| **2322** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1450 × 550 × 725 | 4,800 | 6,780 | NO | Standard Priced |
-| **2323** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 750 × 725 | 5,000 | 7,000 | NO | Standard Priced |
-| **2324** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1550 × 550 × 725 | 4,900 | 6,890 | NO | Standard Priced |
-| **2325** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 750 × 725 | 5,100 | 7,230 | NO | Standard Priced |
-| **2326** | Table Frame 50-4773 | Executive Desk | Dynamic ID (Executive Desk) | 1750 × 550 × 725 | 5,000 | 7,000 | NO | Standard Priced |
+| **2319** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1150 × 750 × 725 | 4,800 | 6,780 | NO | Standard Priced |
+| **2320** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1150 × 550 × 725 | 4,650 | 6,560 | NO | Standard Priced |
+| **2321** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1450 × 750 × 725 | 4,900 | 6,890 | NO | Standard Priced |
+| **2322** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1450 × 550 × 725 | 4,800 | 6,780 | NO | Standard Priced |
+| **2323** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1550 × 750 × 725 | 5,000 | 7,000 | NO | Standard Priced |
+| **2324** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1550 × 550 × 725 | 4,900 | 6,890 | NO | Standard Priced |
+| **2325** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1750 × 750 × 725 | 5,100 | 7,230 | NO | Standard Priced |
+| **2326** | Table Frame 50-4773 | Executive Desk | ID 29 (Executive Desk) | 1750 × 550 × 725 | 5,000 | 7,000 | NO | Standard Priced |
 | **2327** | Table Frame 50-4773 | 4 Person Workstation | ID 13 (4 Person Workstation) | 2350 × 1150 × 725 | 8,400 | 11,780 | NO | Standard Priced |
 | **2328** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 750 × 725 | 7,700 | 10,780 | NO | Standard Priced |
 | **2329** | Table Frame 50-4773 | 2 Person Workstation | ID 10 (2 Person Workstation) | 2350 × 550 × 725 | 7,400 | 10,450 | NO | Standard Priced |
@@ -174,5 +158,11 @@ Power Drain is a functional design feature specified in the source Excel `Descri
 - **Enforcement Logic:** `MakeOrderService.ts` strictly prevents order approval when Product 2331 is present unless an authorized cost snapshot (> 0) is supplied. Cost remains **SQL NULL** in `make_products`. Raw cost `104,850` is stored solely in audit metadata as an unverified original source cost anomaly; no inferred cost (such as 10,485) is applied.
 - **Transaction Atomicity & Sequence Non-Transactionality:** In PostgreSQL, relational table inserts (`make_products`, `make_product_categories`, `make_product_sizes`, junction links) are fully transactional; executing `ROLLBACK` undoes 100% of row mutations across all tables. PostgreSQL sequences (`nextval`) are non-transactional and consume sequence numbers permanently even if a transaction aborts. Option C's dynamic `RETURNING id` mechanism captures whatever ID is allocated, eliminating hardcoded ID assumptions and ensuring foreign key integrity even across sequence gaps.
 
-### 4.3 Production Write Authorization Status
-Safety Gate 5.3 is cleared and verified. Zero production rows were modified during this audit. The catalog manifest is 100% audited and awaiting user authorization to proceed with Option A, Option B, or Option C.
+### 4.3 Phase 5 Post-Import Verification Results (All 10 Invariants Passed)
+Following atomic `COMMIT` of Option C (`BATCH-MAKE-1794578771424`), fresh read-only PostgreSQL verification queries against `lesoft-postgres` confirmed:
+1. **Final Table Counts (`334` total rows):** `make_products` = `80`, `make_product_categories` = `9`, `make_product_sizes` = `20`, `make_product_specifications` = `1`, `make_product_category_links` = `76`, `make_product_size_links` = `76`, `make_product_specification_links` = `72`.
+2. **All 72 Product Codes Present Once:** `count = 72`, `count(DISTINCT product_code) = 72`, `0` duplicates across the entire table.
+3. **Dynamic `Executive Desk` Category (`ID 29`):** Created with `id = 29, name = 'Executive Desk', code = 'ED', is_active = true`; all `32` `Executive Desk` products reference `category_id = 29` in both `make_products` and `make_product_category_links`, and `0` `Executive Desk` products reference `category_id = 9`.
+4. **40 Workstation Products Mapped:** `ID 10` (`12` products), `ID 13` (`12` products), `ID 14` (`8` products), `ID 16` (`4` products), `ID 19` (`4` products).
+5. **Dimensions & Specifications Linked:** All `72` products have valid `size_id` and `72` matching rows in `make_product_size_links`, and all `72` products link to shared specification `ID 32` (`SPEC-MS-BOX-TUBE`) in `make_product_specification_links`.
+6. **Pricing Governance & Baseline Preservation:** Products `2200–2217` (`18` items) have `cost_price IS NULL AND sale_price IS NULL`; Product `2331` (`id = 109`) has `cost_price IS NULL`, `sale_price = 14670.00`, `category_id = 14`, `size_id = 72`, and `0` orders created for it; all `8` pre-existing products and `4` pre-existing `make_orders` remain untouched; `0` orphan or duplicate junction links exist.
