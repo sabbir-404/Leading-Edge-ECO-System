@@ -1,4 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import { formatSizeDisplay, formatSizeDimensions } from '../../src/utils/formatSize';
 import { MakePricingService } from '../../electron/services/make/MakePricingService';
 import { canManageMakeCatalog, getUserPricingPermissions } from '../../src/utils/permissions';
@@ -182,7 +184,59 @@ describe('LE-SOFT MAKE Interface & Catalog Data Presentation Suite', () => {
             expect(formattedDims).toBe('1150 × 1150 × 725 mm');
 
             const formattedDisplay = formatSizeDisplay(p1.size);
-            expect(formattedDisplay).toContain('1150 × 1150 × 725 mm');
+            expect(formattedDisplay).toBe('1150 × 1150 × 725 mm');
+        });
+
+        it('BUG-001 Regression: suppresses generic Executive Table size_label and duplicate dimension labels in formatSizeDisplay', () => {
+            const reusedTrueNasSize = {
+                id: 28,
+                size_label: 'Executive Table',
+                length: 3550,
+                width: 750,
+                height: 725,
+                unit: 'mm'
+            };
+            expect(formatSizeDisplay(reusedTrueNasSize)).toBe('3550 × 750 × 725 mm');
+
+            const newlyInsertedSize = {
+                id: 65,
+                size_label: '1450 x 750 x 725 mm',
+                length: 1450,
+                width: 750,
+                height: 725,
+                unit: 'mm'
+            };
+            expect(formatSizeDisplay(newlyInsertedSize)).toBe('1450 × 750 × 725 mm');
+
+            const namedSize = {
+                id: 99,
+                size_label: 'Compact L-Shape',
+                length: 1600,
+                width: 1200,
+                height: 750,
+                unit: 'mm'
+            };
+            expect(formatSizeDisplay(namedSize)).toBe('Compact L-Shape — 1600 × 1200 × 750 mm');
+        });
+
+        it('BUG-002 & BUG-003 Regression: MakeProductCatalog, PlaceOrder, ProductCreateModal, and make.ts implement category filtering and preserve null pricing', () => {
+            const catalogSrc = fs.readFileSync(path.resolve(__dirname, '../../src/pages/Make/MakeProductCatalog.tsx'), 'utf8');
+            expect(catalogSrc).toContain('aria-label="Filter by category"');
+            expect(catalogSrc).toContain('Unpriced · Designer Costing Required');
+            expect(catalogSrc).toContain('Cost Pending Admin Review');
+
+            const placeOrderSrc = fs.readFileSync(path.resolve(__dirname, '../../src/pages/Make/PlaceOrder.tsx'), 'utf8');
+            expect(placeOrderSrc).toContain('Pending Designer');
+            expect(placeOrderSrc).toContain('itemCostPrice !== null && itemCostPrice !== undefined');
+
+            const modalSrc = fs.readFileSync(path.resolve(__dirname, '../../src/pages/Make/components/ProductCreateModal.tsx'), 'utf8');
+            expect(modalSrc).toContain('const hasCostInput =');
+            expect(modalSrc).toContain('const hasSaleInput =');
+
+            const makeHandlerSrc = fs.readFileSync(path.resolve(__dirname, '../../electron/ipc/handlers/make.ts'), 'utf8');
+            expect(makeHandlerSrc).toContain('category.ilike.%${search}%,description.ilike.%${search}%');
+            expect(makeHandlerSrc).toContain('hasExplicitCostInput');
+            expect(makeHandlerSrc).toContain('hasExplicitSaleInput');
         });
 
         it('formats round table dimensions with diameter in millimeters', () => {

@@ -30,13 +30,32 @@ export function formatSizeDimensions(sz?: SizeDimensionsInput | null): string {
   return `${parts.join(' × ')} ${unit}`;
 }
 
+const GENERIC_SIZE_LABELS = new Set([
+  'executive table',
+  'executive desk',
+  'standard size',
+  'standard dimensions',
+  'standard',
+  'default',
+]);
+
+function isRedundantOrGenericSizeLabel(label: string, dims: string): boolean {
+  const norm = (s: string) => s.toLowerCase().replace(/[×x*]/g, 'x').replace(/\s+/g, '');
+  if (norm(label) === norm(dims)) return true;
+  if (GENERIC_SIZE_LABELS.has(label.toLowerCase().trim())) return true;
+  return false;
+}
+
 export function formatSizeDisplay(sz?: SizeDimensionsInput | null): string {
   if (!sz) return '';
   const dims = formatSizeDimensions(sz);
   const label = (sz.size_label || '').trim();
 
   if (label && dims) {
+    if (isRedundantOrGenericSizeLabel(label, dims)) {
+      return dims;
+    }
     return `${label} — ${dims}`;
   }
-  return label || dims || 'Standard Size';
+  return dims || label || 'Standard Size';
 }

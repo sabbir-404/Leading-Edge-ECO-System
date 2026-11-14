@@ -453,22 +453,24 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
       return;
     }
 
-    const costVal = formData.cost_price !== undefined && formData.cost_price !== null && formData.cost_price !== ''
+    const hasCostInput = formData.cost_price !== undefined && formData.cost_price !== null && String(formData.cost_price).trim() !== '';
+    const hasSaleInput = formData.sale_price !== undefined && formData.sale_price !== null && String(formData.sale_price).trim() !== '';
+    const costVal = hasCostInput
       ? parseFloat(String(formData.cost_price))
-      : 0;
-    const saleVal = formData.sale_price !== undefined && formData.sale_price !== null && formData.sale_price !== ''
+      : null;
+    const saleVal = hasSaleInput
       ? parseFloat(String(formData.sale_price))
-      : 0;
+      : null;
     const maxDiscVal = formData.max_discount_value !== undefined && formData.max_discount_value !== null && formData.max_discount_value !== ''
       ? parseFloat(String(formData.max_discount_value))
       : 0;
     const maxDiscType: 'percent' | 'amount' = formData.max_discount_type === 'amount' ? 'amount' : 'percent';
 
-    if (isNaN(costVal) || costVal < 0) {
+    if (costVal !== null && (isNaN(costVal) || costVal < 0)) {
       setErrorMessage('Cost price cannot be negative.');
       return;
     }
-    if (isNaN(saleVal) || saleVal < 0) {
+    if (saleVal !== null && (isNaN(saleVal) || saleVal < 0)) {
       setErrorMessage('Sale price cannot be negative.');
       return;
     }
@@ -480,8 +482,8 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
       setErrorMessage('Maximum discount percentage cannot exceed 100%.');
       return;
     }
-    if (maxDiscType === 'amount' && maxDiscVal > saleVal) {
-      setErrorMessage(`Fixed maximum discount (৳${maxDiscVal.toLocaleString()}) cannot exceed the sale price (৳${saleVal.toLocaleString()}).`);
+    if (maxDiscType === 'amount' && maxDiscVal > (saleVal ?? 0)) {
+      setErrorMessage(`Fixed maximum discount (৳${maxDiscVal.toLocaleString()}) cannot exceed the sale price (৳${(saleVal ?? 0).toLocaleString()}).`);
       return;
     }
 
@@ -508,7 +510,7 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
         category_id: primaryCatId,
         category: primaryCat ? primaryCat.name : (formData.category || null),
         category_ids: selectedCategoryIds.map(Number),
-        cost_price: pricingPerms.canEditCostPrice ? costVal : (formData.id ? undefined : 0),
+        cost_price: pricingPerms.canEditCostPrice ? costVal : (formData.id ? undefined : null),
         sale_price: saleVal,
         max_discount_type: maxDiscType,
         max_discount_value: maxDiscVal,

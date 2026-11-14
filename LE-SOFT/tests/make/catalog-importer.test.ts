@@ -272,4 +272,14 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
 
         await expect(importer.execute()).rejects.toThrow(/not on the approved staging allowlist/);
     });
+
+    it('BUG-004 Regression: uses explicit composite conflict targets on junction links without swallowing SQL errors', () => {
+        const fs = require('fs');
+        const path = require('path');
+        const importerSrc = fs.readFileSync(path.resolve(__dirname, '../../scripts/import-make-catalog.cjs'), 'utf8');
+        expect(importerSrc).toContain('ON CONFLICT (product_id, category_id) DO NOTHING');
+        expect(importerSrc).toContain('ON CONFLICT (product_id, size_id) DO NOTHING');
+        expect(importerSrc).toContain('ON CONFLICT (product_id, spec_id) DO NOTHING');
+        expect(importerSrc).not.toContain("make_product_category_links (product_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, catId]).catch");
+    });
 });

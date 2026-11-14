@@ -2219,7 +2219,7 @@ export function registerMakeHandlers(): void {
                 .order('created_at', { ascending: false });
 
             if (activeOnly) q = q.eq('is_active', true);
-            if (search) q = q.or(`product_name.ilike.%${search}%,product_code.ilike.%${search}%`);
+            if (search) q = q.or(`product_name.ilike.%${search}%,product_code.ilike.%${search}%,category.ilike.%${search}%,description.ilike.%${search}%`);
 
             const res = await q;
 
@@ -2230,7 +2230,7 @@ export function registerMakeHandlers(): void {
                     .select('*, specifications:make_product_specifications(*), sizes:make_product_sizes!make_product_sizes_product_id_fkey(*), colors:make_product_colors(*)')
                     .order('created_at', { ascending: false });
                 if (activeOnly) q2 = q2.eq('is_active', true);
-                if (search) q2 = q2.or(`product_name.ilike.%${search}%,product_code.ilike.%${search}%`);
+                if (search) q2 = q2.or(`product_name.ilike.%${search}%,product_code.ilike.%${search}%,category.ilike.%${search}%,description.ilike.%${search}%`);
                 const fallbackRes = await q2;
                 // Ensure products have empty images array for consistent shape
                 if (fallbackRes.data) {
@@ -2343,7 +2343,16 @@ export function registerMakeHandlers(): void {
                 p.size_id = p.size.id;
             }
             if (p.size) {
-                p.size_label = p.size.size_label || p.size.label || (p.size.length && p.size.width ? `${p.size.length}x${p.size.width}${p.size.height ? `x${p.size.height}` : ''} ${p.size.unit || 'mm'}` : null);
+                const numericDims = p.size.length && p.size.width
+                    ? `${p.size.length} × ${p.size.width}${p.size.height ? ` × ${p.size.height}` : ''} ${p.size.unit || 'mm'}`
+                    : (p.size.diameter ? `${p.size.height ? `${p.size.height} × ` : ''}Ø${p.size.diameter} ${p.size.unit || 'mm'}` : null);
+                const rawLabel = String(p.size.size_label || p.size.label || '').trim();
+                const isGenericOrRedundant = !rawLabel
+                    || ['executive table', 'executive desk', 'standard size', 'standard dimensions', 'standard', 'default'].includes(rawLabel.toLowerCase())
+                    || (numericDims && rawLabel.toLowerCase().replace(/[×x*]/g, 'x').replace(/\s+/g, '') === numericDims.toLowerCase().replace(/[×x*]/g, 'x').replace(/\s+/g, ''));
+                p.size_label = (numericDims && isGenericOrRedundant)
+                    ? numericDims
+                    : (rawLabel && numericDims ? `${rawLabel} — ${numericDims}` : (rawLabel || numericDims || null));
             }
         }
 
@@ -2399,16 +2408,20 @@ export function registerMakeHandlers(): void {
         const isUpdate = Boolean(product.id);
         const canEditCost = canEditCostPriceSession(session);
         const canEditSale = canEditSalePriceSession(session);
-        // Cost price permissions enforcement: if unauthorized to edit cost, preserve or zero
-        let costPriceToWrite: number | undefined = validPricing.costPrice;
+        const hasExplicitCostInput = product.cost_price !== undefined && product.cost_price !== null && String(product.cost_price).trim() !== '';
+        const hasExplicitSaleInput = product.sale_price !== undefined && product.sale_price !== null && String(product.sale_price).trim() !== '';
+        // Cost price permissions enforcement: if unauthorized to edit cost, preserve on update or null on create
+        let costPriceToWrite: number | null | undefined = hasExplicitCostInput ? validPricing.costPrice : null;
         if (!canEditCost) {
             if (isUpdate) {
                 costPriceToWrite = undefined;
             } else {
-                costPriceToWrite = 0;
+                costPriceToWrite = null;
             }
         }
-        const salePriceToWrite: number | undefined = canEditSale ? validPricing.salePrice : (isUpdate ? undefined : 0);
+        const salePriceToWrite: number | null | undefined = canEditSale
+            ? (hasExplicitSaleInput ? validPricing.salePrice : null)
+            : (isUpdate ? undefined : null);
 
         // Extract multi-category IDs
         const categoriesProvided = Array.isArray((product as any).category_ids) || Array.isArray((product as any).categoryIds) ||

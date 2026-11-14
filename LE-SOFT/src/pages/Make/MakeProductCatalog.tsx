@@ -59,6 +59,8 @@ interface Product {
   product_name: string;
   category_id?: number | null;
   category?: string | null;
+  category_ids?: number[];
+  categories?: { id: number; name: string }[];
   description?: string;
   main_image?: string;
   blueprint_url?: string | null;
@@ -117,6 +119,7 @@ const MakeProductCatalog: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [search, setSearch] = useState(initialDraft.search || '');
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
 
   // Active section tab inside selected product view
@@ -829,132 +832,218 @@ const MakeProductCatalog: React.FC = () => {
           
           {/* Left Panel: Products List */}
           <div className="make-catalog-list-panel">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem' }}>
-              <h3 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Package size={17} color="#3b82f6" /> Products ({products.length})
-              </h3>
-            </div>
-
-            <div style={{ position: 'relative', marginBottom: '1rem' }}>
-              <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-secondary)', pointerEvents: 'none' }} />
-              <input 
-                type="text" 
-                placeholder="Search products..." 
-                value={search} 
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setSearch(val);
-                  saveProductCatalogDraft({ search: val });
-                }}
-                style={{ width: '100%', padding: '8px 10px 8px 32px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '8px', fontSize: '0.85rem', color: 'var(--text-primary)', boxSizing: 'border-box', outline: 'none' }}
-              />
-            </div>
-
-            <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '4px' }}>
-              {catalogError && products.length === 0 ? (
-                <div role="alert" style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem', display: 'grid', justifyItems: 'center', gap: '0.75rem' }}>
-                  <span>Catalog data could not be loaded.</span>
-                  <span style={{ fontSize: '0.78rem', overflowWrap: 'anywhere' }}>{catalogError}</span>
-                  <button type="button" onClick={() => void fetchCatalog()} disabled={loading}>{loading ? 'Retrying…' : 'Retry catalog load'}</button>
-                </div>
-              ) : loading && products.length === 0 ? (
-                <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>Loading catalog...</div>
-              ) : products.length === 0 ? (
-                <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem', fontSize: '0.85rem' }}>No products found</div>
-              ) : (
-                products.map((p) => {
-                  const isSelected = selectedProduct?.id === p.id;
-                  const purchasedCount = p.purchased_count || 0;
-                  return (
-                    <div 
-                      key={p.id}
-                      onClick={() => setSelectedProduct(p)}
-                      style={{ 
-                        padding: '10px 12px', borderRadius: '10px', cursor: 'pointer', transition: 'all 0.15s',
-                        background: isSelected ? 'rgba(59,130,246,0.1)' : 'var(--bg-secondary)',
-                        border: `1px solid ${isSelected ? '#3b82f6' : 'var(--border-color)'}`
-                      }}>
-                      <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-                        {p.main_image && !imageErrors[p.id!] ? (() => {
-                          const resolved = resolveImageSrc(p.main_image);
-                          const resolvedType = resolved.startsWith('app-media://nas/') ? 'nas_storage' : resolved.startsWith('app-media://local/') ? 'local_file' : resolved.startsWith('data:') ? 'data_url' : resolved.startsWith('http') ? 'remote_http' : 'other';
-                          const startTime = performance.now();
-                          return (
-                            <button
-                              type="button"
-                              className="make-catalog-image-preview-trigger"
-                              aria-label={`View full-size image of ${p.product_name}`}
-                              title="View full-size image"
-                              onClick={event => {
-                                event.stopPropagation();
-                                setImagePreview({ src: resolved, title: `${p.product_name}${p.product_code ? ` · ${p.product_code}` : ''}` });
-                              }}
-                            >
-                            <img
-                              src={resolved} 
-                              alt={p.product_name} 
-                              data-diagnostic-product-id={p.id}
-                              data-diagnostic-field-name="main_image"
-                              data-diagnostic-field-type={typeof p.main_image}
-                              data-diagnostic-value-exists="true"
-                              data-diagnostic-resolved-type={resolvedType}
-                              onLoad={(e) => {
-                                const img = e.currentTarget;
-                                const duration = Math.round(performance.now() - startTime);
-                                const mime = p.main_image?.toLowerCase().endsWith('.png') ? 'image/png' : p.main_image?.toLowerCase().endsWith('.jpg') || p.main_image?.toLowerCase().endsWith('.jpeg') ? 'image/jpeg' : 'image/webp';
-                                console.log(`[SAFE_IMAGE_DIAGNOSTIC] Product #${p.id} | Field: main_image (${typeof p.main_image}) | ValueExists: true | ResolvedType: ${resolvedType} | Status: 200 | MIME: ${mime} | Dimensions: ${img.naturalWidth}x${img.naturalHeight} | LoadDuration: ${duration}ms`);
-                              }}
-                              onError={e => { 
-                                const duration = Math.round(performance.now() - startTime);
-                                console.warn(`[SAFE_IMAGE_DIAGNOSTIC] Product #${p.id} | Field: main_image (${typeof p.main_image}) | ValueExists: true | ResolvedType: ${resolvedType} | Status: ERROR | Duration: ${duration}ms`);
-                                setImageErrors(prev => ({ ...prev, [p.id!]: true })); 
-                                handleImageLoadError(e, p.main_image); 
-                              }} 
-                              style={{ width: '42px', height: '42px', borderRadius: '6px', objectFit: 'cover', border: '1px solid var(--border-color)' }} 
-                            />
-                            </button>
-                          );
-                        })() : (
-                          <div 
-                            data-diagnostic-product-id={p.id}
-                            data-diagnostic-field-name="main_image"
-                            data-diagnostic-value-exists={!!p.main_image}
-                            data-diagnostic-status="fallback"
-                            style={{ width: '42px', height: '42px', borderRadius: '6px', background: 'rgba(59,130,246,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#3b82f6', fontWeight: 800, fontSize: '0.9rem' }}>
-                            {p.product_code?.slice(0, 2) || 'PR'}
-                          </div>
-                        )}
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#3b82f6', letterSpacing: '0.04em' }}>{p.product_code}</span>
-                            {purchasedCount > 0 ? (
-                              <span style={{ fontSize: '0.68rem', fontWeight: 700, background: 'rgba(16,185,129,0.15)', color: '#059669', padding: '1px 6px', borderRadius: '4px' }}>
-                                🛒 {purchasedCount} sold
-                              </span>
-                            ) : (
-                              <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>0 sold</span>
-                            )}
-                          </div>
-                          <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: '2px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.product_name}</span>
-                            {(p.size_label || (p.sizes?.[0] ? formatSizeDisplay(p.sizes[0]) : null)) && (
-                              <span style={{ flexShrink: 0, fontSize: '0.68rem', fontWeight: 700, color: '#10b981', background: 'rgba(16,185,129,0.12)', padding: '1px 5px', borderRadius: '4px' }}>
-                                {p.size_label || (p.sizes?.[0] ? formatSizeDisplay(p.sizes[0]) : '')}
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ display: 'flex', gap: '8px', fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                            <span>📋 {p.specifications?.length || 0} specs</span>
-                            <span>📏 {p.size_label || (p.sizes?.[0] ? formatSizeDisplay(p.sizes[0]) : `${p.sizes?.length || 0} sizes`)}</span>
-                            <span>🎨 {p.colors?.length || 0} colors</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
+            {(() => {
+              const categoryCounts = new Map<string, { label: string; count: number }>();
+              for (const cat of globalAttributes.categories || []) {
+                if (cat?.name) {
+                  categoryCounts.set(cat.name, { label: cat.name, count: 0 });
+                }
+              }
+              for (const p of products) {
+                const catNames = new Set<string>();
+                if (p.category) catNames.add(p.category);
+                if (Array.isArray(p.categories)) {
+                  for (const c of p.categories) {
+                    if (c?.name) catNames.add(c.name);
+                  }
+                }
+                for (const name of catNames) {
+                  const existing = categoryCounts.get(name);
+                  if (existing) {
+                    existing.count += 1;
+                  } else {
+                    categoryCounts.set(name, { label: name, count: 1 });
+                  }
+                }
+              }
+              const categoryOptions = Array.from(categoryCounts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+              const filteredProducts = selectedCategoryFilter === 'all'
+                ? products
+                : products.filter(p =>
+                    p.category === selectedCategoryFilter ||
+                    (Array.isArray(p.categories) && p.categories.some(c => c?.name === selectedCategoryFilter))
                   );
-                })
-              )}
-            </div>
+
+              return (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
+                    <h3 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <Package size={17} color="#3b82f6" /> Products ({filteredProducts.length}{selectedCategoryFilter !== 'all' ? ` / ${products.length}` : ''})
+                    </h3>
+                  </div>
+
+                  <div style={{ position: 'relative', marginBottom: '0.5rem' }}>
+                    <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-secondary)', pointerEvents: 'none' }} />
+                    <input 
+                      type="text" 
+                      placeholder="Search by code, name, category or description..." 
+                      value={search} 
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSearch(val);
+                        saveProductCatalogDraft({ search: val });
+                      }}
+                      style={{ width: '100%', padding: '8px 10px 8px 32px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '8px', fontSize: '0.85rem', color: 'var(--text-primary)', boxSizing: 'border-box', outline: 'none' }}
+                    />
+                  </div>
+
+                  <div style={{ marginBottom: '0.85rem' }}>
+                    <select
+                      aria-label="Filter by category"
+                      value={selectedCategoryFilter}
+                      onChange={(e) => {
+                        const nextCat = e.target.value;
+                        setSelectedCategoryFilter(nextCat);
+                        const nextList = nextCat === 'all'
+                          ? products
+                          : products.filter(p =>
+                              p.category === nextCat ||
+                              (Array.isArray(p.categories) && p.categories.some(c => c?.name === nextCat))
+                            );
+                        if (nextList.length > 0 && (!selectedProduct || !nextList.some(p => p.id === selectedProduct.id))) {
+                          setSelectedProduct(nextList[0]);
+                        }
+                      }}
+                      style={{ width: '100%', padding: '7px 10px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '8px', fontSize: '0.82rem', color: 'var(--text-primary)', boxSizing: 'border-box', outline: 'none' }}
+                    >
+                      <option value="all">All Categories ({products.length})</option>
+                      {categoryOptions.map(([catName, info]) => (
+                        <option key={catName} value={catName}>
+                          {info.label} ({info.count})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '4px' }}>
+                    {catalogError && filteredProducts.length === 0 ? (
+                      <div role="alert" style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem', display: 'grid', justifyItems: 'center', gap: '0.75rem' }}>
+                        <span>Catalog data could not be loaded.</span>
+                        <span style={{ fontSize: '0.78rem', overflowWrap: 'anywhere' }}>{catalogError}</span>
+                        <button type="button" onClick={() => void fetchCatalog()} disabled={loading}>{loading ? 'Retrying…' : 'Retry catalog load'}</button>
+                      </div>
+                    ) : loading && filteredProducts.length === 0 ? (
+                      <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem' }}>Loading catalog...</div>
+                    ) : filteredProducts.length === 0 ? (
+                      <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '2rem', fontSize: '0.85rem' }}>No products found</div>
+                    ) : (
+                      filteredProducts.map((p) => {
+                        const isSelected = selectedProduct?.id === p.id;
+                        const purchasedCount = p.purchased_count || 0;
+                        const sizeDisplay = p.size ? formatSizeDisplay(p.size) : (p.sizes?.[0] ? formatSizeDisplay(p.sizes[0]) : (p.size_label || ''));
+                        const categoryLabel = p.category || p.categories?.[0]?.name || '';
+                        const isUnpriced = (p.sale_price === null || p.sale_price === undefined) && (p.cost_price === null || p.cost_price === undefined);
+                        const isCostPendingReview = (p.sale_price !== null && p.sale_price !== undefined) && (p.cost_price === null || p.cost_price === undefined) && pricingPerms.canViewCostPrice;
+                        return (
+                          <div 
+                            key={p.id}
+                            onClick={() => setSelectedProduct(p)}
+                            style={{ 
+                              padding: '10px 12px', borderRadius: '10px', cursor: 'pointer', transition: 'all 0.15s',
+                              background: isSelected ? 'rgba(59,130,246,0.1)' : 'var(--bg-secondary)',
+                              border: `1px solid ${isSelected ? '#3b82f6' : 'var(--border-color)'}`
+                            }}>
+                            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                              {p.main_image && !imageErrors[p.id!] ? (() => {
+                                const resolved = resolveImageSrc(p.main_image);
+                                const resolvedType = resolved.startsWith('app-media://nas/') ? 'nas_storage' : resolved.startsWith('app-media://local/') ? 'local_file' : resolved.startsWith('data:') ? 'data_url' : resolved.startsWith('http') ? 'remote_http' : 'other';
+                                const startTime = performance.now();
+                                return (
+                                  <button
+                                    type="button"
+                                    className="make-catalog-image-preview-trigger"
+                                    aria-label={`View full-size image of ${p.product_name}`}
+                                    title="View full-size image"
+                                    onClick={event => {
+                                      event.stopPropagation();
+                                      setImagePreview({ src: resolved, title: `${p.product_name}${p.product_code ? ` · ${p.product_code}` : ''}` });
+                                    }}
+                                  >
+                                  <img
+                                    src={resolved} 
+                                    alt={p.product_name} 
+                                    data-diagnostic-product-id={p.id}
+                                    data-diagnostic-field-name="main_image"
+                                    data-diagnostic-field-type={typeof p.main_image}
+                                    data-diagnostic-value-exists="true"
+                                    data-diagnostic-resolved-type={resolvedType}
+                                    onLoad={(e) => {
+                                      const img = e.currentTarget;
+                                      const duration = Math.round(performance.now() - startTime);
+                                      const mime = p.main_image?.toLowerCase().endsWith('.png') ? 'image/png' : p.main_image?.toLowerCase().endsWith('.jpg') || p.main_image?.toLowerCase().endsWith('.jpeg') ? 'image/jpeg' : 'image/webp';
+                                      console.log(`[SAFE_IMAGE_DIAGNOSTIC] Product #${p.id} | Field: main_image (${typeof p.main_image}) | ValueExists: true | ResolvedType: ${resolvedType} | Status: 200 | MIME: ${mime} | Dimensions: ${img.naturalWidth}x${img.naturalHeight} | LoadDuration: ${duration}ms`);
+                                    }}
+                                    onError={e => { 
+                                      const duration = Math.round(performance.now() - startTime);
+                                      console.warn(`[SAFE_IMAGE_DIAGNOSTIC] Product #${p.id} | Field: main_image (${typeof p.main_image}) | ValueExists: true | ResolvedType: ${resolvedType} | Status: ERROR | Duration: ${duration}ms`);
+                                      setImageErrors(prev => ({ ...prev, [p.id!]: true })); 
+                                      handleImageLoadError(e, p.main_image); 
+                                    }} 
+                                    style={{ width: '42px', height: '42px', borderRadius: '6px', objectFit: 'cover', border: '1px solid var(--border-color)' }} 
+                                  />
+                                  </button>
+                                );
+                              })() : (
+                                <div 
+                                  data-diagnostic-product-id={p.id}
+                                  data-diagnostic-field-name="main_image"
+                                  data-diagnostic-value-exists={!!p.main_image}
+                                  data-diagnostic-status="fallback"
+                                  style={{ width: '42px', height: '42px', borderRadius: '6px', background: 'rgba(59,130,246,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#3b82f6', fontWeight: 800, fontSize: '0.9rem' }}>
+                                  {p.product_code?.slice(0, 2) || 'PR'}
+                                </div>
+                              )}
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                                    <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#3b82f6', letterSpacing: '0.04em' }}>{p.product_code}</span>
+                                    {categoryLabel && (
+                                      <span style={{ fontSize: '0.65rem', fontWeight: 600, background: 'rgba(139,92,246,0.12)', color: '#8b5cf6', padding: '1px 5px', borderRadius: '4px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '130px' }}>
+                                        {categoryLabel}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {purchasedCount > 0 ? (
+                                    <span style={{ fontSize: '0.68rem', fontWeight: 700, background: 'rgba(16,185,129,0.15)', color: '#059669', padding: '1px 6px', borderRadius: '4px' }}>
+                                      🛒 {purchasedCount} sold
+                                    </span>
+                                  ) : (
+                                    <span style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>0 sold</span>
+                                  )}
+                                </div>
+                                <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: '2px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.product_name}</span>
+                                  {sizeDisplay && (
+                                    <span style={{ flexShrink: 0, fontSize: '0.68rem', fontWeight: 700, color: '#10b981', background: 'rgba(16,185,129,0.12)', padding: '1px 5px', borderRadius: '4px' }}>
+                                      {sizeDisplay}
+                                    </span>
+                                  )}
+                                </div>
+                                <div style={{ display: 'flex', gap: '8px', fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '2px', flexWrap: 'wrap', alignItems: 'center' }}>
+                                  <span>📋 {p.specifications?.length || 0} specs</span>
+                                  <span>📏 {sizeDisplay || `${p.sizes?.length || 0} sizes`}</span>
+                                  <span>🎨 {p.colors?.length || 0} colors</span>
+                                  {isUnpriced && (
+                                    <span style={{ fontSize: '0.65rem', fontWeight: 700, color: '#d97706', background: 'rgba(245,158,11,0.14)', padding: '0px 5px', borderRadius: '4px' }}>
+                                      Unpriced
+                                    </span>
+                                  )}
+                                  {isCostPendingReview && (
+                                    <span style={{ fontSize: '0.65rem', fontWeight: 700, color: '#dc2626', background: 'rgba(239,68,68,0.14)', padding: '0px 5px', borderRadius: '4px' }}>
+                                      Cost Pending Review
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
 
           {/* Right Panel: Selected Product, Specifications, Sizes, Colors & Purchase History */}
@@ -1022,20 +1111,35 @@ const MakeProductCatalog: React.FC = () => {
                           <span style={{ background: '#3b82f6', color: '#fff', padding: '2px 8px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700, letterSpacing: '0.04em' }}>
                             {selectedProduct.product_code}
                           </span>
+                          {(selectedProduct.category || selectedProduct.categories?.[0]?.name) && (
+                            <span style={{ background: 'rgba(139,92,246,0.15)', color: '#8b5cf6', border: '1px solid rgba(139,92,246,0.3)', padding: '2px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 700 }}>
+                              {selectedProduct.category || selectedProduct.categories?.[0]?.name}
+                            </span>
+                          )}
                           <span style={{ background: selectedProduct.is_active ? 'rgba(34,197,94,0.15)' : 'rgba(239,68,68,0.15)', color: selectedProduct.is_active ? '#16a34a' : '#dc2626', padding: '2px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 600 }}>
                             {selectedProduct.is_active ? 'Active' : 'Inactive'}
                           </span>
                           <span style={{ background: 'rgba(16,185,129,0.15)', color: '#059669', padding: '2px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
                             <ShoppingCart size={12} /> {historyData?.totalQuantity || selectedProduct.purchased_count || 0} Units Purchased
                           </span>
+                          {(selectedProduct.sale_price === null || selectedProduct.sale_price === undefined) && (selectedProduct.cost_price === null || selectedProduct.cost_price === undefined) && (
+                            <span style={{ background: 'rgba(245,158,11,0.15)', color: '#d97706', border: '1px solid rgba(245,158,11,0.3)', padding: '2px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 700 }}>
+                              Unpriced · Designer Costing Required
+                            </span>
+                          )}
+                          {(selectedProduct.sale_price !== null && selectedProduct.sale_price !== undefined) && (selectedProduct.cost_price === null || selectedProduct.cost_price === undefined) && pricingPerms.canViewCostPrice && (
+                            <span style={{ background: 'rgba(239,68,68,0.15)', color: '#dc2626', border: '1px solid rgba(239,68,68,0.3)', padding: '2px 8px', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 700 }}>
+                              Cost Pending Admin Review
+                            </span>
+                          )}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                           <h2 style={{ margin: '6px 0 4px', fontSize: '1.25rem', fontWeight: 800, color: 'var(--text-primary)', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
                             {selectedProduct.product_name}
                           </h2>
-                          {(selectedProduct.size_label || (selectedProduct.size ? formatSizeDisplay(selectedProduct.size) : (selectedProduct.sizes?.[0] ? formatSizeDisplay(selectedProduct.sizes[0]) : null))) && (
+                          {(selectedProduct.size ? formatSizeDisplay(selectedProduct.size) : (selectedProduct.sizes?.[0] ? formatSizeDisplay(selectedProduct.sizes[0]) : selectedProduct.size_label)) && (
                             <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#10b981', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.25)', padding: '2px 8px', borderRadius: '6px' }}>
-                              📏 Size: {selectedProduct.size_label || (selectedProduct.size ? formatSizeDisplay(selectedProduct.size) : (selectedProduct.sizes?.[0] ? formatSizeDisplay(selectedProduct.sizes[0]) : ''))}
+                              📏 Size: {selectedProduct.size ? formatSizeDisplay(selectedProduct.size) : (selectedProduct.sizes?.[0] ? formatSizeDisplay(selectedProduct.sizes[0]) : (selectedProduct.size_label || ''))}
                             </span>
                           )}
                         </div>

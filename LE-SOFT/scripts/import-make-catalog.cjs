@@ -658,21 +658,21 @@ class MakeCatalogImporter {
                             if (typeof client.linkProductCategory === 'function') {
                                 await client.linkProductCategory(newProductId, catId);
                             } else if (typeof client.query === 'function') {
-                                await client.query('INSERT INTO public.make_product_category_links (product_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, catId]).catch(() => {});
+                                await client.query('INSERT INTO public.make_product_category_links (product_id, category_id) VALUES ($1, $2) ON CONFLICT (product_id, category_id) DO NOTHING', [newProductId, catId]);
                             }
                         }
                         if (sizeId) {
                             if (typeof client.linkProductSize === 'function') {
                                 await client.linkProductSize(newProductId, sizeId);
                             } else if (typeof client.query === 'function') {
-                                await client.query('INSERT INTO public.make_product_size_links (product_id, size_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, sizeId]).catch(() => {});
+                                await client.query('INSERT INTO public.make_product_size_links (product_id, size_id) VALUES ($1, $2) ON CONFLICT (product_id, size_id) DO NOTHING', [newProductId, sizeId]);
                             }
                         }
                         if (sharedSpecId) {
                             if (typeof client.linkProductSpecification === 'function') {
                                 await client.linkProductSpecification(newProductId, sharedSpecId);
                             } else if (typeof client.query === 'function') {
-                                await client.query('INSERT INTO public.make_product_specification_links (product_id, spec_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newProductId, sharedSpecId]).catch(() => {});
+                                await client.query('INSERT INTO public.make_product_specification_links (product_id, spec_id) VALUES ($1, $2) ON CONFLICT (product_id, spec_id) DO NOTHING', [newProductId, sharedSpecId]);
                             }
                         }
                         // Product-owned specification row for direct join compatibility (only if normalized mode is disabled)
@@ -683,7 +683,7 @@ class MakeCatalogImporter {
                                 await client.query(`
                                     INSERT INTO public.make_product_specifications (product_id, spec_name, spec_details, is_active)
                                     VALUES ($1, $2, $3, $4)
-                                `, [newProductId, sharedSpec.spec_name, sharedSpec.spec_details, true]).catch(() => {});
+                                `, [newProductId, sharedSpec.spec_name, sharedSpec.spec_details, true]);
                             }
                         }
                     }

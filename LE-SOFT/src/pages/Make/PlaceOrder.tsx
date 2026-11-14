@@ -80,7 +80,7 @@ interface CartItem {
   color_name?: string;
   color_code?: string;
   quantity: number;
-  item_cost_price?: number | string;
+  item_cost_price?: number | string | null;
   item_sale_price?: number | string | null;
   discount_type?: 'percent' | 'amount' | null;
   discount_value?: number | string | null;
@@ -1199,7 +1199,7 @@ const PlaceOrder: React.FC = () => {
   };
 
   const handleAddItemToOrder = () => {
-    const costP = pricingPerms.canViewCostPrice && itemCostPrice !== '' ? Math.max(0, Number(itemCostPrice) || 0) : 0;
+    const costP = pricingPerms.canViewCostPrice && itemCostPrice !== '' && itemCostPrice !== null && itemCostPrice !== undefined ? Math.max(0, Number(itemCostPrice) || 0) : null;
     const saleP = itemSalePrice !== '' ? Math.max(0, Number(itemSalePrice) || 0) : null;
     const qty = itemQuantity > 0 ? itemQuantity : 1;
 
@@ -1507,7 +1507,7 @@ const PlaceOrder: React.FC = () => {
           color_id: i.color_id || null,
           color_name: i.color_name || null,
           quantity: i.quantity,
-          item_cost_price: pricingPerms.canViewCostPrice ? (Number(i.item_cost_price) || 0) : 0,
+          item_cost_price: pricingPerms.canViewCostPrice && i.item_cost_price !== null && i.item_cost_price !== undefined && i.item_cost_price !== '' ? (Number(i.item_cost_price) || 0) : null,
           item_sale_price: i.item_sale_price !== null && i.item_sale_price !== undefined && i.item_sale_price !== '' ? Number(i.item_sale_price) : null,
           discount_type: i.discount_type || null,
           discount_value: i.discount_value !== undefined && i.discount_value !== null && i.discount_value !== '' ? Number(i.discount_value) : null,
@@ -2809,7 +2809,11 @@ const PlaceOrder: React.FC = () => {
                             {/* Cost Price */}
                             {pricingPerms.canViewCostPrice && (
                               <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 600 }}>
-                                ৳{Number(item.item_cost_price || 0).toLocaleString()}
+                                {item.item_cost_price !== null && item.item_cost_price !== undefined && item.item_cost_price !== '' ? (
+                                  `৳${Number(item.item_cost_price).toLocaleString()}`
+                                ) : (
+                                  <span style={{ color: '#94a3b8', fontSize: '0.75rem', fontStyle: 'italic' }}>Pending Designer</span>
+                                )}
                               </td>
                             )}
 
