@@ -237,6 +237,10 @@ describe('LE-SOFT MAKE Interface & Catalog Data Presentation Suite', () => {
             expect(makeHandlerSrc).toContain('category.ilike.%${search}%,description.ilike.%${search}%');
             expect(makeHandlerSrc).toContain('hasExplicitCostInput');
             expect(makeHandlerSrc).toContain('hasExplicitSaleInput');
+
+            const costingReqSrc = fs.readFileSync(path.resolve(__dirname, '../../src/pages/Make/MakeCostingRequests.tsx'), 'utf8');
+            expect(costingReqSrc).toContain('(request.items || []).map(item =>');
+            expect(costingReqSrc).toContain('Array.isArray(request.items)');
         });
 
         it('formats round table dimensions with diameter in millimeters', () => {

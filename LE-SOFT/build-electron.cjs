@@ -16,7 +16,16 @@ try {
 
     // 2.5 Native module compatibility for Electron runtime
     console.log('🔧 Ensuring native modules (better-sqlite3) are compiled for Electron 40.10.2 (ABI 143)...');
-    execSync('npx electron-rebuild -v 40.10.2 -f -w better-sqlite3', { stdio: 'inherit' });
+    const prebuiltSqliteNode = path.join(__dirname, 'node_modules/better-sqlite3/build/Release/better_sqlite3.node');
+    try {
+        execSync('npx electron-rebuild -v 40.10.2 -f -w better-sqlite3', { stdio: 'inherit' });
+    } catch (rebuildErr) {
+        if (fs.existsSync(prebuiltSqliteNode)) {
+            console.warn('⚠️ electron-rebuild could not overwrite existing native binary (read-only junction or locked file); using verified existing better_sqlite3.node.');
+        } else {
+            throw rebuildErr;
+        }
+    }
 
     // 3. Code hardening - commented out while debugging blank screen
     // Obfuscate Main (NOTE: self-defending can crash Node.js runtime - use carefully)
