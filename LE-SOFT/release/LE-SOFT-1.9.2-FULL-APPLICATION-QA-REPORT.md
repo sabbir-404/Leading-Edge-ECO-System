@@ -4,7 +4,7 @@
 **Integration Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
 **Branch:** `release/v1.9.2`  
 **QA2 Build Source Commit:** `7a91ba4b78206f689e809029e004f9508c5f509a` (`7a91ba4`; remediation commit `976defe`; baseline audit `0f57281`; prior audit `0af9af8`; bug-fix baseline `bb73543`; production import baseline `36da91a`)  
-**QA2 Release Candidate Verification Timestamp:** `2026-11-16T22:20:00+06:00` *(Isolated NSIS Gate Audit Re-Verified: `2026-11-16T22:40:00+06:00`)*  
+**QA2 Release Candidate Verification Timestamp:** `2026-11-16T22:20:00+06:00` *(Isolated NSIS Gate Audit: `2026-11-16T22:40:00+06:00`; VM Package Prepared: `2026-11-16T23:05:00+06:00`)*  
 **Release Verdict:** **`CONDITIONAL`** *(QA2 Installer `LESOFT-Setup-1.9.2-QA2.exe` Built From Clean `npm ci` + `7a91ba4` & Verified Across Full Vitest (`82` Passed / `0` Failed / `5` Intentionally Excluded External/Real-DB Files), Unpacked Cold Boot Without `NODE_PATH`, Playwright CDP UI + Ephemeral E2E, and NSIS Extraction Byte-Equality; Conditioned on Isolated NSIS Install/Uninstall Validation in Windows Sandbox/VM and Optional DBA SQL Approvals)*
 
 > [!NOTE]
@@ -156,6 +156,16 @@ An explicit **5-phase isolated Windows NSIS validation audit** was executed on `
 | **Normal uninstallation result (Phase 5)** | **`NOT TESTED`** | Existing uninstaller not invoked; clean VM uninstall cycle pending. |
 | **User-data cleanup result (Phase 5)** | **`NOT TESTED`** | Static inspection of [build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L14-L18) confirms `RMDir /r "$APPDATA\le-soft"` & `HKCU\Software\{le-soft,LESOFT}` cleanup; runtime execution unverified. |
 | **Installer / uninstaller screenshots & sanitized logs** | **`NOT TESTED`** | None generated because GUI setup/uninstall was blocked at Phase 1 safety gate. |
+
+#### 4.2.1 Prepared Disposable Windows 10/11 VM Validation Package & Procedure (`NOT TESTED` Until Executed)
+A complete, reproducible 12-step VM lifecycle validation runbook and transfer package has been prepared without altering any application source files, uninstaller scripts, or release installers:
+- **Reproducible Procedure (Committed):** [QA2_ISOLATED_NSIS_VALIDATION_PROCEDURE.md](file:///f:/Code/Leading-Edge-integration/LE-SOFT/release/QA2_ISOLATED_NSIS_VALIDATION_PROCEDURE.md)
+- **Self-Contained Transfer Package (Gitignored Staging Bundle):** `release\qa2_nsis_validation_package\` containing:
+  - `LESOFT-Setup-1.9.2-QA2.exe` (`182,733,707` B, SHA-256 `DC04037456C27A92854346356CB6518D8562EB1C57D354DFE525877666438134`, byte-identical copy)
+  - `SHA256SUMS.txt` (verified checksums for installer, expected `LESOFT.exe`, and expected `resources\app.asar`)
+  - `Invoke-QA2NsisVmChecks.ps1` (AST-validated PowerShell evidence collector across `PreFlight`, `PostInstall`, `LaunchShortcut`, and `PostUninstall` with host-execution safety guard and token/endpoint log sanitization)
+  - `disposable-staging-supabase-config.template.json` (loopback-only staging template with zero real secrets)
+  - `QA2_ISOLATED_NSIS_VALIDATION_PROCEDURE.md` (bundle copy covering Steps 1–12: clean VM snapshot -> copy/SHA-256 verify -> GUI NSIS install -> EXE checksum -> uninstall registry check -> Desktop/Start Menu `.lnk` check -> shortcut launch without `NODE_PATH` -> activation/login gate check -> optional `LE_SOFT_ENVIRONMENT=staging` loopback checks -> Windows UI uninstall -> exact `build/uninstall.nsh` & registry/shortcut cleanup + collateral check -> evidence & log capture)
 
 ### 4.3 `better-sqlite3` Native ABI (`MODULES 143`), OfflineDB, DurableOutbox, & Cold Boot Findings
 1. **Electron ABI & Native Binding Compatibility:** Extracting `LESOFT-Setup-1.9.2-QA2.exe` via `7za.exe` confirmed `599/599` unpacked resources match `release\win-unpacked\resources\` byte-for-byte, including `resources/app.asar.unpacked/node_modules/better-sqlite3/build/Release/better_sqlite3.node`. Running Electron `40.10.2` (`Node v24.15.0`, `modules: "143"`) under `ELECTRON_RUN_AS_NODE=1` directly against the unpacked QA2 `better_sqlite3.node` succeeded (`{"electron":"40.10.2","modules":"143","node":"v24.15.0","sqlite":2}`).
@@ -392,5 +402,5 @@ All performance measurements below are taken directly from [qa_execution_telemet
 **Final Verdict:** **`CONDITIONAL`** *(Software & QA2 Installer Verified; Gated on Isolated NSIS Lifecycle Test Before Deployment)*
 
 **Conditions required before distributing `LESOFT-Setup-1.9.2-QA2.exe`:**
-1. Execute real NSIS GUI installation, shortcut verification, launch from the installed directory, and clean uninstallation of `LESOFT-Setup-1.9.2-QA2.exe` (`SHA-256 DC04037456C27A92854346356CB6518D8562EB1C57D354DFE525877666438134`) inside Windows Sandbox or a clean disposable Windows VM.
+1. Execute real NSIS GUI installation, shortcut verification, launch from the installed shortcut, and clean uninstallation of `LESOFT-Setup-1.9.2-QA2.exe` (`SHA-256 DC04037456C27A92854346356CB6518D8562EB1C57D354DFE525877666438134`) inside Windows Sandbox or a clean disposable Windows 10/11 VM following [QA2_ISOLATED_NSIS_VALIDATION_PROCEDURE.md](file:///f:/Code/Leading-Edge-integration/LE-SOFT/release/QA2_ISOLATED_NSIS_VALIDATION_PROCEDURE.md).
 2. Explicitly authorize and apply the optional DBA migrations above (or explicitly defer them with documented operational policy keeping `installation_charge = 0` in POS Billing and local telemetry export).
