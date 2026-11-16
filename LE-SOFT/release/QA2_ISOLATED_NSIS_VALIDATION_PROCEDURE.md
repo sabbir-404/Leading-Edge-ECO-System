@@ -24,24 +24,34 @@
 
 ---
 
-## 1. Static Uninstaller & Packaging Specification (`build/uninstall.nsh` + `package.json`)
+## 1. Static Uninstaller & Packaging Specification (`build/uninstall.nsh` + `uninstaller.nsh` + `package.json`)
 
-From static inspection of [package.json](file:///f:/Code/Leading-Edge-integration/LE-SOFT/package.json#L101-L157), [build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L1-L19), [builder-debug.yml](file:///f:/Code/Leading-Edge-integration/LE-SOFT/release/builder-debug.yml), and `app-builder-lib/templates/nsis/uninstaller.nsh`, QA2's NSIS package defines:
+From static inspection of [package.json](file:///f:/Code/Leading-Edge-integration/LE-SOFT/package.json#L101-L157), [build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L1-L19), [builder-debug.yml](file:///f:/Code/Leading-Edge-integration/LE-SOFT/release/builder-debug.yml), `app-builder-lib/templates/nsis/multiUser.nsh`, and `app-builder-lib/templates/nsis/uninstaller.nsh`:
 
-- **Installer Mode:** Assisted GUI (`oneClick: false`, `allowToChangeInstallationDirectory: true`), `productName: LESOFT`, `appId: com.leadingedge.lesoft`, NSIS GUID `a60505c5-a22e-5544-bd11-63fb37464fb2`.
-- **Shortcuts Created:**
-  - Desktop shortcut (`createDesktopShortcut: "always"`): `%USERPROFILE%\Desktop\LESOFT.lnk` (or Public Desktop if installed per-machine).
-  - Start Menu shortcut (`createStartMenuShortcut: true`, `shortcutName: "LESOFT"`): `%APPDATA%\Microsoft\Windows\Start Menu\Programs\LESOFT.lnk` (or All Users Start Menu if per-machine).
-- **Exact Targets Removed During Uninstall:**
-  1. **`customUnInstall` macro ([build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L8-L19)):** Executes first in `Section "un.Uninstall"`:
-     - `RMDir /r "$APPDATA\le-soft"` (removes `license.json`, `supabase-config.json`, `.field-master-seed.key`, `.device-id`, `.installation-id`, `app.log`, `Local Storage`, `Session Storage`, `IndexedDB`, `lesoft_offline.db*`, `lesoft_durable_outbox.db*`, `lesoft_durable_uploads.db*`, `upload_staging\`, caches).
-     - `DeleteRegKey HKCU "Software\le-soft"`
-     - `DeleteRegKey HKCU "Software\LESOFT"`
-  2. **Standard NSIS Uninstaller (`uninstaller.nsh`):**
-     - Checks app isn't running (`un.checkAppRunning`), then runs `RMDir /r $INSTDIR` (removes `LESOFT.exe`, `Uninstall LESOFT.exe`, `resources\*`, Electron binaries).
-     - Calls `WinShell::UninstAppUserModelId`, `WinShell::UninstShortcut`, `Delete` for Desktop `LESOFT.lnk` and Start Menu `LESOFT.lnk`, and removes empty Start Menu folder if present.
-     - Deletes `${UNINSTALL_REGISTRY_KEY}` (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\a60505c5-a22e-5544-bd11-63fb37464fb2`, or `HKLM` equivalent in per-machine installs) and `${INSTALL_REGISTRY_KEY}` (`HKCU\Software\a60505c5-a22e-5544-bd11-63fb37464fb2`).
-  3. **Behavioral Watchpoint:** Because `build/uninstall.nsh` invokes `RMDir /r "$APPDATA\le-soft"` unconditionally inside `customUnInstall` before `uninstaller.nsh`'s `--delete-app-data` / `SetShellVarContext current` block, explicitly verify clean `$APPDATA\le-soft` removal in per-user mode AND verify zero collateral deletions in `$APPDATA`, `$LOCALAPPDATA`, `$DESKTOP`, and unrelated registry hives.
+- **Installer Mode:** Assisted GUI (`oneClick: false`, `allowToChangeInstallationDirectory: true`, `PAGE_INSTALL_MODE` allowing per-user default or all-users selection), `productName: LESOFT`, `appId: com.leadingedge.lesoft`, NSIS GUID `a60505c5-a22e-5544-bd11-63fb37464fb2`.
+
+### 1.1 Expected LESOFT Files & Directories to Be Deleted
+- **Installation Directory (`$INSTDIR`):** `%LOCALAPPDATA%\Programs\LESOFT` (per-user default), `C:\Program Files\LESOFT` (per-machine), or custom `$INSTDIR` via `RMDir /r $INSTDIR` (`LESOFT.exe`, `Uninstall LESOFT.exe`, `resources\app.asar`, `resources\app-update.yml`, unpacked `better_sqlite3.node`, locales, DLLs).
+- **User Application Data (`$APPDATA\le-soft`):** Deleted via `RMDir /r "$APPDATA\le-soft"` in [build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L14) (`license.json`, `supabase-config.json`, `.field-master-seed.key`, `.device-id`, `.installation-id`, `app.log`, `Local Storage`, `Session Storage`, `IndexedDB`, `lesoft_offline.db*`, `lesoft_durable_outbox.db*`, `lesoft_durable_uploads.db*`, `upload_staging\`, caches).
+
+### 1.2 Expected LESOFT Shortcuts to Be Deleted
+- **Desktop Shortcut (`createDesktopShortcut: "always"`):** `%USERPROFILE%\Desktop\LESOFT.lnk` (per-user) or `%PUBLIC%\Desktop\LESOFT.lnk` (per-machine), removed via `WinShell::UninstShortcut` + `Delete`.
+- **Start Menu Shortcut (`createStartMenuShortcut: true`, `shortcutName: "LESOFT"`):** `%APPDATA%\Microsoft\Windows\Start Menu\Programs\LESOFT.lnk` (per-user) or `%ProgramData%\Microsoft\Windows\Start Menu\Programs\LESOFT.lnk` (per-machine), plus empty `MenuDirectory` if created.
+
+### 1.3 Expected LESOFT Registry Keys to Be Deleted
+- `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\a60505c5-a22e-5544-bd11-63fb37464fb2` (or `HKLM:\...` / `WOW6432Node` in per-machine mode)
+- `HKCU:\Software\a60505c5-a22e-5544-bd11-63fb37464fb2` (or `HKLM:\...` / `WOW6432Node` in per-machine mode)
+- `HKCU:\Software\le-soft` ([build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L17))
+- `HKCU:\Software\LESOFT` ([build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L18))
+
+### 1.4 Unrelated Files, Folders & Registry Entries That Must Survive
+- `%USERPROFILE%\Desktop\qa2-canary-desktop.txt` (file + SHA-256 unchanged)
+- `%APPDATA%\qa2-canary-roaming\` and `canary.txt` (outside `%APPDATA%\le-soft`, SHA-256 unchanged)
+- `%LOCALAPPDATA%\qa2-canary-local\` and `canary.txt` (outside LESOFT install/data dirs, SHA-256 unchanged)
+- `%APPDATA%\Microsoft\Windows\Start Menu\Programs\qa2-canary-startmenu\` and `canary.txt` (outside LESOFT folder, SHA-256 unchanged)
+- `%LOCALAPPDATA%\Programs\qa2-canary-programs\` and `canary.txt` (outside `%LOCALAPPDATA%\Programs\LESOFT`, SHA-256 unchanged)
+- `HKCU:\Software\QA2ValidationCanary` (`CanaryToken = "qa2-unrelated-hkcu-canary-v1"`, outside all LESOFT registry keys)
+- **Architectural Watchpoint:** In `uninstaller.nsh`, `!insertmacro customUnInstall` ([build/uninstall.nsh](file:///f:/Code/Leading-Edge-integration/LE-SOFT/build/uninstall.nsh#L8-L19)) runs BEFORE `uninstaller.nsh`'s `${if} $installMode == "all"; SetShellVarContext current; ${endif}` block. Verify per-user mode removes `%APPDATA%\le-soft`; if testing per-machine mode separately and `%APPDATA%\le-soft` remains, log it as a defect without altering `build/uninstall.nsh`.
 
 ---
 
@@ -50,18 +60,16 @@ From static inspection of [package.json](file:///f:/Code/Leading-Edge-integratio
 > [!TIP]
 > You can copy the entire gitignored folder `F:\Code\Leading-Edge-integration\LE-SOFT\release\qa2_nsis_validation_package\` to `C:\QA2-Validation\` inside the disposable VM and run the companion script `Invoke-QA2NsisVmChecks.ps1` at each checkpoint (`-Phase PreFlight`, `-Phase PostInstall`, `-Phase LaunchShortcut`, `-Phase PostUninstall`).
 
-### Step 1 — Take Clean Disposable VM Snapshot & Run Pre-Flight Check
-1. Boot a clean Windows 10 or Windows 11 VM (`x64`). Confirm Tailscale is **not** connected to `100.88.85.6` and create a clean VM canary marker on Desktop (e.g., `C:\Users\<vmuser>\Desktop\vm-unrelated-canary.txt`) to verify uninstall does not touch unrelated user files.
+### Step 1 — Take Clean Disposable VM Snapshot & Run Fail-Closed Pre-Flight Check
+1. Boot a clean Windows 10 or Windows 11 VM (`x64`). Confirm Tailscale is **not** connected to `100.88.85.6`.
 2. **Create a hypervisor snapshot** named `pre-qa2-nsis-baseline` BEFORE copying or running the installer.
-3. Verify the VM has zero pre-existing LESOFT artifacts (`Invoke-QA2NsisVmChecks.ps1 -Phase PreFlight -WorkDir C:\QA2-Validation`), confirming:
-   - `%APPDATA%\le-soft` does not exist.
-   - `%LOCALAPPDATA%\Programs\LESOFT` and `C:\Program Files\LESOFT` do not exist.
-   - Zero `LESOFT` / `a60505c5-a22e-5544-bd11-63fb37464fb2` keys in `HKCU` or `HKLM` Uninstall hives.
-   - `[Environment]::GetEnvironmentVariable('NODE_PATH', ...)` is empty across `Process`, `User`, and `Machine`.
+3. Copy `release\qa2_nsis_validation_package\` to `C:\QA2-Validation\` and run:
+   `.\Invoke-QA2NsisVmChecks.ps1 -Phase PreFlight -WorkDir C:\QA2-Validation`
+   - **Fail-Closed Checks (Runs Before Any Write):** Refuses to run on the developer workstation or source tree; verifies `%APPDATA%\le-soft`, `%LOCALAPPDATA%\Programs\LESOFT`, `C:\Program Files\LESOFT`, LESOFT registry keys (`HKCU`/`HKLM`), Desktop/Start Menu shortcuts, running `LESOFT` processes, and `NODE_PATH` (`Process`/`User`/`Machine`) are all absent/unset, and verifies `LESOFT-Setup-1.9.2-QA2.exe` size (`182,733,707` B) and SHA-256 (`DC040374...`). Aborts immediately if any check fails.
+   - **Collateral Canaries Created & Recorded (`qa2-nsis-vm-results.json`):** Once clean VM verification passes, `PreFlight` creates and records exact paths, existence, and SHA-256/string values for all 6 unrelated canaries listed in §1.4 (`Desktop`, `%APPDATA%`, `%LOCALAPPDATA%`, `Start Menu\Programs`, `%LOCALAPPDATA%\Programs`, and `HKCU:\Software\QA2ValidationCanary`).
 
-### Step 2 — Copy & Verify QA2 Installer Inside the VM
-1. Copy `release\qa2_nsis_validation_package\` (containing `LESOFT-Setup-1.9.2-QA2.exe`) to `C:\QA2-Validation\` inside the VM.
-2. Verify hash, byte length, and file metadata in PowerShell:
+### Step 2 — Confirm QA2 Installer Integrity Inside the VM
+1. Verify `PreFlight` reported `CleanVmVerified: true` and `InstallerVerified: true` (`Bytes = 182733707`, `SHA256 = DC04037456C27A92854346356CB6518D8562EB1C57D354DFE525877666438134`, `FileVersion = 1.9.2`, `ProductName = LESOFT`).
    ```powershell
    $exe = "C:\QA2-Validation\LESOFT-Setup-1.9.2-QA2.exe"
    $item = Get-Item $exe
@@ -75,7 +83,6 @@ From static inspection of [package.json](file:///f:/Code/Leading-Edge-integratio
      ProductName = $item.VersionInfo.ProductName
    } | Format-List
    ```
-   **Acceptance:** `Match = True`, `FileVersion = 1.9.2`, `ProductName = LESOFT`.
 
 ### Step 3 — Perform Actual NSIS GUI Installation
 1. Double-click `C:\QA2-Validation\LESOFT-Setup-1.9.2-QA2.exe` (or launch via Explorer / `Start-Process -Wait -PassThru` to capture exact installer exit code) inside the VM desktop session.
@@ -147,17 +154,19 @@ Capture screenshot `VM-03_desktop_and_start_menu_shortcuts.png`.
 2. Record any errors/prompts and take screenshot `VM-06_windows_uninstall_complete.png`. *(Never click "delete folder manually"; use Windows UI uninstaller only.)*
 
 ### Step 11 — Verify Application-Data, Registry, Shortcut & Collateral Cleanup
-Run `.\Invoke-QA2NsisVmChecks.ps1 -Phase PostUninstall -WorkDir C:\QA2-Validation -ExpectedInstallDir "<INSTDIR>"` and confirm every item:
-- `<INSTDIR>` (`%LOCALAPPDATA%\Programs\LESOFT`) removed (`Exists == False`, or only empty/in-use lock flagged as defect).
-- Desktop shortcut `%USERPROFILE%\Desktop\LESOFT.lnk` removed (`Exists == False`).
-- Start Menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\LESOFT.lnk` removed (`Exists == False`).
-- Registry keys removed (`Exists == False` for all):
-  - `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\a60505c5-a22e-5544-bd11-63fb37464fb2`
-  - `HKCU:\Software\a60505c5-a22e-5544-bd11-63fb37464fb2`
-  - `HKCU:\Software\le-soft`
-  - `HKCU:\Software\LESOFT`
-- `%APPDATA%\le-soft` removed (`Exists == False`, matching `build/uninstall.nsh` `RMDir /r "$APPDATA\le-soft"`).
-- **Collateral Safety:** Confirm Desktop canary file `vm-unrelated-canary.txt`, `%APPDATA%\Microsoft\Windows\Start Menu\Programs` siblings, and `%LOCALAPPDATA%\Programs` siblings remain intact (`Exists == True`).
+Run `.\Invoke-QA2NsisVmChecks.ps1 -Phase PostUninstall -WorkDir C:\QA2-Validation` (automatically uses `DetectedInstallDir` from `PostInstall`) and confirm **`OverallPostUninstallPass == true`**. Both sets of assertions MUST pass:
+1. **Expected LESOFT Targets Deleted (`AllLesoftArtifactsGone == true`):**
+   - `<DetectedInstallDir>` (`%LOCALAPPDATA%\Programs\LESOFT` or `C:\Program Files\LESOFT`) removed (`Exists == False`).
+   - Desktop shortcuts (`%USERPROFILE%\Desktop\LESOFT.lnk` and `%PUBLIC%\Desktop\LESOFT.lnk`) removed (`Exists == False`).
+   - Start Menu shortcuts (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\LESOFT.lnk` and `%ProgramData%\...\LESOFT.lnk`) removed (`Exists == False`).
+   - Registry keys removed (`Exists == False` for all):
+     - `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\a60505c5-a22e-5544-bd11-63fb37464fb2` (and `HKLM` / `WOW6432Node`)
+     - `HKCU:\Software\a60505c5-a22e-5544-bd11-63fb37464fb2` (and `HKLM` / `WOW6432Node`)
+     - `HKCU:\Software\le-soft`
+     - `HKCU:\Software\LESOFT`
+   - `%APPDATA%\le-soft` removed (`Exists == False`, matching `build/uninstall.nsh` `RMDir /r "$APPDATA\le-soft"`).
+2. **Collateral Survival Verified (`AllCanariesIntact == true`):**
+   - Do **not** declare uninstall passed merely because `$INSTDIR` and `%APPDATA%\le-soft` disappeared. Every canary created in Step 1 (`Desktop` file, `%APPDATA%` dir/file, `%LOCALAPPDATA%` dir/file, `Start Menu\Programs` dir/file, `%LOCALAPPDATA%\Programs` dir/file, and `HKCU:\Software\QA2ValidationCanary\CanaryToken`) must remain `Preserved == true` and `Intact == true` with identical SHA-256 hashes and registry string value.
 Capture screenshot `VM-07_post_uninstall_cleanup_verified.png`.
 
 ### Step 12 — Record Screenshots, Sanitized Logs & Exit Codes

@@ -4,7 +4,7 @@
 **Integration Workspace:** `F:\Code\Leading-Edge-integration\LE-SOFT`  
 **Branch:** `release/v1.9.2`  
 **QA2 Build Source Commit:** `7a91ba4b78206f689e809029e004f9508c5f509a` (`7a91ba4`; remediation commit `976defe`; baseline audit `0f57281`; prior audit `0af9af8`; bug-fix baseline `bb73543`; production import baseline `36da91a`)  
-**QA2 Release Candidate Verification Timestamp:** `2026-11-16T22:20:00+06:00` *(Isolated NSIS Gate Audit: `2026-11-16T22:40:00+06:00`; VM Package Prepared: `2026-11-16T23:05:00+06:00`)*  
+**QA2 Release Candidate Verification Timestamp:** `2026-11-16T22:20:00+06:00` *(Isolated NSIS Gate Audit: `2026-11-16T22:40:00+06:00`; VM Package Prepared & Safety-Reviewed: `2026-11-16T23:12:00+06:00`)*  
 **Release Verdict:** **`CONDITIONAL`** *(QA2 Installer `LESOFT-Setup-1.9.2-QA2.exe` Built From Clean `npm ci` + `7a91ba4` & Verified Across Full Vitest (`82` Passed / `0` Failed / `5` Intentionally Excluded External/Real-DB Files), Unpacked Cold Boot Without `NODE_PATH`, Playwright CDP UI + Ephemeral E2E, and NSIS Extraction Byte-Equality; Conditioned on Isolated NSIS Install/Uninstall Validation in Windows Sandbox/VM and Optional DBA SQL Approvals)*
 
 > [!NOTE]
@@ -146,7 +146,7 @@ An explicit **5-phase isolated Windows NSIS validation audit** was executed on `
    - [LESOFT-Setup-1.9.2-QA2.exe](file:///f:/Code/Leading-Edge-integration/LE-SOFT/release/LESOFT-Setup-1.9.2-QA2.exe): `182,733,707` bytes, UTC `2026-11-16T16:16:11.4371806Z`, SHA-256 `DC04037456C27A92854346356CB6518D8562EB1C57D354DFE525877666438134` (**exact match**), `FileVersion: 1.9.2`, `ProductVersion: 1.9.2`, `ProductName: LESOFT`, `FileDescription: Leading Edge ECO-System Software`; source commit `7a91ba4` confirmed on clean `release/v1.9.2`; preserved Original (`8A2D8316...`), QA1 (`C6912D40...`), and installed reference `scratch\installed-app\LESOFT.exe` (`6C1403FB...`) untouched.
 3. **Phases 3–5 — Explicit NSIS Install, Launch & Uninstall Gate Status:** *(7-Zip extraction in §4.1 does **not** substitute for any item below.)*
 
-| Phase 6 Required Criterion | Status | Recorded Result & Details |
+| Required Criterion | Status | Recorded Result & Details |
 | :--- | :---: | :--- |
 | **Actual NSIS GUI installation result (Phase 3)** | **`NOT TESTED`** | Blocked by absence of Windows Sandbox / disposable VM; not executed on host profile `SABBIR\sabbi`. |
 | **Installed executable SHA-256 checksum (Phase 3)** | **`NOT TESTED`** | No live NSIS-installed `LESOFT.exe` produced *(unpacked build binary `69F038E3...` is build-tree/7-Zip output only)*. |
@@ -163,7 +163,7 @@ A complete, reproducible 12-step VM lifecycle validation runbook and transfer pa
 - **Self-Contained Transfer Package (Gitignored Staging Bundle):** `release\qa2_nsis_validation_package\` containing:
   - `LESOFT-Setup-1.9.2-QA2.exe` (`182,733,707` B, SHA-256 `DC04037456C27A92854346356CB6518D8562EB1C57D354DFE525877666438134`, byte-identical copy)
   - `SHA256SUMS.txt` (verified checksums for installer, expected `LESOFT.exe`, and expected `resources\app.asar`)
-  - `Invoke-QA2NsisVmChecks.ps1` (AST-validated PowerShell evidence collector across `PreFlight`, `PostInstall`, `LaunchShortcut`, and `PostUninstall` with host-execution safety guard and token/endpoint log sanitization)
+  - `Invoke-QA2NsisVmChecks.ps1` (AST-validated PowerShell evidence collector across `PreFlight`, `PostInstall`, `LaunchShortcut`, and `PostUninstall` with fail-closed host/clean-VM guards, automatic per-user vs per-machine path/registry detection, pre-uninstall canary creation + post-uninstall SHA-256/value preservation assertions across `Desktop`, `%APPDATA%`, `%LOCALAPPDATA%`, `Start Menu\Programs`, `%LOCALAPPDATA%\Programs`, and `HKCU:\Software\QA2ValidationCanary`, and token/endpoint log sanitization; runtime execution inside a disposable VM remains **`NOT TESTED`**)
   - `disposable-staging-supabase-config.template.json` (loopback-only staging template with zero real secrets)
   - `QA2_ISOLATED_NSIS_VALIDATION_PROCEDURE.md` (bundle copy covering Steps 1–12: clean VM snapshot -> copy/SHA-256 verify -> GUI NSIS install -> EXE checksum -> uninstall registry check -> Desktop/Start Menu `.lnk` check -> shortcut launch without `NODE_PATH` -> activation/login gate check -> optional `LE_SOFT_ENVIRONMENT=staging` loopback checks -> Windows UI uninstall -> exact `build/uninstall.nsh` & registry/shortcut cleanup + collateral check -> evidence & log capture)
 
