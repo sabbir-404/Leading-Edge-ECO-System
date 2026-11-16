@@ -1,77 +1,160 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
-import os from 'os';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { createClient } from '@supabase/supabase-js';
+import { app } from 'electron';
 import { TelemetrySanitizer } from '../../electron/services/telemetry/TelemetrySanitizer';
 import { TelemetryEngine } from '../../electron/services/telemetry/TelemetryEngine';
-import { PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY } from '../../electron/credentials';
+import { PUBLIC_SUPABASE_ANON_KEY } from '../../electron/credentials';
 
+/**
+ * Deterministic unit & loopback PostgREST suite for TelemetryEngine & TelemetrySanitizer.
+ * Live external cloud verification is isolated in `telemetry-cloud.live.test.ts` (`npm run test:live:telemetry`).
+ */
 describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', () => {
+    let tempUserDataDir = '';
+    let mockMode: 'rls_deny' | 'missing_table' | 'healthy' = 'rls_deny';
+    let postReportCount = 0;
+    let getReportCount = 0;
+    let rpcPruneCount = 0;
+    let server: http.Server;
+    let serverBaseUrl = '';
 
-    const liveAnonClient = createClient(PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY, {
-        auth: { persistSession: false, autoRefreshToken: false }
+    beforeAll(async () => {
+        tempUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lesoft-telemetry-suite-'));
+        if (app && (app as any).getPath?.mockImplementation) {
+            (app as any).getPath.mockImplementation(() => tempUserDataDir);
+        }
+
+        server = http.createServer((req, res) => {
+            const urlPath = (req.url || '').split('?')[0];
+            res.setHeader('Content-Type', 'application/json');
+
+            if (urlPath.endsWith('/client_error_reports') && req.method === 'POST') {
+                postReportCount += 1;
+                if (mockMode === 'missing_table') {
+                    res.statusCode = 404;
+                    res.end(JSON.stringify({
+                        code: 'PGRST205',
+                        details: null,
+                        hint: null,
+                        message: "Could not find the table 'public.client_error_reports' in the schema cache"
+                    }));
+                    return;
+                }
+                if (mockMode === 'rls_deny') {
+                    res.statusCode = 403;
+                    res.end(JSON.stringify({
+                        code: '42501',
+                        details: null,
+                        hint: null,
+                        message: 'new row violates row-level security policy for table "client_error_reports"'
+                    }));
+                    return;
+                }
+                res.statusCode = 201;
+                res.end(JSON.stringify([{ id: 1 }]));
+                return;
+            }
+
+            if (urlPath.endsWith('/client_error_reports') && req.method === 'GET') {
+                getReportCount += 1;
+                if (mockMode === 'missing_table') {
+                    res.statusCode = 404;
+                    res.end(JSON.stringify({
+                        code: 'PGRST205',
+                        details: null,
+                        hint: null,
+                        message: "Could not find the table 'public.client_error_reports' in the schema cache"
+                    }));
+                    return;
+                }
+                if (mockMode === 'rls_deny') {
+                    res.statusCode = 403;
+                    res.end(JSON.stringify({
+                        code: '42501',
+                        details: null,
+                        hint: null,
+                        message: 'permission denied for table client_error_reports'
+                    }));
+                    return;
+                }
+                res.statusCode = 200;
+                res.setHeader('Content-Range', '0-0/0');
+                res.end(JSON.stringify([]));
+                return;
+            }
+
+            if (urlPath.endsWith('/rpc/prune_old_client_error_reports') && req.method === 'POST') {
+                rpcPruneCount += 1;
+                if (mockMode === 'missing_table') {
+                    res.statusCode = 404;
+                    res.end(JSON.stringify({
+                        code: 'PGRST202',
+                        details: 'Searched for the function public.prune_old_client_error_reports',
+                        hint: null,
+                        message: 'Could not find the function public.prune_old_client_error_reports in the schema cache'
+                    }));
+                    return;
+                }
+                res.statusCode = 200;
+                res.end(JSON.stringify([{ deleted_count: 0 }]));
+                return;
+            }
+
+            res.statusCode = 200;
+            res.end(JSON.stringify({ ok: true }));
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const addr = server.address() as { port: number };
+        serverBaseUrl = `http://127.0.0.1:${addr.port}`;
     });
 
-    // ── 1. PROVEN LIVE: Migration 064 & Schema Verification ──────────────────
-    describe.skipIf(process.env.RUN_LIVE_TELEMETRY_TESTS !== '1')('1. Live Supabase Cloud Migration 064 Status', () => {
-        it('should verify live table client_error_reports exists with active RLS', async () => {
-            // Anonymous SELECT must return empty array due to RLS
-            const { data, error, status } = await liveAnonClient
-                .from('client_error_reports')
-                .select('id, report_fingerprint, error_type, severity, occurred_at')
-                .limit(1);
-
-            expect(error).toBeNull();
-            expect(status).toBe(200);
-            expect(Array.isArray(data)).toBe(true);
-            expect(data).toHaveLength(0); // RLS prevents anon reading
-        });
-
-        it('should verify anonymous client cannot UPDATE or DELETE existing reports', async () => {
-            const dummyFingerprint = '00000000000000000000000000000000';
-            const upd = await liveAnonClient
-                .from('client_error_reports')
-                .update({ error_message_sanitized: 'HACKED' })
-                .eq('report_fingerprint', dummyFingerprint);
-
-            expect(upd.error).toBeNull();
-            expect(upd.status).toBe(204);
-
-            const del = await liveAnonClient
-                .from('client_error_reports')
-                .delete()
-                .eq('report_fingerprint', dummyFingerprint);
-
-            expect(del.error).toBeNull();
-            expect(del.status).toBe(204);
-        });
+    beforeEach(() => {
+        mockMode = 'rls_deny';
+        postReportCount = 0;
+        getReportCount = 0;
+        rpcPruneCount = 0;
+        const engine = TelemetryEngine.getInstance();
+        (engine as any).remoteTableUnavailable = false;
+        (engine as any).remotePruneUnavailable = false;
+        (engine as any).lastUploadError = null;
+        engine.registerClients({ supabase: null, supabaseAdmin: null });
     });
 
-    // ── 2. PROVEN LIVE: Real End-to-End Telemetry Reporting ─────────────────
-    describe.skipIf(process.env.RUN_LIVE_TELEMETRY_TESTS !== '1')('2. Real End-to-End Telemetry Reporting', () => {
-        it('should successfully submit a real diagnostic test report using anonymous client', async () => {
-            const engine = TelemetryEngine.getInstance();
-            const diagnosticDeviceId = engine.getDiagnosticDeviceId();
-            const installationId = engine.getInstallationId();
+    afterEach(() => {
+        const engine = TelemetryEngine.getInstance();
+        const buf: Map<string, { flushTimeout: NodeJS.Timeout }> = (engine as any).aggregationBuffer;
+        for (const item of buf.values()) {
+            clearTimeout(item.flushTimeout);
+        }
+        buf.clear();
+        engine.registerClients({ supabase: null, supabaseAdmin: null });
+    });
 
-            expect(diagnosticDeviceId).toMatch(/^LE-[0-9A-F]{8}$/);
-            expect(installationId).toMatch(/^[0-9a-f-]{36}$/);
+    afterAll(async () => {
+        const engine = TelemetryEngine.getInstance();
+        if ((engine as any).flushTimer) {
+            clearInterval((engine as any).flushTimer);
+            (engine as any).flushTimer = null;
+        }
+        if (server) {
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+        if (app && (app as any).getPath?.mockImplementation) {
+            (app as any).getPath.mockImplementation(() => process.env.APPDATA || process.cwd());
+        }
+        if (tempUserDataDir && fs.existsSync(tempUserDataDir)) {
+            fs.rmSync(tempUserDataDir, { recursive: true, force: true });
+        }
+    });
 
-            // Transmit a live test report via public anon client
-            const res = await engine.sendDiagnosticTest();
-            expect(res).toBeDefined();
-            expect(res.success).toBe(true);
-            expect(res.message).toContain('Diagnostic test report sent successfully');
-
-            const status = engine.getStatus();
-            expect(status.lastSuccessfulUpload).toBeDefined();
-            expect(status.lastUploadError).toBeNull();
-        });
-
-        it('should ensure zero service-role/private credentials are used during client reporting', () => {
-            // Check credentials module: PUBLIC_SUPABASE_ANON_KEY is a standard JWT with role: "anon"
+    // ── 1. Token Sanity Check (Offline Decode) ──────────────────────────────
+    describe('1. Embedded Anon Token Role Invariant', () => {
+        it('should ensure embedded public client key carries anon role and never service_role', () => {
             const tokenParts = PUBLIC_SUPABASE_ANON_KEY.split('.');
             expect(tokenParts).toHaveLength(3);
             const payload = JSON.parse(Buffer.from(tokenParts[1], 'base64').toString('utf8'));
@@ -80,8 +163,8 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
         });
     });
 
-    // ── 3. Multi-Device Simulation & Fingerprint Aggregation ─────────────────
-    describe('3. Multi-Device Simulation & Metric Aggregation', () => {
+    // ── 2. Multi-Device Simulation & Fingerprint Aggregation ─────────────────
+    describe('2. Multi-Device Simulation & Metric Aggregation', () => {
         it('should generate identical fingerprints across multiple simulated installations', () => {
             const sharedError = {
                 errorType: 'DatabaseFailoverTimeout',
@@ -98,64 +181,17 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
             expect(deviceB_fp).toBe(deviceC_fp);
             expect(deviceA_fp).toHaveLength(32);
         });
-
-        it.skipIf(process.env.RUN_LIVE_TELEMETRY_TESTS !== '1')('should simulate multi-device incident submission and verify metrics structure', async () => {
-            const testFingerprint = crypto.randomBytes(16).toString('hex');
-            const devices = [
-                crypto.randomUUID(),
-                crypto.randomUUID(),
-                crypto.randomUUID()
-            ];
-
-            // Submit from 3 distinct simulated installations to live backend
-            for (let i = 0; i < devices.length; i++) {
-                const payload = {
-                    report_fingerprint: testFingerprint,
-                    occurred_at: new Date(Date.now() - (2 - i) * 60000).toISOString(),
-                    app_version: '1.8.4',
-                    os_name: 'win32',
-                    os_version: '10.0.26100',
-                    architecture: 'x64',
-                    installation_id: devices[i],
-                    user_role: 'sales_executive',
-                    error_type: 'MultiDeviceSimulationTest',
-                    error_message_sanitized: `Simulated error on installation ${i + 1}`,
-                    source: 'main',
-                    severity: 'error',
-                    active_database: 'nas',
-                    database_state: 'degraded',
-                    occurrence_count: 1
-                };
-
-                const { error, status } = await liveAnonClient
-                    .from('client_error_reports')
-                    .insert([payload]);
-
-                expect(error).toBeNull();
-                expect(status).toBe(201);
-            }
-
-            // Verify aggregation logic in summary calculation
-            const sampleReports = [
-                { report_fingerprint: testFingerprint, installation_id: devices[0], failover_reason: 'timeout' },
-                { report_fingerprint: testFingerprint, installation_id: devices[1], failover_reason: 'timeout' },
-                { report_fingerprint: testFingerprint, installation_id: devices[2], failover_reason: null }
-            ];
-
-            const uniqueFp = new Set(sampleReports.map(r => r.report_fingerprint)).size;
-            const affectedInst = new Set(sampleReports.map(r => r.installation_id)).size;
-            const failovers = sampleReports.filter(r => !!r.failover_reason).length;
-
-            expect(uniqueFp).toBe(1);
-            expect(affectedInst).toBe(3);
-            expect(failovers).toBe(2);
-        });
     });
 
-    // ── 4. Admin Security & Role-Based Access Enforcement ───────────────────
-    describe('4. Admin Security & Access Enforcement', () => {
-        it('should strictly deny unauthenticated and normal users from reading diagnostics', async () => {
-            const { data, error } = await liveAnonClient
+    // ── 3. Admin Security & Role-Based Access Enforcement ───────────────────
+    describe('3. Admin Security & Access Enforcement', () => {
+        it('should strictly deny unauthenticated and normal users from reading diagnostics via RLS 42501', async () => {
+            mockMode = 'rls_deny';
+            const loopbackAnonClient = createClient(serverBaseUrl, 'fixture-anon-key', {
+                auth: { persistSession: false, autoRefreshToken: false }
+            });
+
+            const { data, error } = await loopbackAnonClient
                 .from('client_error_reports')
                 .select('*')
                 .limit(10);
@@ -164,13 +200,89 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
             expect(data).toBeNull();
         });
 
-        it('should enforce role-based access validation in getAdminErrorReports', async () => {
+        it('should deny unauthenticated admin queries before touching client_error_reports', async () => {
+            mockMode = 'rls_deny';
+            const unauthClient = {
+                auth: {
+                    getSession: async () => ({ data: { session: null }, error: null })
+                },
+                from: () => {
+                    throw new Error('Unexpected database query for unauthenticated session');
+                }
+            } as any;
+
             const engine = TelemetryEngine.getInstance();
             engine.setCurrentUserRole('cashier');
+            engine.registerClients({ supabase: unauthClient, supabaseAdmin: null });
 
-            // Cashier should not receive admin diagnostics
             const res = await engine.getAdminErrorReports({ page: 1 });
-            expect(res).toBeDefined();
+            expect(res.success).toBe(false);
+            expect(res.error).toContain('authenticated cloud session');
+            expect(res.data).toBeUndefined();
+        });
+
+        it('should reject getAdminErrorReports cleanly when PostgREST enforces 42501 RLS denial', async () => {
+            mockMode = 'rls_deny';
+            const loopbackAdminClient = createClient(serverBaseUrl, 'fixture-service-key', {
+                auth: { persistSession: false, autoRefreshToken: false }
+            });
+            const engine = TelemetryEngine.getInstance();
+            engine.registerClients({ supabase: loopbackAdminClient, supabaseAdmin: loopbackAdminClient });
+
+            const res = await engine.getAdminErrorReports({ page: 1 });
+            expect(res.success).toBe(false);
+            expect(res.error).toContain('permission denied');
+            expect(res.data).toBeUndefined();
+        });
+    });
+
+    // ── 4. Missing client_error_reports Table Graceful Handling ─────────────
+    describe('4. Missing client_error_reports Table Graceful Handling', () => {
+        it('should queue locally, latch remoteTableUnavailable on PGRST205 404, and avoid repeated failing POSTs', async () => {
+            mockMode = 'missing_table';
+            const loopbackClient = createClient(serverBaseUrl, 'fixture-anon-key', {
+                auth: { persistSession: false, autoRefreshToken: false }
+            });
+            const engine = TelemetryEngine.getInstance();
+            engine.setEnabled(true);
+            engine.registerClients({ supabase: loopbackClient, supabaseAdmin: loopbackClient });
+
+            const firstRes = await engine.sendDiagnosticTest();
+            expect(firstRes.success).toBe(true);
+            expect(firstRes.message).toContain('Remote telemetry table unavailable');
+            expect(postReportCount).toBe(1);
+            expect(engine.getStatus().lastUploadError).toBeNull();
+
+            const secondRes = await engine.sendDiagnosticTest();
+            expect(secondRes.success).toBe(true);
+            expect(postReportCount).toBe(1); // latched cleanly after first 404 PGRST205
+
+            const adminRes = await engine.getAdminErrorReports({ page: 1 });
+            expect(adminRes.success).toBe(true);
+            expect(adminRes.data).toEqual([]);
+            expect(adminRes.total).toBe(0);
+            expect(getReportCount).toBe(0);
+        });
+
+        it('should gracefully degrade getAdminErrorReports and pruneRemoteReports when table or RPC is absent', async () => {
+            mockMode = 'missing_table';
+            const loopbackClient = createClient(serverBaseUrl, 'fixture-service-key', {
+                auth: { persistSession: false, autoRefreshToken: false }
+            });
+            const engine = TelemetryEngine.getInstance();
+            engine.registerClients({ supabase: loopbackClient, supabaseAdmin: loopbackClient });
+
+            const adminRes = await engine.getAdminErrorReports({ page: 1 });
+            expect(adminRes.success).toBe(true);
+            expect(adminRes.data).toEqual([]);
+            expect(adminRes.summary?.totalErrors).toBe(0);
+            expect(getReportCount).toBe(1);
+
+            const pruneRes1 = await engine.pruneRemoteReports();
+            expect(pruneRes1).toEqual({ success: true, deletedCount: 0 });
+            const pruneRes2 = await engine.pruneRemoteReports();
+            expect(pruneRes2).toEqual({ success: true, deletedCount: 0 });
+            expect(rpcPruneCount).toBe(0); // skipped because remoteTableUnavailable is latched
         });
     });
 
@@ -180,11 +292,10 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
             const engine = TelemetryEngine.getInstance();
             const initialQueueCount = engine.getStatus().queuedReportsCount;
 
-            // Enqueue test reports directly to test queue bounding
             const testPayload = {
                 report_fingerprint: 'offline_fp_test_1234567890abcdef',
                 occurred_at: new Date().toISOString(),
-                app_version: '1.8.4',
+                app_version: '1.9.2',
                 os_name: 'win32',
                 os_version: '10.0.26100',
                 architecture: 'x64',
@@ -205,10 +316,9 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
             expect(newStatus.queuedReportsCount).toBeLessThanOrEqual(50);
         });
 
-        it('should deduplicate and aggregate repeated rapid errors within 6-second window', () => {
+        it('should deduplicate and aggregate repeated rapid errors within 6-second window', async () => {
             const engine = TelemetryEngine.getInstance();
-            const fp = 'duplicate_debounce_test_12345678';
-
+            engine.setEnabled(true);
             const err = new Error('Frequent rapid database warning');
             for (let i = 0; i < 5; i++) {
                 engine.reportError({
@@ -219,9 +329,13 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
                 });
             }
 
-            // Rapid errors are batched into the debounce map rather than spawning 5 immediate network calls
+            await new Promise<void>(resolve => setImmediate(resolve));
+
             const buffer = (engine as any).aggregationBuffer;
             expect(buffer).toBeDefined();
+            expect(buffer.size).toBe(1);
+            const [entry] = Array.from(buffer.values()) as Array<{ report: { occurrence_count: number } }>;
+            expect(entry.report.occurrence_count).toBe(5);
         });
     });
 
@@ -271,7 +385,6 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
             const rawText = JSON.stringify(sensitiveVector);
             const cleanText = TelemetrySanitizer.sanitizeText(rawText);
 
-            // Assertions for Zero Secrets & Zero PII
             expect(cleanText).not.toContain('MyUltraSecretPassword123!');
             expect(cleanText).not.toContain('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9');
             expect(cleanText).not.toContain('LE-1234567890abcdef1234567890abcdef');
@@ -303,7 +416,7 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
             });
 
             const elapsed = performance.now() - start;
-            expect(elapsed).toBeLessThan(10); // Synchronous thread execution time
+            expect(elapsed).toBeLessThan(10);
         });
 
         it('should report database errors without blocking or throwing', () => {
