@@ -27,6 +27,8 @@
 
 import { supabase } from '../../supabase';
 import { decryptRows } from '../../field-encryption';
+import { enrichMakeOrders } from './orderRelations';
+import { toError } from '../../utils/postgrestError';
 
 export interface SearchProductResult {
     id: number | string;
@@ -555,7 +557,7 @@ export class MakeSearchService {
         if (!normQuery) {
             let q = supabase
                 .from('make_orders')
-                .select('*, salesman:users!make_orders_salesman_id_fkey(full_name), bill:bills!make_orders_bill_id_fkey(invoice_number)')
+                .select('*')
                 .order('created_at', { ascending: false });
 
             if (params.status && params.status !== 'All') {
@@ -565,29 +567,9 @@ export class MakeSearchService {
                 q = q.limit(params.limit);
             }
 
-            try {
-                const { data, error } = await q;
-                if (!error && data) {
-                    return decryptRows(data).map((o: any) => ({
-                        ...o,
-                        salesman_name: o.salesman?.full_name || 'Unassigned',
-                        bill_invoice_number: o.bill?.invoice_number || null
-                    }));
-                }
-            } catch (err: any) {
-                console.warn('[MakeSearchService.searchOrders] Default query error:', err.message);
-            }
-
-            const { data: baseData } = await supabase
-                .from('make_orders')
-                .select('*, salesman:users!make_orders_salesman_id_fkey(full_name)')
-                .order('created_at', { ascending: false });
-
-            return decryptRows(baseData || []).map((o: any) => ({
-                ...o,
-                salesman_name: o.salesman?.full_name || 'Unassigned',
-                bill_invoice_number: null
-            }));
+            const { data, error } = await q;
+            if (error) throw toError(error, 'Failed to search MAKE orders.');
+            return await enrichMakeOrders(supabase, data || []);
         }
 
         const queryTokens = normQuery.split(/\s+/).filter(t => t.length > 0);
@@ -669,53 +651,21 @@ export class MakeSearchService {
         }
 
         // 4. Fetch full order records for all matched IDs
-        try {
-            let q = supabase
-                .from('make_orders')
-                .select('*, salesman:users!make_orders_salesman_id_fkey(full_name), bill:bills!make_orders_bill_id_fkey(invoice_number)')
-                .in('id', idList)
-                .order('created_at', { ascending: false });
-
-            if (params.status && params.status !== 'All') {
-                q = q.eq('status', params.status);
-            }
-            if (limit) {
-                q = q.limit(limit);
-            }
-
-            const { data, error } = await q;
-            if (!error && data) {
-                return decryptRows(data).map((o: any) => ({
-                    ...o,
-                    salesman_name: o.salesman?.full_name || 'Unassigned',
-                    bill_invoice_number: o.bill?.invoice_number || null
-                }));
-            }
-        } catch (err: any) {
-            console.warn('[MakeSearchService.searchOrders] Joined fetch error, falling back:', err.message);
-        }
-
-        // Fallback without bills join
-        let baseQ = supabase
+        let q = supabase
             .from('make_orders')
-            .select('*, salesman:users!make_orders_salesman_id_fkey(full_name)')
+            .select('*')
             .in('id', idList)
             .order('created_at', { ascending: false });
 
         if (params.status && params.status !== 'All') {
-            baseQ = baseQ.eq('status', params.status);
+            q = q.eq('status', params.status);
         }
         if (limit) {
-            baseQ = baseQ.limit(limit);
+            q = q.limit(limit);
         }
 
-        const { data: baseData, error: baseErr } = await baseQ;
-        if (baseErr) throw baseErr;
-
-        return decryptRows(baseData || []).map((o: any) => ({
-            ...o,
-            salesman_name: o.salesman?.full_name || 'Unassigned',
-            bill_invoice_number: null
-        }));
+        const { data, error } = await q;
+        if (error) throw toError(error, 'Failed to fetch matched MAKE orders.');
+        return await enrichMakeOrders(supabase, data || []);
     }
 }

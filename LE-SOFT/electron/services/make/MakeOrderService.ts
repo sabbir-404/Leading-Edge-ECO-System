@@ -12,7 +12,7 @@
  */
 
 import { supabase } from '../../supabase';
-import { MakePricingService, PricingItem, PricingOverride } from './MakePricingService';
+import { MakePricingService, PricingItem, PricingOverride, round2 } from './MakePricingService';
 import { MakeVersionService } from './MakeVersionService';
 import { MakeSearchService } from './MakeSearchService';
 import { SessionManager, UserSession } from '../../session-manager';
@@ -1003,15 +1003,62 @@ export class MakeOrderService {
             return { success: false, error: updErr.message };
         }
 
-        // Snapshot cost to items if updated
+        // Snapshot verified item unit cost(s) to make_order_items (column: item_cost_price)
         if (has2331PricingReview && effectiveVerifiedCost > 0) {
             try {
-                await supabase
+                const { data: orderItems } = await supabase
                     .from('make_order_items')
-                    .update({ cost_price: effectiveVerifiedCost })
+                    .select('id, product_id, product_name, quantity, item_cost_price')
                     .eq('order_id', orderId);
+                const rows = orderItems || [];
+                if (rows.length === 1) {
+                    const qty = Math.max(1, Number(rows[0].quantity) || 1);
+                    const unitCost = round2(effectiveVerifiedCost / qty);
+                    await supabase
+                        .from('make_order_items')
+                        .update({ item_cost_price: unitCost })
+                        .eq('id', rows[0].id);
+                } else if (rows.length > 1) {
+                    // Distribute verified cost only to unpriced/2331 item(s) when unambiguous
+                    const { data: prod2331Rows } = await supabase
+                        .from('make_products')
+                        .select('id')
+                        .eq('product_code', '2331');
+                    const prod2331Ids = new Set((prod2331Rows || []).map((p: any) => Number(p.id)));
+                    const isItem2331 = (it: any) =>
+                        prod2331Ids.has(Number(it.product_id)) ||
+                        String(it.product_name || '').includes('2331');
+
+                    const targetItems = rows.filter(isItem2331);
+                    const otherPricedTotal = rows
+                        .filter((it: any) => !isItem2331(it))
+                        .reduce((sum: number, it: any) => {
+                            const c = Number(it.item_cost_price);
+                            return sum + (Number.isFinite(c) && c > 0 ? c * (Number(it.quantity) || 1) : 0);
+                        }, 0);
+
+                    if (targetItems.length === 1) {
+                        const qty = Math.max(1, Number(targetItems[0].quantity) || 1);
+                        const remainingCost = Math.max(0, round2(effectiveVerifiedCost - otherPricedTotal));
+                        if (remainingCost > 0) {
+                            await supabase
+                                .from('make_order_items')
+                                .update({ item_cost_price: round2(remainingCost / qty) })
+                                .eq('id', targetItems[0].id);
+                        }
+                    } else if (targetItems.length > 1 && otherPricedTotal === 0) {
+                        const totalTargetQty = targetItems.reduce((s: number, it: any) => s + Math.max(1, Number(it.quantity) || 1), 0);
+                        const sharedUnitCost = round2(effectiveVerifiedCost / Math.max(1, totalTargetQty));
+                        for (const ti of targetItems) {
+                            await supabase
+                                .from('make_order_items')
+                                .update({ item_cost_price: sharedUnitCost })
+                                .eq('id', ti.id);
+                        }
+                    }
+                }
             } catch (itemErr) {
-                console.warn('[MakeOrderService] Could not snapshot item cost_price:', itemErr);
+                console.warn('[MakeOrderService] Could not snapshot item_cost_price:', itemErr);
             }
         }
 
@@ -1517,7 +1564,15 @@ export class MakeOrderService {
                     changedFieldNames.add('color');
                 }
                 if (itUpd.item_cost_price !== undefined && itUpd.item_cost_price !== currentItem.item_cost_price) {
-                    itemPayload.item_cost_price = Number(itUpd.item_cost_price) || 0;
+                    if (itUpd.item_cost_price === null || itUpd.item_cost_price === '') {
+                        itemPayload.item_cost_price = null;
+                    } else {
+                        const parsedCost = Number(itUpd.item_cost_price);
+                        if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+                            return { success: false, error: 'Item cost price must be a non-negative number.' };
+                        }
+                        itemPayload.item_cost_price = round2(parsedCost);
+                    }
                     itemsModified = true;
                 }
                 if (itUpd.item_sale_price !== undefined && itUpd.item_sale_price !== currentItem.item_sale_price) {

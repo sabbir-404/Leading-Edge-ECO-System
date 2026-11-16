@@ -530,7 +530,7 @@ export class DurableOutboxService {
                 if (nextRetry >= record.maxRetries) {
                     this.markDeadLetter(id, `Custom operation ${entityType} failed after ${nextRetry} retries: ${err.message}`);
                 } else {
-                    this.incrementRetry(id, record.retryCount, record.maxRetries);
+                    this.incrementRetry(id, record.retryCount, record.maxRetries, err.message);
                 }
                 return;
             }
@@ -541,6 +541,7 @@ export class DurableOutboxService {
 
         let sbSuccess = status === 'synced_nas' || status === 'completed' || this.hasTargetRecord(id, 'supabase');
         let nasSuccess = status === 'completed' || this.hasTargetRecord(id, 'nas');
+        let lastSbError: string | undefined;
 
         // 1. Primary Attempt: Supabase Cloud PostgreSQL
         if (isSbTarget && !sbSuccess && this.supabaseClient) {
@@ -554,7 +555,9 @@ export class DurableOutboxService {
             const estBytes = DurableOutboxService.estimateDatabaseBytes(sbPayload, operation);
             const canBuffer = await quotaMgr.reserveDatabaseQuota(`db_${id}`, estBytes);
 
-            if (canBuffer) {
+            if (!canBuffer) {
+                lastSbError = 'Supabase quota buffer ceiling reached.';
+            } else {
                 try {
                     const result = await this.executeOnClient(
                         this.supabaseClient,
@@ -573,12 +576,14 @@ export class DurableOutboxService {
                                 this.recordResolvedId(id, 'supabase', result.resolvedId);
                             }
                         } else {
+                            lastSbError = 'Supabase buffer quota commit rejected or ambiguous.';
                             console.warn(`[Outbox] Supabase buffer quota commit rejected or ambiguous for op ${id}. Retaining in local outbox.`);
                             sbSuccess = false;
                         }
                     } else {
                         await quotaMgr.releaseDatabaseQuota(`db_${id}`, 0, 'released');
                         const classified = this.classifyError(result.error);
+                        lastSbError = classified.message || 'Supabase write failed';
                         if (classified.isPermanent) {
                             // If it's a foreign key error on Supabase because parent hasn't committed yet,
                             // mark as blocked_dependency rather than failing permanently
@@ -591,6 +596,7 @@ export class DurableOutboxService {
                         }
                     }
                 } catch (err: any) {
+                    lastSbError = err?.message || 'Supabase write exception';
                     await quotaMgr.releaseDatabaseQuota(`db_${id}`, 0, 'released');
                 }
             }
@@ -621,7 +627,7 @@ export class DurableOutboxService {
                     }
                 } else {
                     const classified = this.classifyError(result.error);
-                    if (classified.code === '42703' || classified.message.includes('installation_charge') || classified.message.includes('installation_note')) {
+                    if (classified.code === '42703' || classified.code === 'PGRST204' || classified.message.includes('installation_charge') || classified.message.includes('installation_note')) {
                         console.warn(`[Outbox] NAS schema warning (column missing on TrueNAS replica): ${classified.message}`);
                     }
                 }
@@ -644,7 +650,7 @@ export class DurableOutboxService {
             this.invokeCallbacks(id, true, { completed: true, replicationPending: true });
         } else {
             // Supabase primary write failed or offline: retry with backoff
-            this.incrementRetry(id, record.retryCount, record.maxRetries);
+            this.incrementRetry(id, record.retryCount, record.maxRetries, lastSbError);
         }
     }
 
@@ -992,13 +998,20 @@ export class DurableOutboxService {
         const msg = String(err.message || err.details || err || '');
         const code = String(err.code || '');
 
-        // Postgres permanent errors: 42703 (undefined_column), 23505 (unique_violation), 23502 (not_null_violation), 23503 (foreign_key)
-        const isPermanent = 
-            code === '42703' || 
-            code === '23502' || 
-            code === '23503' || 
-            code === '42P01' || 
+        // Postgres & PostgREST permanent errors: 42703 / PGRST204 (undefined_column),
+        // 42P01 / PGRST205 (undefined_table), 23505 (unique_violation), 23502 (not_null), 23503 (foreign_key)
+        const upperCode = code.toUpperCase();
+        const isPermanent =
+            upperCode === '42703' ||
+            upperCode === '23502' ||
+            upperCode === '23503' ||
+            upperCode === '42P01' ||
+            upperCode === '42883' ||
+            upperCode === 'PGRST204' ||
+            upperCode === 'PGRST205' ||
+            upperCode === 'PGRST202' ||
             msg.includes('does not exist') ||
+            msg.includes('Could not find the') ||
             msg.includes('foreign key') ||
             msg.includes('violates not-null') ||
             msg.includes('invalid input syntax') ||
@@ -1076,29 +1089,48 @@ export class DurableOutboxService {
     public markDeadLetter(id: string, errorMsg: string): void {
         if (!this.db) return;
         try {
+            const now = Date.now();
             this.db.prepare(`
                 UPDATE outbox_operations
                 SET status = 'dead_letter', last_error = ?, updated_at = ?
                 WHERE id = ?
-            `).run(errorMsg, Date.now(), id);
+            `).run(errorMsg, now, id);
+            this.db.prepare(`
+                UPDATE outbox_operations
+                SET last_error = ?, updated_at = ?
+                WHERE dependency_op_id = ? AND status = 'blocked_dependency'
+            `).run(`Waiting on dead-lettered parent operation ${id}: ${errorMsg}`, now, id);
             console.error(`[DurableOutbox] Operation ${id} moved to DEAD_LETTER:`, errorMsg);
             this.invokeCallbacks(id, false, new Error(errorMsg));
             this.broadcastOutboxStatus();
         } catch {}
     }
 
-    private incrementRetry(id: string, currentRetries: number, maxRetries: number): void {
+    private incrementRetry(id: string, currentRetries: number, maxRetries: number, errorMsg?: string): void {
         if (!this.db) return;
         const nextCount = currentRetries + 1;
+        const cleanError = errorMsg ? String(errorMsg).slice(0, 1000) : null;
         try {
             if (nextCount >= maxRetries) {
-                this.markDeadLetter(id, `Exceeded max retry threshold (${maxRetries} attempts)`);
+                const msg = cleanError
+                    ? `Exceeded max retry threshold (${maxRetries} attempts): ${cleanError}`
+                    : `Exceeded max retry threshold (${maxRetries} attempts)`;
+                this.markDeadLetter(id, msg);
             } else {
+                const now = Date.now();
                 this.db.prepare(`
                     UPDATE outbox_operations
                     SET retry_count = ?, updated_at = ?, next_attempt_at = ?
                     WHERE id = ?
-                `).run(nextCount, Date.now(), Date.now() + this.retryDelayMs(currentRetries), id);
+                `).run(nextCount, now, now + this.retryDelayMs(currentRetries), id);
+                if (cleanError) {
+                    this.db.prepare(`
+                        UPDATE outbox_operations
+                        SET last_error = ?
+                        WHERE id = ?
+                    `).run(cleanError, id);
+                }
+                this.broadcastOutboxStatus();
             }
         } catch (err: any) {
             console.warn(`[DurableOutbox] Could not schedule retry for ${id}:`, err?.message || err);

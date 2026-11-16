@@ -175,9 +175,9 @@ async function executeWriteOnClient(client: any, entry: QueueEntry, encData: any
         if (table === 'bills') {
             let res = await client.from(table).upsert(encData as any, { onConflict: 'invoice_number' });
 
-            // NAS Schema Defense: PostgREST 42703 (undefined_column: installation_charge or installation_note)
+            // NAS Schema Defense: Postgres 42703 / PostgREST PGRST204 (undefined_column: installation_charge or installation_note)
             // PRESERVE BILLING DATA: Never discard required financial fields!
-            if (res?.error && (res.error.code === '42703' || String(res.error.message || '').includes('installation_charge') || String(res.error.message || '').includes('installation_note'))) {
+            if (res?.error && (res.error.code === '42703' || res.error.code === 'PGRST204' || String(res.error.message || '').includes('installation_charge') || String(res.error.message || '').includes('installation_note'))) {
                 console.error(`[WriteQueue] ${clientName || 'Target'} schema missing required columns (Postgres 42703: ${res.error.message}). Retaining complete billing payload intact in durable storage.`);
                 return res.error; // Do NOT strip fields! Surface error to route to dead-letter safely.
             }

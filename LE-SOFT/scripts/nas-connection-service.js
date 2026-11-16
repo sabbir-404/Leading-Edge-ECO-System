@@ -26,8 +26,15 @@
  *  - GET  /api/clients         Registry snapshot (Secured with ADMIN_SECRET)
  */
 
-const http = require('http');
-const crypto = require('crypto');
+import http from 'node:http';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { URL, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const isDirectExecution = Boolean(process.argv[1])
+    && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 const PORT = Number(process.env.PORT || 8085);
 const LEASE_DURATION_MS = 45 * 1000;      // 45-second lease window
@@ -54,7 +61,7 @@ const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)
 if (!isTestEnv) {
     if (!adminSecret || adminSecret.length < 16 || PROHIBITED_DEFAULTS.includes(adminSecret.toLowerCase().trim())) {
         console.error('[FATAL] nas-connection-service: ADMIN_SECRET environment variable is missing, shorter than 16 characters, or matches a prohibited default. Service refuses to start in production.');
-        if (require.main === module) {
+        if (isDirectExecution) {
             process.exit(1);
         }
     }
@@ -115,7 +122,8 @@ const MAX_DB_QUEUE = 1000;
 
 if (process.env.DATABASE_URL || (process.env.PGHOST && process.env.PGPASSWORD)) {
     try {
-        const { Pool } = require('pg');
+        const pgModule = require('pg');
+        const Pool = pgModule.Pool || pgModule.default?.Pool;
         pgPool = new Pool({
             connectionString: process.env.DATABASE_URL,
             host: process.env.PGHOST || '127.0.0.1',
@@ -286,7 +294,13 @@ async function flushDbQueue() {
     isFlushingQueue = false;
 }
 
-setInterval(flushDbQueue, QUEUE_FLUSH_INTERVAL_MS);
+let queueFlushTimer = null;
+function ensureQueueTimerStarted() {
+    if (!queueFlushTimer) {
+        queueFlushTimer = setInterval(flushDbQueue, QUEUE_FLUSH_INTERVAL_MS);
+        queueFlushTimer.unref?.();
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 4. HTTP Helpers
@@ -590,7 +604,9 @@ async function handleRequest(req, res) {
 // ─────────────────────────────────────────────────────────────────────────────
 // 6. Sweeper & Lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
-setInterval(() => {
+let sweepTimer = null;
+
+function runLeaseSweep() {
     const now = Date.now();
     let active = 0;
     for (const [id, session] of clientRegistry.entries()) {
@@ -610,24 +626,71 @@ setInterval(() => {
     }
     metrics.activeLeases = active;
     enqueueDbWrite('sweep', {});
-}, SWEEP_INTERVAL_MS);
+}
+
+function ensureSweepTimerStarted() {
+    if (!sweepTimer) {
+        sweepTimer = setInterval(runLeaseSweep, SWEEP_INTERVAL_MS);
+        sweepTimer.unref?.();
+    }
+}
 
 function createServer() {
+    ensureQueueTimerStarted();
+    ensureSweepTimerStarted();
     return http.createServer(handleRequest);
 }
 
-if (require.main === module) {
+async function shutdownService(server) {
+    if (queueFlushTimer) {
+        clearInterval(queueFlushTimer);
+        queueFlushTimer = null;
+    }
+    if (sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+    }
+    try {
+        await flushDbQueue();
+    } catch (err) {
+        console.warn('[NAS Connection Service] Shutdown flush warning:', err?.message || err);
+    }
+    if (server && typeof server.close === 'function') {
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
+    if (pgPool && typeof pgPool.end === 'function') {
+        try {
+            await pgPool.end();
+        } catch {}
+        pgPool = null;
+    }
+}
+
+if (isDirectExecution) {
     hydrateFromDatabase().finally(() => {
         const srv = createServer();
-        srv.listen(PORT, '0.0.0.0', () => {
-            console.log(`[NAS Connection Service] Listening on 0.0.0.0:${PORT}`);
+        const bindHost = process.env.HOST || '0.0.0.0';
+        srv.listen(PORT, bindHost, () => {
+            console.log(`[NAS Connection Service] Listening on ${bindHost}:${PORT}`);
             console.log(`[NAS Connection Service] Lease window: ${LEASE_DURATION_MS / 1000}s, Sweep interval: ${SWEEP_INTERVAL_MS / 1000}s`);
             console.log(`[NAS Connection Service] DB Persistence: ${dbDiagnostics.status}`);
         });
+
+        let shuttingDown = false;
+        const onSignal = (sig) => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            console.log(`[NAS Connection Service] Received ${sig}, shutting down cleanly...`);
+            shutdownService(srv)
+                .then(() => process.exit(0))
+                .catch(() => process.exit(1));
+        };
+        process.on('SIGINT', () => onSignal('SIGINT'));
+        process.on('SIGTERM', () => onSignal('SIGTERM'));
     });
 }
 
-module.exports = {
+export {
     createServer,
     handleRequest,
     clientRegistry,
@@ -636,5 +699,7 @@ module.exports = {
     dbDiagnostics,
     dbQueue,
     flushDbQueue,
-    hydrateFromDatabase
+    hydrateFromDatabase,
+    runLeaseSweep,
+    shutdownService
 };

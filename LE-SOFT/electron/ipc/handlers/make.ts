@@ -2840,7 +2840,9 @@ export function registerMakeHandlers(): void {
                     size_label: item.size_label || 'Standard Dimensions',
                     color_name: item.color_name || 'Standard Color',
                     quantity: qty,
-                    item_cost_price: Number(item.item_cost_price) || 0,
+                    item_cost_price: (item.item_cost_price !== null && item.item_cost_price !== undefined && item.item_cost_price !== '' && Number.isFinite(Number(item.item_cost_price)))
+                    ? Number(item.item_cost_price)
+                    : null,
                     item_sale_price: itemPrice > 0 ? itemPrice : null,
                     total_sale_price: itemPrice > 0 ? (itemPrice * qty) : null,
                     salesperson_note: item.salesperson_note || ''

@@ -63,6 +63,8 @@ const getOrderSizeLabel = (size: any, fallback?: any): string => {
   return rawDimensions || 'Not available';
 };
 
+import { preserveNullablePrice } from '../../utils/makePricingHelpers';
+
 interface CartItem {
   _id: string;
   product_id?: number;
@@ -401,8 +403,8 @@ const PlaceOrder: React.FC = () => {
           color_name: it.color_name || undefined,
           color_code: it.color_code || undefined,
           quantity: it.quantity > 0 ? it.quantity : 1,
-          item_cost_price: pricingPerms.canViewCostPrice ? (it.item_cost_price || it.unit_cost_price || 0) : 0,
-          item_sale_price: pricingPerms.canViewSalePrice ? (it.item_sale_price || it.unit_sale_price || null) : null,
+          item_cost_price: pricingPerms.canViewCostPrice ? preserveNullablePrice(it.item_cost_price !== undefined ? it.item_cost_price : it.unit_cost_price) : null,
+          item_sale_price: pricingPerms.canViewSalePrice ? preserveNullablePrice(it.item_sale_price !== undefined ? it.item_sale_price : it.unit_sale_price) : null,
           max_discount_type: it.max_discount_type || undefined,
           max_discount_value: it.max_discount_value !== undefined && it.max_discount_value !== null ? Number(it.max_discount_value) : undefined,
           notes: it.designer_notes || it.notes || '',
@@ -420,8 +422,8 @@ const PlaceOrder: React.FC = () => {
           spec_details: dup.description || '',
           dimensions_text: undefined,
           quantity: dup.quantity || 1,
-          item_cost_price: pricingPerms.canViewCostPrice ? (dup.cost_price || 0) : 0,
-          item_sale_price: pricingPerms.canViewSalePrice ? (dup.sale_price || null) : null,
+          item_cost_price: pricingPerms.canViewCostPrice ? preserveNullablePrice(dup.cost_price) : null,
+          item_sale_price: pricingPerms.canViewSalePrice ? preserveNullablePrice(dup.sale_price) : null,
           notes: dup.description || ''
         }]);
       }
@@ -469,7 +471,7 @@ const PlaceOrder: React.FC = () => {
   const pricingSummary = React.useMemo(() => {
     const totalQty = cartItems.reduce((acc, i) => acc + i.quantity, 0);
     const totalCostPrice = pricingPerms.canViewCostPrice
-      ? Math.round((cartItems.reduce((acc, i) => acc + (Number(i.item_cost_price) || 0) * i.quantity, 0) + Number.EPSILON) * 100) / 100
+      ? Math.round((cartItems.reduce((acc, i) => acc + (preserveNullablePrice(i.item_cost_price) ?? 0) * i.quantity, 0) + Number.EPSILON) * 100) / 100
       : 0;
     const hasAnySalePrice = cartItems.some(i => i.item_sale_price !== null && i.item_sale_price !== undefined && i.item_sale_price !== '');
     const subtotal = hasAnySalePrice
@@ -1199,7 +1201,9 @@ const PlaceOrder: React.FC = () => {
   };
 
   const handleAddItemToOrder = () => {
-    const costP = pricingPerms.canViewCostPrice && itemCostPrice !== '' && itemCostPrice !== null && itemCostPrice !== undefined ? Math.max(0, Number(itemCostPrice) || 0) : null;
+    const costP = pricingPerms.canViewCostPrice && itemCostPrice !== null && itemCostPrice !== undefined && itemCostPrice !== ''
+      ? preserveNullablePrice(itemCostPrice)
+      : null;
     const saleP = itemSalePrice !== '' ? Math.max(0, Number(itemSalePrice) || 0) : null;
     const qty = itemQuantity > 0 ? itemQuantity : 1;
 
@@ -1507,7 +1511,7 @@ const PlaceOrder: React.FC = () => {
           color_id: i.color_id || null,
           color_name: i.color_name || null,
           quantity: i.quantity,
-          item_cost_price: pricingPerms.canViewCostPrice && i.item_cost_price !== null && i.item_cost_price !== undefined && i.item_cost_price !== '' ? (Number(i.item_cost_price) || 0) : null,
+          item_cost_price: pricingPerms.canViewCostPrice ? preserveNullablePrice(i.item_cost_price) : null,
           item_sale_price: i.item_sale_price !== null && i.item_sale_price !== undefined && i.item_sale_price !== '' ? Number(i.item_sale_price) : null,
           discount_type: i.discount_type || null,
           discount_value: i.discount_value !== undefined && i.discount_value !== null && i.discount_value !== '' ? Number(i.discount_value) : null,
@@ -3081,7 +3085,9 @@ const PlaceOrder: React.FC = () => {
                             }}>
                               <span>Total Estimated Cost:</span>
                               <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                                ৳{pricingSummary.totalCostPrice.toLocaleString()}
+                                {cartItems.some(i => preserveNullablePrice(i.item_cost_price) !== null)
+                                  ? `৳${pricingSummary.totalCostPrice.toLocaleString()}`
+                                  : <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>Pending Designer</span>}
                               </span>
                             </div>
                           )}

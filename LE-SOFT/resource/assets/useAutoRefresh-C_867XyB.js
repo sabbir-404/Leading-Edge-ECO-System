@@ -1,1 +1,0 @@
-import{r as o}from"./index-Dk6TYEKe.js";function i(t,r){const n=o.useRef(r);n.current=r;const u=[...t].sort().join(",");o.useEffect(()=>{const e=window.electron;if(!e||!e.onDataUpdated)return;const c={current:t},s=e.onDataUpdated(f=>{(c.current.includes(f)||c.current.includes("*"))&&n.current()});return()=>{s&&s()}},[u])}export{i as u};

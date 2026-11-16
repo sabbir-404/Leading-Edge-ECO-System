@@ -186,18 +186,23 @@ function setupAutoUpdater() {
         }
     });
     
-    // Check for updates 5 s after launch
+    // Check for updates 5 s after launch (skip in unpacked/portable runs lacking app-update.yml)
     if (app.isPackaged) {
-        setTimeout(() => {
-            updaterLogger.info('Running automated 5s startup update check...');
-            autoUpdater.checkForUpdates().catch((e: any) => {
-                if (process.platform === 'darwin') {
-                    performManualMacCheck();
-                } else {
-                    updaterLogger.error(`Startup update check error: ${sanitizeUpdaterLog(e?.message)}`);
-                }
-            });
-        }, 5000);
+        const updateConfigPath = path.join(process.resourcesPath, 'app-update.yml');
+        if (fs.existsSync(updateConfigPath)) {
+            setTimeout(() => {
+                updaterLogger.info('Running automated 5s startup update check...');
+                autoUpdater.checkForUpdates().catch((e: any) => {
+                    if (process.platform === 'darwin') {
+                        performManualMacCheck();
+                    } else {
+                        updaterLogger.error(`Startup update check error: ${sanitizeUpdaterLog(e?.message)}`);
+                    }
+                });
+            }, 5000);
+        } else {
+            updaterLogger.info('Skipping automated startup update check: app-update.yml not present (unpacked/portable runtime).');
+        }
     }
 }
 

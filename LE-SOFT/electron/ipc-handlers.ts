@@ -45,6 +45,12 @@ import { WindowsNotificationService } from './services/WindowsNotificationServic
 import { WatchdogService } from './services/WatchdogService';
 import { generateLicenseForMachine } from './services/license-generation';
 import { getRuntimeEnvironment, isLoopbackEndpoint, isNonProductionEnvironment } from './runtime-environment';
+import { toError, isMissingSchemaError } from './utils/postgrestError';
+import { enrichMakeOrders, fetchUserFullNamesById } from './services/make/orderRelations';
+import { buildLedgerNotesWithMetadata, parseLedgerMetadataFromNotes } from './utils/ledgerMetadata';
+import { syncUserCloudProfile } from './utils/userCloudSync';
+import { generateNextProductCode, safeOptionalListQuery } from './utils/productSchema';
+import { buildSchemaSafeBillFields } from './utils/billingSchema';
 
 const BCRYPT_ROUNDS = 12;
 const HOSTINGER_UPLOAD_URL = process.env.HOSTINGER_UPLOAD_URL || 'https://leadingedge.com.bd/api/upload_image.php';
@@ -901,8 +907,16 @@ export function registerHandlers() {
 
     ipcMain.handle('get-ledgers', async () => {
         const { data, error } = await supabase.from('ledgers').select('*, group:groups(name)').order('name');
-        if (error) throw error;
-        return decryptRows(data || []).map((l: any) => ({ ...l, group_name: l.group?.name || null }));
+        if (error) throw toError(error, 'Failed to fetch ledgers.');
+        return decryptRows(data || []).map((l: any) => {
+            const meta = parseLedgerMetadataFromNotes(l.notes);
+            return {
+                ...l,
+                group_name: l.group?.name || null,
+                store_name: l.store_name || meta.store_name || '',
+                payment_method: l.payment_method || meta.payment_method || '',
+            };
+        });
     });
 
     ipcMain.handle('create-ledger', async (_e, ledger) => {
@@ -912,6 +926,7 @@ export function registerHandlers() {
         }
         const { name, group, openingBalance, type, mailingName, address, gstin, contactPerson, contactNumber, email, notes, paymentStatus, storeName, paymentMethod } = ledger;
         const { data: grp } = await supabase.from('groups').select('id').eq('name', group).maybeSingle();
+        const persistedNotes = buildLedgerNotesWithMetadata(notes, { storeName, paymentMethod });
         const { data, error } = await supabase.from('ledgers').insert({
             name,
             group_id: grp?.id || null,
@@ -923,13 +938,11 @@ export function registerHandlers() {
             contact_person: contactPerson || '',
             contact_number: contactNumber || '',
             email: email || '',
-            notes: notes || '',
+            notes: persistedNotes,
             payment_status: paymentStatus || 'OPEN',
-            store_name: storeName || '',
-            payment_method: paymentMethod || '',
             company_id: 1,
         }).select('id').single();
-        if (error) throw error;
+        if (error) throw toError(error, 'Failed to create ledger.');
         await writeAuditLog({
             module: 'Accounts',
             action: 'CREATE',
@@ -1530,80 +1543,34 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product', async (_e, id: number) => {
-        const { data, error } = await supabase.from('products').select('*, unit:units(name,symbol), group:stock_groups(name), supplier:ledgers(id,name,store_name,contact_number,contact_person)').eq('id', id).maybeSingle();
-        if (error) throw error;
+        const { data, error } = await supabase
+            .from('products')
+            .select('*, unit:units(name,symbol), group:stock_groups(name)')
+            .eq('id', id)
+            .maybeSingle();
+        if (error) throw toError(error, 'Failed to fetch product.');
         if (!data) return null;
-        const { data: attributeValues } = await supabase
-            .from('product_attribute_values')
-            .select('id, value, attribute:product_attributes(id,name,input_type,options)')
-            .eq('product_id', id);
+        const attributeValues = await safeOptionalListQuery(
+            Promise.resolve(
+                supabase
+                    .from('product_attribute_values')
+                    .select('id, value, attribute:product_attributes(id,name,input_type,options)')
+                    .eq('product_id', id)
+            )
+        );
         return {
             ...data,
+            product_code: (data as any).product_code || data.sku || '',
             unit_name: data.unit?.name || null,
             unit_symbol: data.unit?.symbol || null,
             group_name: data.group?.name || null,
-            supplier_name: data.supplier?.name || null,
-            attributes: attributeValues || []
+            supplier_name: null,
+            attributes: attributeValues
         };
     });
 
     async function generateProductCode(product: any, stockGroupId: number | null) {
-        if (!stockGroupId) {
-            throw new Error('Stock group is required to generate the product model number.');
-        }
-        const originType = product.originType || 'LOCAL';
-        const { data: rule, error: ruleError } = await supabase
-            .from('product_model_rules')
-            .select('*')
-            .eq('origin_type', originType)
-            .eq('stock_group_id', stockGroupId)
-            .eq('is_active', true)
-            .maybeSingle();
-
-        if (ruleError) throw ruleError;
-        
-        let ruleToUse = rule;
-        if (!ruleToUse) {
-            // Fetch the stock group name to generate a default group code
-            const { data: groupData } = await supabase
-                .from('stock_groups')
-                .select('name')
-                .eq('id', stockGroupId)
-                .maybeSingle();
-            
-            const groupName = groupData?.name || 'GEN';
-            const cleanedGroup = groupName.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().substring(0, 3) || 'GEN';
-            const originCode = originType === 'IMPORTED' ? 'IMP' : 'LOC';
-            
-            ruleToUse = {
-                origin_code: originCode,
-                group_code: cleanedGroup.padEnd(3, 'X'),
-                batch_sequence: 1,
-                serial_padding: 4
-            };
-        }
-
-        const { data: lastProduct, error: serialError } = await supabase
-            .from('products')
-            .select('serial_number')
-            .eq('origin_type', originType)
-            .eq('stock_group_id', stockGroupId)
-            .not('serial_number', 'is', null)
-            .order('serial_number', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-        if (serialError) throw serialError;
-
-        const serial = Number(lastProduct?.serial_number || 0) + 1;
-        const serialText = String(serial).padStart(Number(ruleToUse.serial_padding) || 4, '0');
-        const batchText = String(ruleToUse.batch_sequence || 1).padStart(2, '0');
-        return {
-            code: `${ruleToUse.origin_code}.${ruleToUse.group_code}.${batchText}.${serialText}`,
-            originCode: ruleToUse.origin_code,
-            groupCode: ruleToUse.group_code,
-            batchCode: batchText,
-            serial,
-        };
+        return generateNextProductCode(supabase, product || {}, stockGroupId);
     }
 
     ipcMain.handle('create-product', async (_e, product) => {
@@ -1611,7 +1578,7 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Admin or Super Admin access required');
         }
-        const { name, category, purchasePrice, sellingPrice, taxRate, description, unit, stockGroup, imagePath, imageGallery, quantity, locationRow, locationRack, locationBin, originType, supplierLedgerId, importedSupplierName, importReference, importCountry, specs, attributes, lowStockThreshold, lowStockAlertEnabled } = product;
+        const { name, category, purchasePrice, sellingPrice, taxRate, hsnCode, description, unit, stockGroup, imagePath, quantity, godownId, locationRow, locationRack, locationBin, originType, attributes, lowStockThreshold, lowStockAlertEnabled } = product;
         const { data: uRow } = await supabase.from('units').select('id').eq('name', unit).maybeSingle();
         const { data: gRow } = await supabase.from('stock_groups').select('id').eq('name', stockGroup).maybeSingle();
         const { data: originRow, error: originError } = await supabase
@@ -1619,7 +1586,7 @@ export function registerHandlers() {
             .select('*')
             .eq('origin_key', originType || 'LOCAL')
             .maybeSingle();
-        if (originError) throw originError;
+        if (originError) throw toError(originError, 'Failed to verify product origin.');
         if (originRow?.requires_superadmin && !isSessionSuperadmin(session)) {
             throw new Error(`${originRow.name} products can only be created by Super Admin.`);
         }
@@ -1627,38 +1594,27 @@ export function registerHandlers() {
         const { data, error } = await supabase.from('products').insert({
             name,
             sku: generated.code,
-            product_code: generated.code,
-            model_number: generated.code,
-            import_type_code: generated.originCode,
-            model_group_code: generated.groupCode,
-            batch_code: generated.batchCode,
-            serial_number: generated.serial,
             category: category || '',
             purchase_price: purchasePrice || 0,
             selling_price: sellingPrice || 0,
             tax_rate: taxRate || 0,
+            hsn_code: hsnCode || '',
             description: description || '',
             unit_id: uRow?.id || null,
             stock_group_id: gRow?.id || null,
             company_id: 1,
             image_path: imagePath || '',
-            image_gallery: imageGallery || [],
             quantity: quantity || 0,
+            godown_id: godownId || null,
             location_row: locationRow || null,
             location_rack: locationRack || null,
             location_bin: locationBin || null,
-            origin_type: originType || 'LOCAL',
-            supplier_ledger_id: supplierLedgerId || null,
-            imported_supplier_name: importedSupplierName || null,
-            import_reference: importReference || null,
-            import_country: importCountry || null,
-            specs: specs || {},
             low_stock_threshold: Number(lowStockThreshold || 0),
             low_stock_alert_enabled: lowStockAlertEnabled !== false,
         }).select('id').single();
-        if (error) throw error;
+        if (error) throw toError(error, 'Failed to create product.');
         if (attributes && Array.isArray(attributes) && attributes.length > 0) {
-            await supabase.from('product_attribute_values').upsert(
+            const { error: attrError } = await supabase.from('product_attribute_values').upsert(
                 attributes
                     .filter((entry: any) => entry.attributeId && entry.value !== undefined)
                     .map((entry: any) => ({
@@ -1669,6 +1625,9 @@ export function registerHandlers() {
                     })),
                 { onConflict: 'product_id,attribute_id' }
             );
+            if (attrError && !isMissingSchemaError(attrError)) {
+                console.warn('[create-product] Could not save custom product attributes:', attrError.message || attrError);
+            }
         }
         syncProductToMySQL({ localId: data.id, name, sku: generated.code, category: category || '', sellingPrice: sellingPrice || 0, description: description || '', imagePath: imagePath || '', quantity: quantity || 0 });
         await checkLowStockForProduct(data.id);
@@ -1680,7 +1639,7 @@ export function registerHandlers() {
             description: `Created product "${name}" (${generated.code})`,
             performed_by: session.fullName || session.username,
         });
-        return { success: true, id: data.id };
+        return { success: true, id: data.id, sku: generated.code, product_code: generated.code };
     });
 
     ipcMain.handle('update-product', async (_e, product) => {
@@ -1689,7 +1648,7 @@ export function registerHandlers() {
             throw new Error('Unauthorized: Admin or Super Admin access required');
         }
         const actor = session.fullName || session.username;
-        const { id, name, category, purchasePrice, sellingPrice, taxRate, description, unit, stockGroup, imagePath, imageGallery, quantity, locationRow, locationRack, locationBin, originType, supplierLedgerId, importedSupplierName, importReference, importCountry, specs, attributes, lowStockThreshold, lowStockAlertEnabled } = product;
+        const { id, name, category, purchasePrice, sellingPrice, taxRate, hsnCode, description, unit, stockGroup, imagePath, quantity, godownId, locationRow, locationRack, locationBin, originType, attributes, lowStockThreshold, lowStockAlertEnabled } = product;
         const { data: uRow } = await supabase.from('units').select('id').eq('name', unit).maybeSingle();
         const { data: gRow } = await supabase.from('stock_groups').select('id').eq('name', stockGroup).maybeSingle();
         const { data: originRow, error: originError } = await supabase
@@ -1697,13 +1656,13 @@ export function registerHandlers() {
             .select('*')
             .eq('origin_key', originType || 'LOCAL')
             .maybeSingle();
-        if (originError) throw originError;
+        if (originError) throw toError(originError, 'Failed to verify product origin.');
         if (originRow?.requires_superadmin && !isSessionSuperadmin(session)) {
             throw new Error(`${originRow.name} products can only be updated by Super Admin.`);
         }
         const { data: oldProd } = await supabase
             .from('products')
-            .select('purchase_price, selling_price, sku, quantity, low_stock_threshold, low_stock_alert_enabled')
+            .select('purchase_price, selling_price, sku, hsn_code, godown_id, quantity, low_stock_threshold, low_stock_alert_enabled')
             .eq('id', id)
             .maybeSingle();
         const nextPurchasePrice = purchasePrice ?? oldProd?.purchase_price ?? 0;
@@ -1715,28 +1674,22 @@ export function registerHandlers() {
             purchase_price: nextPurchasePrice,
             selling_price: nextSellingPrice,
             tax_rate: taxRate || 0,
+            hsn_code: hsnCode !== undefined ? (hsnCode || '') : (oldProd?.hsn_code ?? ''),
             description: description || '',
             unit_id: uRow?.id || null,
             stock_group_id: gRow?.id || null,
             image_path: imagePath || '',
-            image_gallery: imageGallery || [],
             quantity: nextQuantity,
+            godown_id: godownId !== undefined ? (godownId || null) : (oldProd?.godown_id ?? null),
             location_row: locationRow || null,
             location_rack: locationRack || null,
             location_bin: locationBin || null,
-            origin_type: originType || 'LOCAL',
-            supplier_ledger_id: supplierLedgerId || null,
-            imported_supplier_name: importedSupplierName || null,
-            import_reference: importReference || null,
-            import_country: importCountry || null,
-            specs: specs || {},
             low_stock_threshold: lowStockThreshold ?? oldProd?.low_stock_threshold ?? 0,
             low_stock_alert_enabled: lowStockAlertEnabled ?? oldProd?.low_stock_alert_enabled ?? true,
-            last_modified: new Date().toISOString()
         }).eq('id', id);
-        if (error) throw error;
-        if (attributes && Array.isArray(attributes)) {
-            await supabase.from('product_attribute_values').upsert(
+        if (error) throw toError(error, 'Failed to update product.');
+        if (attributes && Array.isArray(attributes) && attributes.length > 0) {
+            const { error: attrError } = await supabase.from('product_attribute_values').upsert(
                 attributes
                     .filter((entry: any) => entry.attributeId && entry.value !== undefined)
                     .map((entry: any) => ({
@@ -1747,11 +1700,15 @@ export function registerHandlers() {
                     })),
                 { onConflict: 'product_id,attribute_id' }
             );
+            if (attrError && !isMissingSchemaError(attrError)) {
+                console.warn('[update-product] Could not save custom product attributes:', attrError.message || attrError);
+            }
         }
         
-        // Log price changes if applicable
-        if (oldProd && (oldProd.purchase_price !== nextPurchasePrice || oldProd.selling_price !== nextSellingPrice)) {
-            await supabase.from('product_price_history').insert({
+        // Log price changes cleanly in audit log (and product_price_history when table exists)
+        const priceChanged = Boolean(oldProd && (Number(oldProd.purchase_price) !== Number(nextPurchasePrice) || Number(oldProd.selling_price) !== Number(nextSellingPrice)));
+        if (priceChanged && oldProd) {
+            const { error: phError } = await supabase.from('product_price_history').insert({
                 product_id: id,
                 old_purchase_price: oldProd.purchase_price,
                 new_purchase_price: nextPurchasePrice,
@@ -1759,6 +1716,9 @@ export function registerHandlers() {
                 new_selling_price: nextSellingPrice,
                 changed_by: actor
             });
+            if (phError && !isMissingSchemaError(phError)) {
+                console.warn('[update-product] Price history log warning:', phError.message || phError);
+            }
         }
         
         syncProductToMySQL({ localId: id, name, sku: oldProd?.sku || '', category: category || '', sellingPrice: nextSellingPrice, description: description || '', imagePath: imagePath || '', quantity: nextQuantity });
@@ -1768,7 +1728,9 @@ export function registerHandlers() {
             action: 'UPDATE',
             entity_type: 'product',
             entity_id: id,
-            description: `Updated product #${id} (${name})`,
+            description: priceChanged && oldProd
+                ? `Updated product #${id} (${name}); purchase: ${oldProd.purchase_price}->${nextPurchasePrice}, selling: ${oldProd.selling_price}->${nextSellingPrice}`
+                : `Updated product #${id} (${name})`,
             performed_by: actor,
         });
         return { success: true };
@@ -1778,65 +1740,95 @@ export function registerHandlers() {
         const product = await (async () => {
             const { data, error } = await supabase
                 .from('products')
-                .select('*, unit:units(name,symbol), group:stock_groups(name), supplier:ledgers(id,name,store_name,contact_number,contact_person,payment_method)')
+                .select('*, unit:units(name,symbol), group:stock_groups(name)')
                 .eq('id', id)
                 .maybeSingle();
-            if (error) throw error;
+            if (error) throw toError(error, 'Failed to fetch product detail.');
             return data;
         })();
         if (!product) return null;
 
-        const [{ data: purchaseItems }, { data: requisitionItems }, { data: attributes }, { data: salesItems }, { data: priceHistory }, { data: damagedRows }] = await Promise.all([
-            supabase
-                .from('purchase_bill_items')
-                .select('*, purchase_bill:purchase_bills(id,bill_number,bill_date,grand_total,supplier:ledgers(id,name,store_name,contact_number))')
-                .eq('product_id', id)
-                .order('id', { ascending: false }),
-            supabase
-                .from('purchase_requisition_items')
-                .select('*, requisition:purchase_requisitions(id,requisition_number,status,required_delivery_date,supplier_ledger_id,created_at)')
-                .eq('product_id', id)
-                .order('id', { ascending: false }),
-            supabase
-                .from('product_attribute_values')
-                .select('id,value,attribute:product_attributes(id,name,input_type,options)')
-                .eq('product_id', id),
-            supabase
-                .from('bill_items')
-                .select('*, bill:bills(id,invoice_number,created_at,customer_name,billed_by,grand_total)')
-                .eq('product_id', id)
-                .order('id', { ascending: false }),
-            supabase
-                .from('product_price_history')
-                .select('*')
-                .eq('product_id', id)
-                .order('created_at', { ascending: false }),
-            supabase
-                .from('damaged_goods')
-                .select('*')
-                .eq('product_id', id)
-                .order('created_at', { ascending: false }),
+        const [purchaseItems, requisitionItems, attributes, salesItems, priceHistory, damagedRows] = await Promise.all([
+            safeOptionalListQuery(
+                Promise.resolve(
+                    supabase
+                        .from('purchase_bill_items')
+                        .select('*, purchase_bill:purchase_bills(id,bill_number,bill_date,grand_total,supplier:ledgers(id,name,notes,contact_number))')
+                        .eq('product_id', id)
+                        .order('id', { ascending: false })
+                )
+            ),
+            safeOptionalListQuery(
+                Promise.resolve(
+                    supabase
+                        .from('purchase_requisition_items')
+                        .select('*, requisition:purchase_requisitions(id,requisition_number,status,required_delivery_date,supplier_ledger_id,created_at)')
+                        .eq('product_id', id)
+                        .order('id', { ascending: false })
+                )
+            ),
+            safeOptionalListQuery(
+                Promise.resolve(
+                    supabase
+                        .from('product_attribute_values')
+                        .select('id,value,attribute:product_attributes(id,name,input_type,options)')
+                        .eq('product_id', id)
+                )
+            ),
+            safeOptionalListQuery(
+                Promise.resolve(
+                    supabase
+                        .from('bill_items')
+                        .select('*, bill:bills(id,invoice_number,created_at,billed_by,grand_total,customer:billing_customers(name))')
+                        .eq('product_id', id)
+                        .order('id', { ascending: false })
+                )
+            ),
+            safeOptionalListQuery(
+                Promise.resolve(
+                    supabase
+                        .from('product_price_history')
+                        .select('*')
+                        .eq('product_id', id)
+                        .order('created_at', { ascending: false })
+                )
+            ),
+            safeOptionalListQuery(
+                Promise.resolve(
+                    supabase
+                        .from('damaged_goods')
+                        .select('*')
+                        .eq('product_id', id)
+                        .order('created_at', { ascending: false })
+                )
+            ),
         ]);
 
         const supplierMap = new Map<number, any>();
         (purchaseItems || []).forEach((item: any) => {
             const supplier = item.purchase_bill?.supplier;
-            if (supplier?.id) supplierMap.set(Number(supplier.id), supplier);
+            if (supplier?.id) {
+                const meta = parseLedgerMetadataFromNotes(supplier.notes);
+                supplierMap.set(Number(supplier.id), { ...supplier, store_name: meta.store_name });
+            }
         });
-        if (product.supplier?.id) supplierMap.set(Number(product.supplier.id), product.supplier);
 
         return {
             product: {
                 ...product,
+                product_code: (product as any).product_code || product.sku || '',
                 unit_name: product.unit?.name || null,
                 unit_symbol: product.unit?.symbol || null,
                 group_name: product.group?.name || null,
-                supplier_name: product.supplier?.name || null,
+                supplier_name: Array.from(supplierMap.values())[0]?.name || null,
             },
             suppliers: Array.from(supplierMap.values()),
             purchaseItems: purchaseItems || [],
             requisitionItems: requisitionItems || [],
-            salesItems: salesItems || [],
+            salesItems: (salesItems || []).map((s: any) => ({
+                ...s,
+                bill: s.bill ? { ...s.bill, customer_name: s.bill.customer?.name || null } : s.bill,
+            })),
             priceHistory: priceHistory || [],
             damagedGoods: damagedRows || [],
             activeDamagedQuantity: (damagedRows || [])
@@ -1853,7 +1845,7 @@ export function registerHandlers() {
 
         const productQuery = supabase
             .from('products')
-            .select('id,name,sku,product_code,model_number,quantity,unit:units(name,symbol),group:stock_groups(name)')
+            .select('id,name,sku,quantity,unit:units(name,symbol),group:stock_groups(name)')
             .eq('id', id)
             .maybeSingle();
 
@@ -1867,7 +1859,7 @@ export function registerHandlers() {
 
         let salesQuery = supabase
             .from('bill_items')
-            .select('quantity, price, bill:bills!inner(id,invoice_number,created_at,customer_name,billed_by,grand_total)')
+            .select('quantity, price, bill:bills!inner(id,invoice_number,created_at,billed_by,grand_total,customer:billing_customers(name))')
             .eq('product_id', id)
             .order('id', { ascending: false })
             .limit(25);
@@ -1890,7 +1882,10 @@ export function registerHandlers() {
         if (salesError) throw salesError;
         if (!product) throw new Error('Product not found.');
 
-        const saleRows = sales || [];
+        const saleRows = (sales || []).map((row: any) => ({
+            ...row,
+            bill: row.bill ? { ...row.bill, customer_name: row.bill.customer?.name || null } : row.bill,
+        }));
         const totalSoldQty = saleRows.reduce((sum: number, row: any) => sum + Number(row.quantity || 0), 0);
         const totalSalesAmount = saleRows.reduce((sum: number, row: any) => sum + Number(row.price || 0), 0);
         const productData = product as any;
@@ -1985,8 +1980,11 @@ export function registerHandlers() {
         const { data: origin } = await supabase.from('product_origins').select('origin_key').eq('id', id).maybeSingle();
         if (!origin) return { success: true };
 
+        const skuPrefix = origin.origin_key === 'IMPORTED' ? 'IMP.%' : origin.origin_key === 'LOCAL' ? 'LOC.%' : '';
         const [{ count: productCount }, { count: ruleCount }] = await Promise.all([
-            supabase.from('products').select('id', { count: 'exact', head: true }).eq('origin_type', origin.origin_key),
+            skuPrefix
+                ? supabase.from('products').select('id', { count: 'exact', head: true }).ilike('sku', skuPrefix)
+                : Promise.resolve({ count: 0 }),
             supabase.from('product_model_rules').select('id', { count: 'exact', head: true }).eq('origin_type', origin.origin_key),
         ]);
         if ((productCount || 0) > 0 || (ruleCount || 0) > 0) {
@@ -2097,13 +2095,16 @@ export function registerHandlers() {
     ipcMain.handle('get-damaged-goods', async () => {
         const { data, error } = await supabase
             .from('damaged_goods')
-            .select('*, product:products(id,name,sku,product_code,model_number,quantity,unit:units(symbol,name),group:stock_groups(name)), requisition:purchase_requisitions(id,requisition_number,status)')
+            .select('*, product:products(id,name,sku,quantity,unit:units(symbol,name),group:stock_groups(name)), requisition:purchase_requisitions(id,requisition_number,status)')
             .order('created_at', { ascending: false });
-        if (error) throw error;
+        if (error) {
+            if (isMissingSchemaError(error)) return [];
+            throw toError(error, 'Failed to fetch damaged goods.');
+        }
         return (data || []).map((row: any) => ({
             ...row,
             product_name: row.product?.name || 'Unknown Product',
-            product_code: row.product?.product_code || row.product?.model_number || row.product?.sku || '',
+            product_code: row.product?.sku || '',
             unit_symbol: row.product?.unit?.symbol || row.product?.unit?.name || '',
             usable_stock: row.product?.quantity || 0,
         }));
@@ -2319,8 +2320,11 @@ export function registerHandlers() {
 
     ipcMain.handle('get-product-price-history', async () => {
         const { data, error } = await supabase.from('product_price_history').select('*, products(name, sku)').order('created_at', { ascending: false });
-        if (error) throw error;
-        return data;
+        if (error) {
+            if (isMissingSchemaError(error)) return [];
+            throw toError(error, 'Failed to fetch product price history.');
+        }
+        return data || [];
     });
 
     ipcMain.handle('search-products-detailed', async (_e, query: string) => {
@@ -2430,7 +2434,9 @@ export function registerHandlers() {
     ipcMain.handle('create-bill', async (_e, billData) => {
         const session = requireSession();
         const actor = session.fullName || session.username || 'Admin';
-        const { customer_id, items, shipping, subtotal, discount_total, installation_charge, installation_note, grand_total, price_adjustment } = billData || {};
+        const { customer_id, items, shipping } = billData || {};
+        const validatedBillFields = await buildSchemaSafeBillFields(supabase, billData || {});
+
         const now = new Date();
         const dateStr = now.getFullYear().toString() +
             String(now.getMonth() + 1).padStart(2, '0') +
@@ -2446,14 +2452,10 @@ export function registerHandlers() {
             invoice_number: invoiceNumber,
             customer_id,
             billed_by: actor,
-            subtotal,
-            discount_total,
-            price_adjustment: price_adjustment || 0,
-            installation_charge: installation_charge || 0,
-            installation_note: installation_note || '',
-            grand_total,
+            ...validatedBillFields,
             platform: 'desktop',
         };
+        const grand_total = validatedBillFields.grand_total;
 
         // ── Single Authoritative Durable Operation Graph for Create-Bill ─────
         const billGraphOps: any[] = [];
@@ -2747,7 +2749,9 @@ export function registerHandlers() {
             throw new Error('Unauthorized: Admin access or alter_bill permission required');
         }
         const actor = session.fullName || session.username || 'Admin';
-        const { bill_id, items, subtotal, discount_total, installation_charge, installation_note, grand_total } = billData || {};
+        const { bill_id, items } = billData || {};
+        const validatedBillFields = await buildSchemaSafeBillFields(supabase, billData || {});
+        const { subtotal, grand_total } = validatedBillFields;
         const { data: oldBill } = await supabase.from('bills').select('*').eq('id', bill_id).maybeSingle();
         if (!oldBill) return { success: false, error: 'Bill not found' };
         
@@ -2768,14 +2772,11 @@ export function registerHandlers() {
         // BUG-09: Do NOT encrypt update payload — original create-bill stores bills plaintext.
         // Encrypting here would store ciphertext in columns that are read back as plain numbers.
         const updates = { 
-            subtotal, 
-            discount_total, 
-            installation_charge: installation_charge || 0, 
-            installation_note: installation_note || '', 
-            grand_total,
+            ...validatedBillFields,
             is_altered: true 
         };
-        await supabase.from('bills').update(updates).eq('id', bill_id);
+        const { error: updBillError } = await supabase.from('bills').update(updates).eq('id', bill_id);
+        if (updBillError) throw toError(updBillError, 'Failed to update bill.');
         
         // Replace items — also stored plaintext like original create-bill inserts
         await supabase.from('bill_items').delete().eq('bill_id', bill_id);
@@ -3387,28 +3388,17 @@ export function registerHandlers() {
                         const { data: sbGrp } = await supabaseAdmin.from('user_groups').select('id').eq('name', groupName).maybeSingle();
                         if (sbGrp?.id) sbGroupId = sbGrp.id;
                     }
-                    const cloudProfilePayload = {
-                        auth_id: authUserId,
-                        group_id: sbGroupId,
+                    const profileRes = await syncUserCloudProfile(supabaseAdmin, {
+                        authUserId,
+                        username: cleanUsername,
+                        groupId: sbGroupId,
                         phone: phone || '',
                         email: emailToUse,
                         role: role || 'operator',
-                        full_name: fullName || cleanUsername,
-                        password_hash: 'managed_by_supabase_auth',
-                        is_active: 1
-                    };
-                    let { data: cloudProfile } = await supabaseAdmin.from('users').select('id').eq('auth_id', authUserId).maybeSingle();
-                    if (!cloudProfile) {
-                        const byEmail = await supabaseAdmin.from('users').select('id').ilike('email', emailToUse).maybeSingle();
-                        cloudProfile = byEmail.data;
-                    }
-                    const profileWrite = cloudProfile
-                        ? await supabaseAdmin.from('users').update(cloudProfilePayload).eq('id', cloudProfile.id)
-                        : await supabaseAdmin.from('users').insert(cloudProfilePayload);
-                    const sbUpdateErr = profileWrite.error;
-
-                    if (sbUpdateErr) {
-                        console.warn('[CREATE USER] Supabase Cloud public profile update warning:', sbUpdateErr.message);
+                        fullName: fullName || cleanUsername,
+                    });
+                    if (!profileRes.success) {
+                        console.warn('[CREATE USER] Supabase Cloud public profile update warning:', profileRes.error);
                     }
                 }
             } catch (err: any) {
@@ -4312,7 +4302,16 @@ export function registerHandlers() {
     });
 
     // ═══ NOTIFICATIONS ════════════════════════════════════════════════════════
-    ipcMain.handle('get-notifications', async (_e, userId: number) => {
+    ipcMain.handle('get-notifications', async (_e, requestedUserId?: number) => {
+        const session = SessionManager.getSession();
+        if (!session) return [];
+        const sessionUid = Number(session.userId || session.id || 0);
+        const requestedUid = Number(requestedUserId);
+        const userId = isSessionAdminOrSuper(session) && Number.isInteger(requestedUid) && requestedUid > 0
+            ? requestedUid
+            : sessionUid;
+        if (!Number.isInteger(userId) || userId <= 0) return [];
+
         try {
             const sevenDaysAgo = new Date();
             sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
@@ -4323,7 +4322,7 @@ export function registerHandlers() {
 
         try {
             const { data, error } = await supabase.from('notifications')
-                .select('*, sender:users!sender_id(full_name)')
+                .select('*')
                 .or(`recipient_id.eq.${userId},recipient_id.is.null`)
                 .order('created_at', { ascending: false })
                 .limit(100);
@@ -4331,7 +4330,15 @@ export function registerHandlers() {
                 console.warn('[NOTIFICATIONS] Fetch warning:', error.message || error);
                 return [];
             }
-            return decryptRows(data || []).map((n: any) => ({ ...n, sender_name: n.sender?.full_name || null }));
+            const rows = decryptRows(data || []);
+            const senderMap = await fetchUserFullNamesById(supabase, rows.map((n: any) => n?.sender_id));
+            return rows.map((n: any) => {
+                const sid = Number(n?.sender_id);
+                return {
+                    ...n,
+                    sender_name: Number.isInteger(sid) && sid > 0 ? (senderMap.get(sid) || null) : null
+                };
+            });
         } catch (err: any) {
             console.warn('[NOTIFICATIONS] Network/DNS unreachable, returning empty list:', err.message || err);
             return [];
@@ -4545,35 +4552,16 @@ export function registerHandlers() {
             return copy;
         };
 
-        try {
-            let orderQuery = supabase.from('make_orders').select('*, salesman:users!make_orders_salesman_id_fkey(full_name), bill:bills!make_orders_bill_id_fkey(invoice_number)').order('created_at', { ascending: false });
-            if (isSales && session?.userId) orderQuery = orderQuery.eq('salesman_id', session.userId) as any;
-            const { data, error } = await orderQuery;
-            if (!error && data) {
-                const visibleOrders = isFactory ? data.filter((order: any) => order.approval_status === 'sales_approved' && (!Number(order.amount_due || 0) || order.admin_approval_status === 'approved')) : data;
-                return decryptRows(visibleOrders).map((o: any) => sanitizeOrder({
-                    ...o, 
-                    salesman_name: o.salesman?.full_name || 'Unassigned',
-                    bill_invoice_number: o.bill?.invoice_number || null
-                }));
-            }
-            if (error) {
-                console.warn('[MAKE] Joined get-make-orders error, falling back:', error.message);
-            }
-        } catch (err: any) {
-            console.warn('[MAKE] get-make-orders join exception:', err.message);
-        }
+        let orderQuery = supabase.from('make_orders').select('*').order('created_at', { ascending: false });
+        if (isSales && session?.userId) orderQuery = orderQuery.eq('salesman_id', session.userId) as any;
+        const { data, error } = await orderQuery;
+        if (error) throw toError(error, 'Failed to fetch MAKE orders.');
 
-        let baseQuery = supabase.from('make_orders').select('*, salesman:users!make_orders_salesman_id_fkey(full_name)').order('created_at', { ascending: false });
-        if (isSales && session?.userId) baseQuery = baseQuery.eq('salesman_id', session.userId) as any;
-        const { data: baseData, error: baseErr } = await baseQuery;
-        if (baseErr) throw baseErr;
-        const visibleOrders = isFactory ? (baseData || []).filter((order: any) => order.approval_status === 'sales_approved' && (!Number(order.amount_due || 0) || order.admin_approval_status === 'approved')) : (baseData || []);
-        return decryptRows(visibleOrders).map((o: any) => sanitizeOrder({
-            ...o, 
-            salesman_name: o.salesman?.full_name || 'Unassigned',
-            bill_invoice_number: null
-        }));
+        const visibleOrders = isFactory
+            ? (data || []).filter((order: any) => order.approval_status === 'sales_approved' && (!Number(order.amount_due || 0) || order.admin_approval_status === 'approved'))
+            : (data || []);
+        const enrichedOrders = await enrichMakeOrders(supabase, visibleOrders);
+        return enrichedOrders.map((o: any) => sanitizeOrder(o));
     });
 
     ipcMain.handle('get-salesmen', async () => {
@@ -6713,16 +6701,20 @@ export function registerHandlers() {
         const db = supabaseAdmin || supabase;
         const { data, error } = await db
             .from('purchase_requisition_quotes')
-            .select('*, supplier:ledgers(id,name,store_name,contact_person,contact_number), product:products(id,name)')
+            .select('*, supplier:ledgers(id,name,notes,contact_person,contact_number), product:products(id,name)')
             .eq('requisition_id', id)
             .order('created_at', { ascending: true });
-        if (error) throw error;
+        if (error) {
+            if (isMissingSchemaError(error)) return [];
+            throw toError(error, 'Failed to fetch purchase requisition quotes.');
+        }
         
         // Decrypt nested supplier ledger names
         const decryptedData = (data || []).map((quote: any) => {
             const decQuote = decryptObject(quote);
             if (decQuote.supplier) {
                 decQuote.supplier = decryptObject(decQuote.supplier);
+                decQuote.supplier.store_name = parseLedgerMetadataFromNotes(decQuote.supplier.notes).store_name;
             }
             if (decQuote.product) {
                 decQuote.product = decryptObject(decQuote.product);
@@ -6910,29 +6902,18 @@ export function registerHandlers() {
             for (const productId of productIds) {
                 const { data: productRow } = await supabase
                     .from('products')
-                    .select('origin_type, stock_group_id, product_code, model_number, sku')
+                    .select('stock_group_id, sku')
                     .eq('id', productId)
                     .maybeSingle();
-                const generated = productRow?.product_code || productRow?.model_number || productRow?.sku
+                const generated = productRow?.sku
                     ? null
-                    : await generateProductCode({ originType: productRow?.origin_type || 'LOCAL' }, productRow?.stock_group_id || null);
-                await supabase
-                    .from('products')
-                    .update({
-                        supplier_ledger_id: payload.supplierId || null,
-                        batch_code: batchCode,
-                        import_reference: payload.purchaseInvoiceId || null,
-                        ...(generated ? {
-                            product_code: generated.code,
-                            model_number: generated.code,
-                            sku: generated.code,
-                            import_type_code: generated.originCode,
-                            model_group_code: generated.groupCode,
-                            serial_number: generated.serial,
-                        } : {}),
-                        last_modified: purchaseDate,
-                    })
-                    .eq('id', productId);
+                    : await generateProductCode({ originType: 'LOCAL' }, productRow?.stock_group_id || null);
+                if (generated) {
+                    await supabase
+                        .from('products')
+                        .update({ sku: generated.code })
+                        .eq('id', productId);
+                }
             }
 
             const { data: after } = await supabase.from('purchase_requisitions').select('*').eq('id', id).maybeSingle();

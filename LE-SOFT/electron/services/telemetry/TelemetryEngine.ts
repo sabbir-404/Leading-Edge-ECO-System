@@ -26,6 +26,7 @@ import { SupabaseClient, createClient } from '@supabase/supabase-js';
 import { TelemetrySanitizer } from './TelemetrySanitizer';
 import { PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY } from '../../credentials';
 import { isNonProductionEnvironment } from '../../runtime-environment';
+import { isMissingSchemaError } from '../../utils/postgrestError';
 
 export type ErrorSeverity = 'info' | 'warning' | 'error' | 'fatal';
 export type ErrorSource = 'renderer' | 'main' | 'database' | 'startup' | 'ipc' | 'sync' | 'unknown';
@@ -120,6 +121,8 @@ export class TelemetryEngine {
     private lastSuccessfulUpload: string | null = null;
     private lastUploadError: string | null = null;
     private totalReportedThisSession = 0;
+    private remoteTableUnavailable = false;
+    private remotePruneUnavailable = false;
 
     private currentUserRole = 'unknown';
 
@@ -307,7 +310,7 @@ export class TelemetryEngine {
     }
 
     public async flushOfflineQueue(): Promise<void> {
-        if (this.isFlushingQueue || this.offlineQueue.length === 0 || !this.isTelemetryEnabled) {
+        if (this.isFlushingQueue || this.offlineQueue.length === 0 || !this.isTelemetryEnabled || this.remoteTableUnavailable) {
             return;
         }
 
@@ -323,6 +326,7 @@ export class TelemetryEngine {
 
             const itemsToProcess = [...this.offlineQueue];
             for (const item of itemsToProcess) {
+                if (this.remoteTableUnavailable) break;
                 // Exponential backoff check: delay = min(300s, 10s * 2^(retryCount-1))
                 const backoffDelay = item.retryCount === 0 ? 0 : Math.min(300000, 10000 * Math.pow(2, item.retryCount - 1));
                 if (now - item.lastAttempt < backoffDelay) {
@@ -336,6 +340,9 @@ export class TelemetryEngine {
                     this.offlineQueue = this.offlineQueue.filter(q => q.id !== item.id);
                     this.lastSuccessfulUpload = new Date().toISOString();
                     this.lastUploadError = null;
+                } else if (this.remoteTableUnavailable) {
+                    // Remote telemetry endpoint does not exist on active backend; keep item in local diagnostic store cleanly
+                    break;
                 } else {
                     item.retryCount++;
                     if (item.retryCount >= 6) {
@@ -640,12 +647,23 @@ export class TelemetryEngine {
     }
 
     private async executeSubmit(client: SupabaseClient, report: TelemetryReportPayload): Promise<boolean> {
+        if (this.remoteTableUnavailable) {
+            return false;
+        }
         try {
             const { error } = await client
                 .from('client_error_reports')
                 .insert([report]);
 
             if (error) {
+                if (isMissingSchemaError(error)) {
+                    if (!this.remoteTableUnavailable) {
+                        console.warn('[TELEMETRY] Remote client_error_reports table unavailable on active backend; retaining diagnostics locally only.');
+                    }
+                    this.remoteTableUnavailable = true;
+                    this.lastUploadError = null;
+                    return false;
+                }
                 console.warn('[TELEMETRY] Supabase submission error:', error.message || error.code);
                 this.lastUploadError = error.message || 'Supabase error';
                 return false;
@@ -707,6 +725,14 @@ export class TelemetryEngine {
                 };
             }
 
+            if (this.remoteTableUnavailable) {
+                this.enqueueReport(testPayload);
+                return {
+                    success: true,
+                    message: `Remote telemetry table unavailable on this backend; diagnostic test saved to local offline queue (Device ID: ${this.diagnosticDeviceId}).`
+                };
+            }
+
             const success = await this.executeSubmit(client, testPayload);
             if (success) {
                 this.lastSuccessfulUpload = new Date().toISOString();
@@ -714,6 +740,12 @@ export class TelemetryEngine {
                 return {
                     success: true,
                     message: `Diagnostic test report sent successfully! (Device ID: ${this.diagnosticDeviceId})`
+                };
+            } else if (this.remoteTableUnavailable) {
+                this.enqueueReport(testPayload);
+                return {
+                    success: true,
+                    message: `Remote telemetry table unavailable on this backend; diagnostic test retained locally (Device ID: ${this.diagnosticDeviceId}).`
                 };
             } else {
                 this.enqueueReport(testPayload);
@@ -803,6 +835,20 @@ export class TelemetryEngine {
                 }
             }
 
+            if (this.remoteTableUnavailable) {
+                return {
+                    success: true,
+                    data: [],
+                    total: 0,
+                    summary: {
+                        totalErrors: 0,
+                        uniqueFingerprints: 0,
+                        affectedInstallations: 0,
+                        failoverCount: 0
+                    }
+                };
+            }
+
             const page = params.page || 1;
             const pageSize = params.pageSize || 25;
             const from = (page - 1) * pageSize;
@@ -836,6 +882,20 @@ export class TelemetryEngine {
             const { data, count, error } = await query;
 
             if (error) {
+                if (isMissingSchemaError(error)) {
+                    this.remoteTableUnavailable = true;
+                    return {
+                        success: true,
+                        data: [],
+                        total: 0,
+                        summary: {
+                            totalErrors: 0,
+                            uniqueFingerprints: 0,
+                            affectedInstallations: 0,
+                            failoverCount: 0
+                        }
+                    };
+                }
                 return { success: false, error: error.message };
             }
 
@@ -890,6 +950,10 @@ export class TelemetryEngine {
         infoRetentionDays?: number;
     }): Promise<{ success: boolean; deletedCount?: number; error?: string }> {
         try {
+            if (this.remotePruneUnavailable || this.remoteTableUnavailable) {
+                return { success: true, deletedCount: 0 };
+            }
+
             const client = this.supabaseAdmin;
             if (!client) {
                 return { success: false, error: 'Administrative client required for retention pruning' };
@@ -902,6 +966,10 @@ export class TelemetryEngine {
             });
 
             if (error) {
+                if (isMissingSchemaError(error)) {
+                    this.remotePruneUnavailable = true;
+                    return { success: true, deletedCount: 0 };
+                }
                 return { success: false, error: error.message };
             }
 
