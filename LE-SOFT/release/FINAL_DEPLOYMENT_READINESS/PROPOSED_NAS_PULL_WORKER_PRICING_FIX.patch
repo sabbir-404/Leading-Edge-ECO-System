@@ -1,0 +1,275 @@
+diff --git a/LE-SOFT/scripts/nas-pull-replication-worker.cjs b/LE-SOFT/scripts/nas-pull-replication-worker.cjs
+index 4aad183..163c31f 100644
+--- a/LE-SOFT/scripts/nas-pull-replication-worker.cjs
++++ b/LE-SOFT/scripts/nas-pull-replication-worker.cjs
+@@ -91,8 +91,10 @@ async function initCheckpoints(pgClient) {
+ 
+     // Self-healing: ensure TrueNAS PostgreSQL tables have all replicated columns and indexes
+     await pgClient.query(`
+-        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT 0;
+-        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS sale_price NUMERIC DEFAULT 0;
++        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT NULL;
++        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS sale_price NUMERIC DEFAULT NULL;
++        ALTER TABLE make_orders ALTER COLUMN total_price SET DEFAULT NULL;
++        ALTER TABLE make_orders ALTER COLUMN sale_price SET DEFAULT NULL;
+         ALTER TABLE make_orders ALTER COLUMN designer_name DROP NOT NULL;
+         ALTER TABLE make_orders ALTER COLUMN designer_name SET DEFAULT 'System';
+         ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS invoice_attachment_urls TEXT[] DEFAULT '{}'::text[];
+@@ -126,8 +128,10 @@ async function initCheckpoints(pgClient) {
+         );
+         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS category VARCHAR(100);
+         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS category_id INTEGER;
+-        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC(14, 2) DEFAULT 0.00;
+-        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS sale_price NUMERIC(14, 2) DEFAULT 0.00;
++        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC(14, 2) DEFAULT NULL;
++        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS sale_price NUMERIC(14, 2) DEFAULT NULL;
++        ALTER TABLE make_products ALTER COLUMN cost_price SET DEFAULT NULL;
++        ALTER TABLE make_products ALTER COLUMN sale_price SET DEFAULT NULL;
+         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS max_discount_type VARCHAR(20) DEFAULT 'percent';
+         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS max_discount_value NUMERIC(14, 2) DEFAULT 0.00;
+         CREATE INDEX IF NOT EXISTS idx_make_products_updated_at_id ON make_products (updated_at ASC, id ASC);
+@@ -711,8 +715,8 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
+             ord.customer_name || null,
+             ord.designer_name || 'System',
+             ord.salesman_id || null,
+-            ord.total_price || ord.sale_price || 0,
+-            ord.sale_price || ord.total_price || 0,
++            resolveOrderPricePair(ord).totalPrice,
++            resolveOrderPricePair(ord).salePrice,
+             ord.current_stage || ord.stage || 'Draft',
+             ord.status || 'Placed',
+             ord.invoice_attachment_urls || [],
+@@ -737,8 +741,8 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
+             ord.customer_name || 'Customer',
+             ord.designer_name || 'System',
+             ord.salesman_id || null,
+-            ord.total_price || ord.sale_price || 0,
+-            ord.sale_price || ord.total_price || 0,
++            resolveOrderPricePair(ord).totalPrice,
++            resolveOrderPricePair(ord).salePrice,
+             ord.current_stage || ord.stage || 'Draft',
+             ord.status || 'Placed',
+             ord.invoice_attachment_urls || [],
+@@ -764,14 +768,15 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             RETURNING id;
+         `;
++        const { totalPrice: resolvedGenTotalPrice, salePrice: resolvedGenSalePrice } = resolveOrderPricePair(ord);
+         const insRes = await pgClient.query(insertGenSql, [
+             ordNumber,
+             ord.furniture_name || '',
+             ord.customer_name || 'Customer',
+             ord.designer_name || 'System',
+             ord.salesman_id || null,
+-            ord.total_price || ord.sale_price || 0,
+-            ord.sale_price || ord.total_price || 0,
++            resolvedGenTotalPrice,
++            resolvedGenSalePrice,
+             ord.current_stage || ord.stage || 'Draft',
+             ord.status || 'Placed',
+             ord.invoice_attachment_urls || [],
+@@ -789,6 +794,28 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
+     return { targetId, deleted: false };
+ }
+ 
++/**
++ * Preserves nullable monetary prices during cloud-to-NAS pull replication:
++ * - Explicit zero (`0` / `"0"`) stays `0`
++ * - `null`, `undefined`, empty string, or non-finite values stay `null`
++ */
++function preserveNullablePrice(value) {
++    if (value === null || value === undefined || value === '') return null;
++    const parsed = Number(value);
++    return Number.isFinite(parsed) ? parsed : null;
++}
++
++function resolveOrderPricePair(ord) {
++    const rawTotal = ord?.total_price;
++    const rawSale = ord?.sale_price;
++    const hasTotal = rawTotal !== null && rawTotal !== undefined && rawTotal !== '';
++    const hasSale = rawSale !== null && rawSale !== undefined && rawSale !== '';
++    return {
++        totalPrice: preserveNullablePrice(hasTotal ? rawTotal : rawSale),
++        salePrice: preserveNullablePrice(hasSale ? rawSale : rawTotal),
++    };
++}
++
+ /**
+  * Idempotently applies a make_products record to TrueNAS PostgreSQL with schema compatibility.
+  * Reconciles product_code natural keys without destroying conflicting local IDs.
+@@ -917,8 +944,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
+                 prod.created_by || null,
+                 prod.category || null,
+                 targetCategoryId,
+-                prod.cost_price !== undefined ? prod.cost_price : 0,
+-                prod.sale_price !== undefined ? prod.sale_price : 0,
++                preserveNullablePrice(prod.cost_price),
++                preserveNullablePrice(prod.sale_price),
+                 prod.max_discount_type || 'percent',
+                 prod.max_discount_value !== undefined ? prod.max_discount_value : 0,
+                 prodUpdatedAt,
+@@ -1035,8 +1062,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
+                     prod.created_by || null,
+                     prod.category || null,
+                     targetCategoryId,
+-                    prod.cost_price !== undefined ? prod.cost_price : 0,
+-                    prod.sale_price !== undefined ? prod.sale_price : 0,
++                    preserveNullablePrice(prod.cost_price),
++                    preserveNullablePrice(prod.sale_price),
+                     prod.max_discount_type || 'percent',
+                     prod.max_discount_value !== undefined ? prod.max_discount_value : 0,
+                     prod.created_at || new Date().toISOString(),
+@@ -1124,8 +1151,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
+                     prod.created_by || null,
+                     prod.category || null,
+                     targetCategoryId,
+-                    prod.cost_price !== undefined ? prod.cost_price : 0,
+-                    prod.sale_price !== undefined ? prod.sale_price : 0,
++                    preserveNullablePrice(prod.cost_price),
++                    preserveNullablePrice(prod.sale_price),
+                     prod.max_discount_type || 'percent',
+                     prod.max_discount_value !== undefined ? prod.max_discount_value : 0,
+                     prod.created_at || new Date().toISOString(),
+@@ -1863,8 +1890,8 @@ async function pullBusinessData(supabaseClient, pgClient, options = {}) {
+                             itm.size_label || itm.dimensions_text || '',
+                             itm.color_name || '',
+                             itm.quantity || 1,
+-                            itm.item_cost_price || 0,
+-                            itm.item_sale_price || null,
++                            preserveNullablePrice(itm.item_cost_price),
++                            preserveNullablePrice(itm.item_sale_price),
+                             itm.is_customized || false,
+                             itm.custom_dimensions || null,
+                             itm.technical_drawing_url || null,
+@@ -1889,8 +1916,8 @@ async function pullBusinessData(supabaseClient, pgClient, options = {}) {
+                             itm.size_label || itm.dimensions_text || '',
+                             itm.color_name || '',
+                             itm.quantity || 1,
+-                            itm.item_cost_price || 0,
+-                            itm.item_sale_price || null,
++                            preserveNullablePrice(itm.item_cost_price),
++                            preserveNullablePrice(itm.item_sale_price),
+                             itm.is_customized || false,
+                             itm.custom_dimensions || null,
+                             itm.technical_drawing_url || null,
+@@ -3521,6 +3548,8 @@ module.exports = {
+     updateCheckpoint,
+     normalizeStorageObjectKey,
+     isMissingColumnError,
++    preserveNullablePrice,
++    resolveOrderPricePair,
+     getIdMapping,
+     recordIdMapping,
+     resolveTargetProductId,
+diff --git a/LE-SOFT/tests/integration/nas-pull-replication-worker.test.ts b/LE-SOFT/tests/integration/nas-pull-replication-worker.test.ts
+index 908e062..15ae1eb 100644
+--- a/LE-SOFT/tests/integration/nas-pull-replication-worker.test.ts
++++ b/LE-SOFT/tests/integration/nas-pull-replication-worker.test.ts
+@@ -40,6 +40,8 @@ const {
+     pullBusinessData,
+     pullAttachments,
+     runReplicationCycle,
++    preserveNullablePrice,
++    resolveOrderPricePair,
+     validateFailoverRecord,
+     drainFailoverRecoveryRecords,
+     verifyRecoveryDrainComplete,
+@@ -3856,4 +3858,98 @@ describe('NAS-Side Pull Replication Worker Suite', () => {
+             expect(status.stagedRemaining).toBe(0);
+         });
+     });
++
++    describe('12. Unpriced NULL vs Explicit Zero Pricing Preservation', () => {
++        it('initCheckpoints alters make_products and make_orders pricing columns with DEFAULT NULL and preserves unpriced NULL values', async () => {
++            await initCheckpoints(mockPg);
++            const sqlCalls = mockPg.query.mock.calls.map((c: any[]) => String(c[0]).replace(/\s+/g, ' ').trim());
++            expect(sqlCalls.some((s: string) => /ALTER TABLE make_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC\(14, 2\) DEFAULT NULL/i.test(s))).toBe(true);
++            expect(sqlCalls.some((s: string) => /ALTER TABLE make_products ADD COLUMN IF NOT EXISTS sale_price NUMERIC\(14, 2\) DEFAULT NULL/i.test(s))).toBe(true);
++            expect(sqlCalls.some((s: string) => /ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT NULL/i.test(s))).toBe(true);
++            expect(sqlCalls.some((s: string) => /ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS sale_price NUMERIC DEFAULT NULL/i.test(s))).toBe(true);
++            expect(sqlCalls.some((s: string) => /ALTER TABLE make_products ALTER COLUMN cost_price SET DEFAULT NULL/i.test(s))).toBe(true);
++            expect(sqlCalls.some((s: string) => /ALTER TABLE make_orders ALTER COLUMN sale_price SET DEFAULT NULL/i.test(s))).toBe(true);
++        });
++
++        it('preserveNullablePrice and resolveOrderPricePair preserve 0, null, undefined, empty, and positive numbers accurately', () => {
++            expect(preserveNullablePrice(0)).toBe(0);
++            expect(preserveNullablePrice('0')).toBe(0);
++            expect(preserveNullablePrice(null)).toBeNull();
++            expect(preserveNullablePrice(undefined)).toBeNull();
++            expect(preserveNullablePrice('')).toBeNull();
++            expect(preserveNullablePrice(14500.5)).toBe(14500.5);
++
++            expect(resolveOrderPricePair({ total_price: null, sale_price: null })).toEqual({ totalPrice: null, salePrice: null });
++            expect(resolveOrderPricePair({ total_price: undefined, sale_price: undefined })).toEqual({ totalPrice: null, salePrice: null });
++            expect(resolveOrderPricePair({ total_price: 0, sale_price: 5000 })).toEqual({ totalPrice: 0, salePrice: 5000 });
++            expect(resolveOrderPricePair({ total_price: 0, sale_price: 0 })).toEqual({ totalPrice: 0, salePrice: 0 });
++            expect(resolveOrderPricePair({ total_price: 25000, sale_price: 25000 })).toEqual({ totalPrice: 25000, salePrice: 25000 });
++        });
++
++        it('replicates unpriced NULL, explicit 0, missing pricing, and positive pricing across products & orders idempotently including retries', async () => {
++            const nowTs = '2026-11-20T12:00:00Z';
++            mockSupabaseProducts.push(
++                { id: 101, product_code: 'UP-NULL', product_name: 'Unpriced Desk', cost_price: null, sale_price: null, is_active: true, updated_at: nowTs },
++                { id: 102, product_code: 'UP-UNDEF', product_name: 'Missing Price Chair', is_active: true, updated_at: nowTs },
++                { id: 103, product_code: 'UP-ZERO', product_name: 'Complimentary Sample', cost_price: 0, sale_price: 0, is_active: true, updated_at: nowTs },
++                { id: 104, product_code: 'UP-POS', product_name: 'Priced Table', cost_price: 8500, sale_price: 12900, is_active: true, updated_at: nowTs }
++            );
++            mockSupabaseOrders.push(
++                { id: 501, order_number: 'ORD-NULL', furniture_name: 'Custom Sofa', total_price: null, sale_price: null, current_stage: 'Draft', status: 'Placed', created_at: nowTs, updated_at: nowTs },
++                { id: 502, order_number: 'ORD-ZERO', furniture_name: 'Sample Rack', total_price: 0, sale_price: 0, current_stage: 'Draft', status: 'Placed', created_at: nowTs, updated_at: nowTs },
++                { id: 503, order_number: 'ORD-POS', furniture_name: 'Executive Desk', total_price: 45000, sale_price: 45000, current_stage: 'Draft', status: 'Placed', created_at: nowTs, updated_at: nowTs }
++            );
++
++            // Simulate collision with an existing different product at ID 101 so sequence-allocated branch runs too
++            mockTrueNasProducts.set(101, { id: 101, product_code: 'OTHER-EXISTING', product_name: 'Other Product', cost_price: 100, sale_price: 200 });
++
++            // Simulate a transient write error on the very first make_products write, then retry cleanly
++            let injectedOnce = false;
++            const origQuery = mockPg.query;
++            mockPg.query = vi.fn(async (sql: string, params?: any[]) => {
++                const s = String(sql);
++                if (!injectedOnce && s.includes('INSERT INTO make_products') && params?.includes('UP-POS')) {
++                    injectedOnce = true;
++                    throw new Error('transient connection reset');
++                }
++                return origQuery(sql, params);
++            });
++
++            const firstRun = await pullBusinessData(mockSupabase, mockPg);
++            expect(firstRun.success).toBe(false);
++            expect(firstRun.errors.make_products).toContain('transient connection reset');
++
++            // Retry full cycle + second idempotent pass
++            const secondRun = await pullBusinessData(mockSupabase, mockPg);
++            expect(secondRun.success).toBe(true);
++            expect(secondRun.errors ?? {}).toEqual({});
++            const thirdRun = await pullBusinessData(mockSupabase, mockPg);
++            expect(thirdRun.success).toBe(true);
++            expect(thirdRun.errors ?? {}).toEqual({});
++
++            const byCode = new Map<string, any>();
++            for (const row of mockTrueNasProducts.values()) {
++                byCode.set(row.product_code, row);
++            }
++            expect(byCode.get('UP-NULL')?.cost_price).toBeNull();
++            expect(byCode.get('UP-NULL')?.sale_price).toBeNull();
++            expect(byCode.get('UP-UNDEF')?.cost_price).toBeNull();
++            expect(byCode.get('UP-UNDEF')?.sale_price).toBeNull();
++            expect(byCode.get('UP-ZERO')?.cost_price).toBe(0);
++            expect(byCode.get('UP-ZERO')?.sale_price).toBe(0);
++            expect(byCode.get('UP-POS')?.cost_price).toBe(8500);
++            expect(byCode.get('UP-POS')?.sale_price).toBe(12900);
++
++            const byOrd = new Map<string, any>();
++            for (const row of mockTrueNasOrders.values()) {
++                byOrd.set(row.order_number, row);
++            }
++            expect(byOrd.get('ORD-NULL')?.total_price).toBeNull();
++            expect(byOrd.get('ORD-NULL')?.sale_price).toBeNull();
++            expect(byOrd.get('ORD-ZERO')?.total_price).toBe(0);
++            expect(byOrd.get('ORD-ZERO')?.sale_price).toBe(0);
++            expect(byOrd.get('ORD-POS')?.total_price).toBe(45000);
++            expect(byOrd.get('ORD-POS')?.sale_price).toBe(45000);
++        });
++    });
+ });

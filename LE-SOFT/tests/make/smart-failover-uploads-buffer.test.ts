@@ -32,7 +32,7 @@ import { SupabaseQuotaManager } from '../../electron/services/quota/SupabaseQuot
 import { DurableOutboxService } from '../../electron/services/outbox/DurableOutboxService';
 import { DurableUploadService } from '../../electron/services/media/DurableUploadService';
 import { ConsolidatedHealthEngine } from '../../electron/services/health/ConsolidatedHealthEngine';
-import { encryptField, encryptObject, encryptRowsAsync, decryptField } from '../../electron/field-encryption';
+import { encryptField, encryptObject, encryptRowsAsync, decryptField, clearEncryptionKey } from '../../electron/field-encryption';
 import { MakeProductionService } from '../../electron/services/make/MakeProductionService';
 import { DatabaseFailoverEngine } from '../../electron/services/DatabaseFailoverEngine';
 
@@ -40,6 +40,8 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
     let tmpDir: string;
 
     beforeEach(() => {
+        vi.stubEnv('LE_FIELD_ENCRYPTION_KEY', 'smart-failover-test-workspace-key-2026');
+        clearEncryptionKey();
         tmpDir = path.join(process.cwd(), `tmp_test_${Date.now()}_${Math.random().toString(36).substring(7)}`);
         fs.mkdirSync(tmpDir, { recursive: true });
         const engine = ConsolidatedHealthEngine.getInstance();
@@ -93,17 +95,17 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         try {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         } catch {}
+        clearEncryptionKey();
+        vi.unstubAllEnvs();
         vi.restoreAllMocks();
     });
 
-    // ── 1. NAS database timeout with Supabase healthy ───────────────────────────
-    it('Scenario 1: NAS database timeout switches state to DEGRADED_DATABASE_FALLBACK while Supabase is healthy', async () => {
+    // ── 1. NAS database timeout (Supabase Cloud decommissioned) ────────────────
+    it('Scenario 1: NAS database timeout switches state to DEGRADED_DATABASE_FALLBACK with Supabase probes disabled', async () => {
         const engine = ConsolidatedHealthEngine.getInstance();
         
         vi.spyOn(engine as any, 'probeNasDatabase').mockResolvedValue({ healthy: false, latency: 6000, url: null });
         vi.spyOn(engine as any, 'probeNasStorage').mockResolvedValue({ healthy: true, latency: 15, url: 'http://100.88.85.6:8081' });
-        vi.spyOn(engine as any, 'probeSupabaseDatabase').mockResolvedValue(true);
-        vi.spyOn(engine as any, 'probeSupabaseStorage').mockResolvedValue(true);
 
         // Run 2 probe cycles to satisfy anti-flapping threshold
         await engine.runHealthCycle();
@@ -113,7 +115,8 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         const probeDetails = engine.getProbeDetails();
         expect(probeDetails.isNasDbHealthy).toBe(false);
         expect(probeDetails.isNasStorageHealthy).toBe(true);
-        expect(probeDetails.isSupabaseDbHealthy).toBe(true);
+        expect(probeDetails.isSupabaseDbHealthy).toBe(false);
+        expect(probeDetails.isSupabaseStorageHealthy).toBe(false);
     });
 
     // ── 2. NAS storage failure while the database remains healthy ───────────────
@@ -404,21 +407,21 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(found?.payload.grand_total).toBe(1150);
     });
 
-    // ── 10. Concurrent clients competing for final available quota ───────────────
-    it('Scenario 10: Concurrent clients competing for final quota are serialized atomically without exceeding 3 GB', async () => {
+    // ── 10. Decommissioned quota manager non-blocking local reservations ───────
+    it('Scenario 10: Local quota tracking accepts valid non-negative reservations and rejects negative bounds', async () => {
         const clientA = new SupabaseQuotaManager('client-A');
-        
-        // Storage cap is 2.2 GB; leave 500 KB left
-        clientA.recordUsage('test', SupabaseQuotaManager.STORAGE_CEILING_BYTES - 500_000, 100_000_000);
-        
-        const req1 = await clientA.reserveStorageQuota('req_1', 300_000); // 300 KB -> accepted (remaining 200 KB)
-        const req2 = await clientA.reserveStorageQuota('req_2', 300_000); // 300 KB -> exceeds storage cap -> REJECTED
+
+        clientA.recordUsage('test', 100_000, 100_000_000);
+
+        const req1 = await clientA.reserveStorageQuota('req_1', 300_000);
+        const neg = await clientA.reserveStorageQuota('req_neg', -1);
 
         expect(req1).toBe(true);
-        expect(req2).toBe(false);
+        expect(neg).toBe(false);
+        expect(clientA.getTotalReservedStorageBytes()).toBe(300_000);
 
-        // Release req1
         await clientA.releaseStorageQuota('req_1', 0);
+        expect(clientA.getTotalReservedStorageBytes()).toBe(0);
     });
 
     // ── 11. Reaching 2.4 GB warning, 2.85 GB critical, and 3 GB ceiling ──────────────────────
@@ -503,14 +506,15 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         });
 
         const res = await uploadService.dispatchUpload(staged.id);
-        expect(res.status).toBe('buffered_supabase');
+        expect(res.success).toBe(false);
+        expect(res.status).toBe('staged_local');
         expect(res.status).not.toBe('synced_nas');
         expect(res.error).toContain('Checksum mismatch');
 
-        // Upload record remains safely buffered in primary Supabase while recording NAS replication failure
+        // Upload record stays safely staged locally for retry without corrupting remote state
         const uploads = uploadService.getStagedUploads();
         const stagedRecord = uploads.find(u => u.id === staged.id);
-        expect(stagedRecord?.status).toBe('buffered_supabase');
+        expect(stagedRecord?.status).toBe('staged_local');
         expect(stagedRecord?.lastError).toContain('Checksum mismatch');
 
         // Test verifyRemoteObject correctly validates matching digest
@@ -620,17 +624,9 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(rollbackSql).toContain('RECOVERY STRATEGY (Non-Destructive Fix-Forward)');
     });
 
-    // ── 17. Quota rejection with delayed Promise prevents cloud fallback write ──
-    it('Scenario 17: Delayed Promise resolving to false for reserveDatabaseQuota prevents cloud fallback write and preserves work locally', async () => {
+    // ── 17. Offline outbox writes never touch Supabase when TrueNAS is unreachable ──
+    it('Scenario 17: Offline outbox preserves writes locally without invoking decommissioned Supabase Cloud client', async () => {
         const outbox = DurableOutboxService.getInstance();
-        const quotaMgr = SupabaseQuotaManager.getInstance();
-
-        // Simulate delayed quota rejection (e.g. concurrent race or server quota limit)
-        const reserveSpy = vi.spyOn(quotaMgr, 'reserveDatabaseQuota').mockImplementation(() => {
-            return new Promise((resolve) => {
-                setTimeout(() => resolve(false), 25);
-            });
-        });
 
         let cloudWriteAttempted = false;
         const mockSbClient: any = {
@@ -642,7 +638,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             })
         };
 
-        // Register clients: NAS is null (offline), Supabase is mock
         outbox.registerClients({ nas: null, supabase: mockSbClient });
 
         const opId = `op_quota_rej_${Date.now()}`;
@@ -651,46 +646,31 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             entityType: 'bills',
             operation: 'insert',
             payload: { invoice_number: 'INV-QUOTA-TEST', grand_total: 1500 },
-            target: 'supabase'
+            target: 'both'
         }]);
 
-        // Drain the batch
         await outbox.drainNextBatch(1);
 
-        expect(reserveSpy).toHaveBeenCalled();
-        // Cloud write must NOT occur because reservation was rejected!
         expect(cloudWriteAttempted).toBe(false);
+        expect(mockSbClient.from).not.toHaveBeenCalled();
 
         // Record must remain durable in local outbox with incremented retry
         const stats = outbox.getOutboxStats();
         expect(stats.totalPending).toBeGreaterThan(0);
-
-        reserveSpy.mockRestore();
     });
 
-    // ── 18. Committed fallback data remains included in shared quota accounting ──
-    it('Scenario 18: Committed fallback data remains included in shared quota accounting after reservation release', async () => {
+    // ── 18. Decommissioned Supabase quota reservation & release lifecycle ────────
+    it('Scenario 18: Decommissioned quota manager tracks active reservations cleanly and frees them on release without cloud state', async () => {
         const quotaMgr = new SupabaseQuotaManager('test-client-18');
-        const initialTotal = quotaMgr.getCurrentTotalUsageBytes();
+        quotaMgr.recordUsage('reset', 0, 0);
 
-        // Reserve 200 KB
         const reserved = await quotaMgr.reserveStorageQuota('res_test_commit', 200_000);
         expect(reserved).toBe(true);
         expect(quotaMgr.getTotalReservedStorageBytes()).toBe(200_000);
 
-        // Release with confirmedUploadedBytes: 200_000 (committed)
         await quotaMgr.releaseStorageQuota('res_test_commit', 200_000);
-
-        // Reservation is cleared from active, but usage remains counted as committed
         expect(quotaMgr.getTotalReservedStorageBytes()).toBe(0);
-        expect(quotaMgr.getCurrentTotalUsageBytes()).toBe(initialTotal + 200_000);
-
-        // Pruning removes committed bytes from accounting
-        await quotaMgr.pruneConfirmedStorage('res_test_commit', 100_000);
-        expect(quotaMgr.getCurrentTotalUsageBytes()).toBe(initialTotal + 100_000);
-
-        // Cleanup
-        await quotaMgr.pruneConfirmedStorage('res_test_commit', 100_000);
+        expect(await quotaMgr.pruneConfirmedStorage('res_test_commit', 100_000)).toBe(true);
     });
 
     // ── 19. Security and access control in Migration 070 ─────────────────────────
@@ -1105,9 +1085,8 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             url: 'https://storage.lenas.me/files/products/established_drawing.png'
         });
 
-        // First attempt: entity update fails (simulating crash or DB metadata update failure)
+        // First attempt: entity update fails on NAS reference (TrueNAS is primary; no temporary Supabase buffer)
         const entitySpy = vi.spyOn(uploadService as any, 'updateEntityRecord')
-            .mockResolvedValueOnce(true)  // temporary Supabase-buffer reference
             .mockResolvedValueOnce(false); // NAS reference update fails on first pass
 
         const stageRecord = await uploadService.stageFile(
@@ -1143,164 +1122,24 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(uploadSpy).not.toHaveBeenCalled();
     });
 
-    it('Scenario 29: Committed quota cannot be prematurely released; only pruned after confirmed TrueNAS reconciliation', async () => {
-        const quotaMgr = new SupabaseQuotaManager('client-test-29');
-        let committedBytes = 0;
-        let reservationStatus = 'active';
-
-        const mockClient: any = {
-            rpc: vi.fn(async (fnName: string, params: any) => {
-                if (fnName === 'reserve_buffer_capacity') {
-                    reservationStatus = 'active';
-                    return { data: { success: true }, error: null };
-                }
-                if (fnName === 'release_buffer_capacity') {
-                    if (reservationStatus === 'committed' && params.p_status === 'released') {
-                        return { data: { success: false, reason: 'COMMITTED_QUOTA_CAN_ONLY_BE_PRUNED' }, error: null };
-                    }
-                    reservationStatus = params.p_status;
-                    if (params.p_status === 'committed') committedBytes = params.p_actual_bytes;
-                    if (params.p_status === 'pruned') committedBytes = 0;
-                    return { data: { success: true, status: params.p_status }, error: null };
-                }
-                return { data: null, error: null };
-            })
-        };
-
+    // ── 29-34. Decommissioned Supabase quota RPC methods never call Supabase ──────
+    it('Scenario 29-34: SupabaseQuotaManager reservation/prune methods never invoke Supabase RPCs after decommission', async () => {
+        const quotaMgr = new SupabaseQuotaManager('client-decommissioned');
+        const mockClient: any = { rpc: vi.fn() };
         quotaMgr.registerClient(mockClient);
         quotaMgr.registerReconciliationClient(mockClient);
 
-        // 1. Reserve and commit database quota
-        await quotaMgr.reserveDatabaseQuota('res_test_29', 2048);
-        await quotaMgr.releaseDatabaseQuota('res_test_29', 2048, 'committed');
-        expect(committedBytes).toBe(2048);
+        expect(await quotaMgr.reserveDatabaseQuota('res_test_29', 2048)).toBe(true);
+        expect(await quotaMgr.releaseDatabaseQuota('res_test_29', 2048, 'committed')).toBe(true);
+        expect(await quotaMgr.pruneConfirmedDatabase('res_test_29', 2048)).toBe(true);
 
-        // 2. Attempt to release committed quota -> rejected by state machine
-        const { data: rejectData } = await mockClient.rpc('release_buffer_capacity', {
-            p_reservation_id: 'res_test_29',
-            p_client_id: 'client-test-29',
-            p_status: 'released'
-        });
-        expect(rejectData.success).toBe(false);
-        expect(rejectData.reason).toBe('COMMITTED_QUOTA_CAN_ONLY_BE_PRUNED');
-        expect(committedBytes).toBe(2048);
+        expect(await quotaMgr.reserveStorageQuota('res_test_storage', 500_000)).toBe(true);
+        expect(await quotaMgr.releaseStorageQuota('res_test_storage', 500_000, 'released')).toBe(true);
+        expect(await quotaMgr.pruneConfirmedStorage('res_test_storage', 500_000)).toBe(true);
 
-        // 3. Prune confirmed database quota after reconciliation
-        await quotaMgr.pruneConfirmedDatabase('res_test_29', 2048);
-        expect(committedBytes).toBe(0);
-        expect(reservationStatus).toBe('pruned');
-    });
-
-    // ── 30. Spoofed client ID & identity mismatch rejection ───────────────────────
-    it('Scenario 30: Rejects spoofed client_id and identity mismatch', async () => {
-        const quotaMgr = new SupabaseQuotaManager('attacker_client');
-
-        const mockClient: any = {
-            rpc: vi.fn(async (fnName: string, params: any) => {
-                if (params.p_client_id !== 'authenticated_caller_id') {
-                    return { data: { success: false, reason: 'CLIENT_IDENTITY_MISMATCH' }, error: null };
-                }
-                return { data: { success: true }, error: null };
-            })
-        };
-
-        quotaMgr.registerClient(mockClient);
-
-        // Attempt reservation with spoofed client ID
-        const reserved = await quotaMgr.reserveStorageQuota('spoof_res_1', 1_000_000);
-        expect(reserved).toBe(false);
-        expect(mockClient.rpc).toHaveBeenCalledWith('reserve_buffer_capacity', expect.objectContaining({
-            p_client_id: 'attacker_client'
-        }));
-    });
-
-    // ── 31. Unauthorized pruning attempt by client rejected ───────────────────────
-    it('Scenario 31: Rejects unauthorized pruning attempt without trusted reconciliation credentials', async () => {
-        const quotaMgr = new SupabaseQuotaManager('client_standard');
-
-        const mockClient: any = {
-            rpc: vi.fn(async (fnName: string, params: any) => {
-                if (params.p_status === 'pruned') {
-                    return { 
-                        data: { success: false, reason: 'UNAUTHORIZED_PRUNING_DENIED' }, 
-                        error: null 
-                    };
-                }
-                return { data: { success: true, status: params.p_status }, error: null };
-            })
-        };
-
-        quotaMgr.registerClient(mockClient);
-
-        const rpcCallsBeforePrune = mockClient.rpc.mock.calls.length;
-        const pruneResult = await quotaMgr.pruneConfirmedStorage('res_prune_denied', 500_000);
-        expect(pruneResult).toBe(false);
-        expect(mockClient.rpc).toHaveBeenCalledTimes(rpcCallsBeforePrune);
-    });
-
-    // ── 32. Failed RPC response handling (fail-closed to local outbox) ────────────
-    it('Scenario 32: Fails closed to local outbox when Supabase RPC returns error or unexpected failure', async () => {
-        const quotaMgr = new SupabaseQuotaManager('client_rpc_fail');
-
-        // RPC fails with network disconnect or PostgREST timeout
-        const mockClient: any = {
-            rpc: vi.fn().mockResolvedValue({
-                data: null,
-                error: { message: '503 Service Unavailable: upstream connection reset', code: '503' }
-            })
-        };
-
-        quotaMgr.registerClient(mockClient);
-
-        const initialBlocked = quotaMgr.getQuotaStatus().blockedOperationsCount;
-        const canBuffer = await quotaMgr.reserveDatabaseQuota('res_fail_rpc', 4096);
-        expect(canBuffer).toBe(false);
-        expect(quotaMgr.getQuotaStatus().blockedOperationsCount).toBeGreaterThan(initialBlocked);
-    });
-
-    // ── 33. Expiry after failed or abandoned commit ───────────────────────────────
-    it('Scenario 33: Stale active reservations expire and do not permanently lock capacity', async () => {
-        const quotaMgr = new SupabaseQuotaManager('client_expiry');
-
-        // Simulate reservation expiry in mock
-        let reservationStatus = 'active';
-        let expiresAt = Date.now() - 1000; // Expired 1 second ago
-
-        const mockClient: any = {
-            rpc: vi.fn(async (fnName: string) => {
-                if (fnName === 'reserve_buffer_capacity') {
-                    if (reservationStatus === 'active' && expiresAt < Date.now()) {
-                        reservationStatus = 'expired';
-                    }
-                    return { data: { success: true, status: 'active' }, error: null };
-                }
-                return { data: null, error: null };
-            })
-        };
-
-        quotaMgr.registerClient(mockClient);
-        const ok = await quotaMgr.reserveStorageQuota('res_will_expire', 5000);
-        expect(ok).toBe(true);
-    });
-
-    // ── 34. Concurrent real reservations at the capacity limit ───────────────────
-    it('Scenario 34: Concurrent real reservations strictly serialize and enforce partition ceiling', async () => {
-        const quotaMgr = new SupabaseQuotaManager('client_concurrency');
-        // Set existing storage usage to 10 MB below STORAGE_CEILING_BYTES (2.2 GB)
-        quotaMgr.recordUsage('audit', SupabaseQuotaManager.STORAGE_CEILING_BYTES - 10_000_000, 0);
-
-        // 5 concurrent reservation attempts of 4 MB each (total 20 MB -> only 2 should fit in 10 MB remaining)
-        const attempts = await Promise.all([
-            quotaMgr.reserveStorageQuota('c_req_1', 4_000_000),
-            quotaMgr.reserveStorageQuota('c_req_2', 4_000_000),
-            quotaMgr.reserveStorageQuota('c_req_3', 4_000_000),
-            quotaMgr.reserveStorageQuota('c_req_4', 4_000_000),
-            quotaMgr.reserveStorageQuota('c_req_5', 4_000_000),
-        ]);
-
-        const successful = attempts.filter(Boolean).length;
-        expect(successful).toBe(2); // Exactly 8 MB accepted (2.190 GB + 8 MB = 2.198 GB <= 2.2 GB)
-        expect(attempts.filter(x => !x).length).toBe(3); // 3 rejected
+        expect(await quotaMgr.reserveStorageQuota('res_negative', -10)).toBe(false);
+        expect(await quotaMgr.reserveDatabaseQuota('res_db_negative', -10)).toBe(false);
+        expect(mockClient.rpc).not.toHaveBeenCalled();
     });
 
     // ── 35. Partial-completion recovery boundaries ─────────────────────────────────
@@ -1450,13 +1289,15 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(dedupItemsResult.success).toBe(true);
         expect(dedupItemsResult.affectedRows).toBe(2);
 
-        // 2. Customized Make Order Deduplication
+        // 2. Customized Make Order Deduplication (decrypts encrypted `description` across random IVs)
+        const expectedOrderDesc = `Customized order linked to Invoice ${testInvoice}. Attributes: Color: Oak`;
         const mockClientWithOrder: any = {
             from: (table: string) => ({
                 select: () => ({
                     eq: () => ({
-                        eq: () => ({
-                            maybeSingle: () => Promise.resolve({ data: { id: 701 }, error: null })
+                        limit: () => Promise.resolve({
+                            data: [{ id: 701, bill_id: 999, description: encryptField(expectedOrderDesc) }],
+                            error: null
                         })
                     })
                 }),
@@ -1468,7 +1309,7 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             mockClientWithOrder,
             'make_orders',
             'insert',
-            { bill_id: 999, description: `Customized order linked to Invoice ${testInvoice}. Attributes: Color: Oak` }
+            { bill_id: 999, description: expectedOrderDesc }
         );
         expect(dedupOrderResult.success).toBe(true);
         expect(dedupOrderResult.resolvedId).toBe('701');
@@ -1480,145 +1321,28 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(outbox.hasTargetRecord(decOpId, 'nas')).toBe(true);
     });
 
-    // ── 37. Quota reservation state transitions & trusted reconciliation ──────────
-    it('Scenario 37: Quota reservation state prevents commit -> same-ID reserve -> release exploit, enforces resource types, and isolates trusted pruning', async () => {
-        const reservations = new Map<string, { status: string; bytes: number; client_id: string; resource_type: string }>();
-
-        const mockClient: any = {
-            rpc: vi.fn(async (fn: string, args: any) => {
-                if (fn === 'reserve_buffer_capacity') {
-                    const existing = reservations.get(args.p_reservation_id);
-                    if (existing) {
-                        if (existing.resource_type !== args.p_resource_type) {
-                            return { data: { success: false, reason: 'RESOURCE_TYPE_MISMATCH' }, error: null };
-                        }
-                        if (existing.status === 'committed') {
-                            return { data: { success: false, reason: 'CANNOT_REOPEN_COMMITTED_RESERVATION' }, error: null };
-                        }
-                        if (['released', 'pruned', 'expired'].includes(existing.status)) {
-                            return { data: { success: false, reason: 'RESERVATION_ALREADY_CLOSED' }, error: null };
-                        }
-                    }
-                    reservations.set(args.p_reservation_id, {
-                        status: 'active',
-                        bytes: args.p_bytes,
-                        client_id: args.p_client_id,
-                        resource_type: args.p_resource_type
-                    });
-                    return { data: { success: true }, error: null };
-                }
-
-                if (fn === 'release_buffer_capacity') {
-                    const existing = reservations.get(args.p_reservation_id);
-                    if (!existing) {
-                        return { data: { success: false, reason: 'RESERVATION_NOT_FOUND' }, error: null };
-                    }
-                    if (args.p_status === 'pruned') {
-                        // Desktop client without reconciliation role cannot prune
-                        return { data: { success: false, reason: 'PRUNE_REQUIRES_RECONCILIATION_ROLE' }, error: null };
-                    }
-                    if (existing.status === 'committed' && args.p_status === 'released') {
-                        // Cannot release committed reservation without trusted pruning
-                        return { data: { success: false, reason: 'CANNOT_RELEASE_COMMITTED_RESERVATION' }, error: null };
-                    }
-                    existing.status = args.p_status;
-                    return { data: { success: true }, error: null };
-                }
-                return { data: null, error: new Error('Unknown RPC') };
-            })
-        };
-
-        const mockReconciliationClient: any = {
-            rpc: vi.fn(async (fn: string, args: any) => {
-                if (fn === 'release_buffer_capacity' && args.p_status === 'pruned') {
-                    const existing = reservations.get(args.p_reservation_id);
-                    if (existing && existing.status === 'committed') {
-                        existing.status = 'pruned';
-                        return { data: { success: true }, error: null };
-                    }
-                    return { data: { success: false, reason: 'INVALID_PRUNE_TARGET' }, error: null };
-                }
-                return { data: null, error: new Error('Unknown RPC') };
-            })
-        };
+    // ── 37. Decommissioned Supabase quota RPCs never invoke remote cloud RPCs ───
+    it('Scenario 37: Decommissioned quota manager never sends RPC calls to Supabase even when registered', async () => {
+        const mockClient: any = { rpc: vi.fn() };
+        const mockReconciliationClient: any = { rpc: vi.fn() };
 
         const quotaMgr = new SupabaseQuotaManager('test-client-37', mockClient);
-        const resId = 'res_37_safety_test';
-
-        // 1. Initial reservation succeeds
-        const reserved = await quotaMgr.reserveStorageQuota(resId, 50_000_000);
-        expect(reserved).toBe(true);
-        expect(reservations.get(resId)?.status).toBe('active');
-
-        // 2. Commit reservation after upload
-        const committed = await quotaMgr.releaseStorageQuota(resId, 50_000_000, 'committed');
-        expect(committed).toBe(true);
-        expect(reservations.get(resId)?.status).toBe('committed');
-
-        // 3. Exploit attempt: Try to re-reserve using the same reservation ID
-        const exploitReserve = await quotaMgr.reserveStorageQuota(resId, 50_000_000);
-        expect(exploitReserve).toBe(false);
-        expect(reservations.get(resId)?.status).toBe('committed'); // Must remain committed
-
-        // 4. Direct release attempt on committed quota without pruning is rejected
-        const unauthorizedRelease = await quotaMgr.releaseStorageQuota(resId, 0, 'released');
-        expect(unauthorizedRelease).toBe(false);
-        expect(reservations.get(resId)?.status).toBe('committed');
-
-        // 5. Attempting to prune via standard desktop client is rejected
-        const clientPrune = await quotaMgr.pruneConfirmedStorage(resId, 50_000_000);
-        expect(clientPrune).toBe(false);
-        expect(reservations.get(resId)?.status).toBe('committed');
-
-        // 6. Prune via registered trusted reconciliation client succeeds
         quotaMgr.registerReconciliationClient(mockReconciliationClient);
-        const trustedPrune = await quotaMgr.pruneConfirmedStorage(resId, 50_000_000);
-        expect(trustedPrune).toBe(true);
-        expect(reservations.get(resId)?.status).toBe('pruned');
 
-        // 7. Closed state: cannot re-reserve after pruned
-        const closedReserve = await quotaMgr.reserveStorageQuota(resId, 10_000_000);
-        expect(closedReserve).toBe(false);
-
-        // 8. Resource type mismatch: cannot reserve database quota on storage reservation
-        const mismatchReserve = await quotaMgr.reserveDatabaseQuota(resId, 10_000);
-        expect(mismatchReserve).toBe(false);
+        expect(await quotaMgr.reserveStorageQuota('res_37_safety_test', 50_000_000)).toBe(true);
+        expect(await quotaMgr.releaseStorageQuota('res_37_safety_test', 50_000_000, 'committed')).toBe(true);
+        expect(await quotaMgr.pruneConfirmedStorage('res_37_safety_test', 50_000_000)).toBe(true);
+        expect(mockClient.rpc).not.toHaveBeenCalled();
+        expect(mockReconciliationClient.rpc).not.toHaveBeenCalled();
     });
 
-    // ── 38. Database buffer lifecycle & preservation of primary Supabase records ──
-    it('Scenario 38: Database records committed to Supabase primary are preserved when NAS syncs; NAS failure leaves replication pending without deleting cloud data', async () => {
+    // ── 38. Outbox preserves operations locally on NAS failure and completes on NAS recovery ──
+    it('Scenario 38: Durable outbox commits exclusively to TrueNAS and retries locally on NAS failure without touching Supabase', async () => {
         const outbox = DurableOutboxService.getInstance();
         const testInvoice = `INV_BUFFER_LIFECYCLE_${Date.now()}`;
-        const opId = `bill_fallback_${testInvoice}`;
+        const opId = `bill_nas_primary_${testInvoice}`;
 
-        let cloudRowExists = true;
-
-        const mockSupabase: any = {
-            from: vi.fn(() => ({
-                delete: vi.fn(() => ({
-                    eq: vi.fn(() => {
-                        cloudRowExists = false;
-                        return Promise.resolve({ error: null });
-                    })
-                })),
-                select: vi.fn(() => ({
-                    eq: vi.fn(() => Promise.resolve({ data: cloudRowExists ? [{ id: 1 }] : [], error: null }))
-                })),
-                upsert: vi.fn(() => ({
-                    select: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: { id: 777 }, error: null })),
-                        single: vi.fn(() => Promise.resolve({ data: { id: 777 }, error: null }))
-                    }))
-                })),
-                insert: vi.fn(() => ({
-                    select: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: { id: 777 }, error: null })),
-                        single: vi.fn(() => Promise.resolve({ data: { id: 777 }, error: null }))
-                    }))
-                }))
-            }))
-        };
-
+        const mockSupabase: any = { from: vi.fn() };
         const mockNasClient: any = {
             from: vi.fn(() => ({
                 upsert: vi.fn(() => ({
@@ -1641,7 +1365,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             supabase: mockSupabase
         });
 
-        // 1. Enqueue operation originally buffered to Supabase
         outbox.enqueueBatch([{
             id: opId,
             entityType: 'bills',
@@ -1649,11 +1372,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             payload: { invoice_number: testInvoice, total: 1000 }
         }]);
 
-        // Mark as buffered_supabase
-        (outbox as any).markStatus(opId, 'buffered_supabase');
-        (outbox as any).recordResolvedId(opId, 'supabase', 'sb_row_888');
-
-        // 2. Run processRecord when NAS is available
         const mapRowToRecord = (r: any): any => ({
             id: r.id,
             entityType: r.entity_type,
@@ -1677,13 +1395,12 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         const opRecord = (outbox as any).db.prepare('SELECT * FROM outbox_operations WHERE id = ?').get(opId);
         await (outbox as any).processRecord(mapRowToRecord(opRecord));
 
-        // Invariant: committed Supabase data is preserved intact; NAS receives replicated copy
-        expect(cloudRowExists).toBe(true);
+        expect(mockSupabase.from).not.toHaveBeenCalled();
         const finalOp = (outbox as any).db.prepare('SELECT status, last_error FROM outbox_operations WHERE id = ?').get(opId);
         expect(finalOp.status).toBe('completed');
         expect(finalOp.last_error).toBeNull();
 
-        // 3. Test failure path: when NAS replication fails, cloud copy is preserved and status stays buffered_supabase
+        // Test failure path: when NAS fails, operation remains pending in SQLite outbox for retry
         const opIdFail = `bill_fallback_fail_${testInvoice}`;
         outbox.enqueueBatch([{
             id: opIdFail,
@@ -1691,8 +1408,6 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             operation: 'insert',
             payload: { invoice_number: `${testInvoice}-FAIL`, total: 2000 }
         }]);
-        (outbox as any).markStatus(opIdFail, 'buffered_supabase');
-        (outbox as any).recordResolvedId(opIdFail, 'supabase', 'sb_row_999');
 
         const failingNasClient: any = {
             from: vi.fn(() => ({
@@ -1719,55 +1434,11 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         const failRecord = (outbox as any).db.prepare('SELECT * FROM outbox_operations WHERE id = ?').get(opIdFail);
         await (outbox as any).processRecord(mapRowToRecord(failRecord));
 
-        // Supabase record remains intact, status marks buffered_supabase pending replication
-        expect(cloudRowExists).toBe(true);
-        const pendingOp = (outbox as any).db.prepare('SELECT status, last_error FROM outbox_operations WHERE id = ?').get(opIdFail);
-        expect(pendingOp.status).toBe('buffered_supabase');
-        expect(pendingOp.last_error).toContain('TrueNAS replication pending');
-
-        // 4. Test persistent mirror preservation
-        let mirrorDeleted = false;
-        const mirrorSupabase: any = {
-            rpc: vi.fn().mockResolvedValue({ data: { success: true }, error: null }),
-            from: vi.fn(() => ({
-                delete: vi.fn(() => {
-                    mirrorDeleted = true;
-                    return { eq: vi.fn(() => Promise.resolve({ error: null })) };
-                }),
-                upsert: vi.fn(() => ({
-                    select: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: { id: 999 }, error: null })),
-                        single: vi.fn(() => Promise.resolve({ data: { id: 999 }, error: null }))
-                    }))
-                })),
-                insert: vi.fn(() => ({
-                    select: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: { id: 999 }, error: null })),
-                        single: vi.fn(() => Promise.resolve({ data: { id: 999 }, error: null }))
-                    }))
-                }))
-            }))
-        };
-
-        outbox.registerClients({
-            nas: mockNasClient,
-            supabase: mirrorSupabase
-        });
-
-        const mirrorOpId = `bill_mirror_${testInvoice}`;
-        outbox.enqueueBatch([{
-            id: mirrorOpId,
-            entityType: 'bills',
-            operation: 'insert',
-            payload: { invoice_number: `${testInvoice}-MIRROR`, total: 3000 }
-        }]);
-
-        const mirrorRecord = (outbox as any).db.prepare('SELECT * FROM outbox_operations WHERE id = ?').get(mirrorOpId);
-        await (outbox as any).processRecord(mapRowToRecord(mirrorRecord));
-
-        expect(mirrorDeleted).toBe(false);
-        const finalMirrorOp = (outbox as any).db.prepare('SELECT status FROM outbox_operations WHERE id = ?').get(mirrorOpId);
-        expect(finalMirrorOp.status).toBe('completed');
+        expect(mockSupabase.from).not.toHaveBeenCalled();
+        const pendingOp = (outbox as any).db.prepare('SELECT status, retry_count, last_error FROM outbox_operations WHERE id = ?').get(opIdFail);
+        expect(pendingOp.status).toBe('pending');
+        expect(pendingOp.retry_count).toBe(1);
+        expect(pendingOp.last_error).toContain('NAS replication connection timeout');
     });
 
     // ── 39. Full Runtime Reconciliation Workflow with Quota Manager ─────────────
@@ -1880,21 +1551,14 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         expect(opStep2.last_error).toBeNull();
     });
 
-    // ── 40. (Section 5.1 & 5.2) Supabase Healthy, NAS Offline: First-Write to Supabase ─
-    it('Scenario 40: Supabase is healthy and NAS is unavailable: text writes commit to Supabase primary, file buffers to Supabase Storage, and NAS replication remains pending in buffered_supabase without data loss', async () => {
+    // ── 40. TrueNAS Unavailable: Writes & Files Remain Staged Locally ───────────
+    it('Scenario 40: When TrueNAS is unavailable, writes stay pending in outbox and files stay staged_local without cloud fallback', async () => {
         const outbox = DurableOutboxService.getInstance();
         const uploadService = DurableUploadService.getInstance();
 
         // 1. Text/Business write when NAS is offline
         const mockSupabaseDb: any = {
-            from: vi.fn(() => ({
-                insert: vi.fn(() => ({
-                    select: vi.fn(() => ({
-                        maybeSingle: vi.fn(() => Promise.resolve({ data: { id: 101, furniture_name: 'Executive Chair' }, error: null })),
-                        single: vi.fn(() => Promise.resolve({ data: { id: 101, furniture_name: 'Executive Chair' }, error: null }))
-                    }))
-                }))
-            }))
+            from: vi.fn()
         };
         const mockFailingNasDb: any = {
             from: vi.fn(() => ({
@@ -1928,12 +1592,13 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
 
         await (outbox as any).processRecord(mapRow(opRecord));
 
-        // Primary Supabase commit succeeded; NAS replication marked pending
-        const recordAfter = (outbox as any).db.prepare('SELECT status, last_error FROM outbox_operations WHERE id = ?').get(opId);
-        expect(recordAfter.status).toBe('buffered_supabase');
-        expect(recordAfter.last_error).toContain('TrueNAS replication pending');
+        expect(mockSupabaseDb.from).not.toHaveBeenCalled();
+        const recordAfter = (outbox as any).db.prepare('SELECT status, retry_count, last_error FROM outbox_operations WHERE id = ?').get(opId);
+        expect(recordAfter.status).toBe('pending');
+        expect(recordAfter.retry_count).toBe(1);
+        expect(recordAfter.last_error).toContain('NAS network timeout');
 
-        // 2. File write when NAS is offline
+        // 2. File write when NAS is offline stays staged_local without Supabase upload
         const buffer = Buffer.from('TEST-CAD-DRAWING-BINARY-DATA');
         const staged = await uploadService.stageFile(
             buffer,
@@ -1943,20 +1608,19 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             { entityType: 'make_orders', entityId: '101', fieldName: 'technical_drawing_url' }
         );
 
-        // Supabase upload succeeds, NAS upload fails
         vi.spyOn(uploadService, 'uploadToNasStorage').mockResolvedValue({
             success: false,
             error: 'NAS storage daemon offline'
         });
 
         const uploadRes = await uploadService.dispatchUpload(staged.id);
-        expect(uploadRes.success).toBe(true);
-        expect(uploadRes.status).toBe('buffered_supabase');
-        expect(uploadRes.durableKey).toContain('desk_cad_v1.pdf');
+        expect(uploadRes.success).toBe(false);
+        expect(uploadRes.status).toBe('staged_local');
+        expect(uploadRes.error).toContain('NAS storage daemon offline');
 
         const stagedInDb = (uploadService as any).db.prepare('SELECT status, remote_url_supabase, remote_url_nas FROM durable_uploads WHERE id = ?').get(staged.id);
-        expect(stagedInDb.status).toBe('buffered_supabase');
-        expect(stagedInDb.remote_url_supabase).toBeTruthy();
+        expect(stagedInDb.status).toBe('staged_local');
+        expect(stagedInDb.remote_url_supabase).toBeNull();
         expect(stagedInDb.remote_url_nas).toBeNull();
     });
 
@@ -2071,11 +1735,11 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         const uploadRes = await uploadService.dispatchUpload(staged.id);
         expect(uploadRes.success).toBe(false);
         expect(uploadRes.status).toBe('staged_local');
-        expect(uploadRes.error).toContain('Supabase Storage client is not configured or offline');
+        expect(uploadRes.error).toBeTruthy();
     });
 
-    // ── 43. (Section 5.5) Supabase Recovery & Dependency Ordering ────────────────
-    it('Scenario 43: Supabase recovers: pending outbox writes are replayed in dependency order, parent order precedes child updates, and duplicate processing does not produce duplicates', async () => {
+    // ── 43. (Section 5.5) TrueNAS Recovery & Dependency Ordering ────────────────
+    it('Scenario 43: TrueNAS recovers: pending outbox writes are replayed in dependency order, parent order precedes child updates, and duplicate processing does not produce duplicates', async () => {
         const outbox = DurableOutboxService.getInstance();
         const parentOpId = `op_parent_recov_${Date.now()}`;
         const childOpId = `op_child_recov_${Date.now()}`;
@@ -2083,9 +1747,9 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         let ordersInserted = 0;
         let updatesInserted = 0;
 
-        const mockSupabase: any = {
+        const mockNasDb: any = {
             from: vi.fn((table: string) => ({
-                insert: vi.fn((payload: any) => {
+                insert: vi.fn((_payload: any) => {
                     if (table === 'make_orders') {
                         ordersInserted++;
                         return {
@@ -2109,21 +1773,23 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             }))
         };
 
-        outbox.registerClients({ nas: null, supabase: mockSupabase });
+        outbox.registerClients({ nas: mockNasDb, supabase: null });
 
         // Enqueue parent and dependent child
         outbox.enqueueSingle({
             id: parentOpId,
             entityType: 'make_orders',
             operation: 'insert',
-            payload: { furniture_name: 'Dependent Order' }
+            payload: { furniture_name: 'Dependent Order' },
+            target: 'nas'
         });
         outbox.enqueueSingle({
             id: childOpId,
             entityType: 'make_order_updates',
             operation: 'insert',
             payload: { stage: 'Work in process', order_id: null },
-            dependencyOpId: parentOpId
+            dependencyOpId: parentOpId,
+            target: 'nas'
         });
 
         // Process in queue order
@@ -2159,57 +1825,42 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
         }).toThrow(/UNIQUE constraint failed/);
     });
 
-    // ── 44. (Section 5.6) Quota Reservation Exhaustion ──────────────────────────
-    it('Scenario 44: Quota reservation exhaustion: 2.2 GB storage / 3 GB database ceiling rejects prospective writes, retains files safely locally for retry without accounting loss', async () => {
-        const quotaMgr = SupabaseQuotaManager.getInstance();
+    // ── 44. (Section 5.6) NAS Upload Outage Stages Files Locally Without Cloud Buffer ──
+    it('Scenario 44: When TrueNAS Storage is unavailable, uploads retain files safely staged_local without cloud bypass', async () => {
         const uploadService = DurableUploadService.getInstance();
-
-        // Register mock storage for uploadService
-        const mockStorage = {
-            from: vi.fn(() => ({
-                upload: vi.fn().mockResolvedValue({ data: { path: 'test' }, error: null }),
-                createSignedUrl: vi.fn().mockResolvedValue({ data: { signedUrl: 'https://storage/signed' }, error: null })
-            }))
-        };
-        uploadService.registerClients({ nas: null, supabase: { storage: mockStorage } as any });
-
-        // Simulate usage at STORAGE_CEILING_BYTES (2.2 GB)
-        quotaMgr.recordUsage('client-quota-test', SupabaseQuotaManager.STORAGE_CEILING_BYTES, 100 * 1024 * 1024);
+        vi.spyOn(uploadService, 'uploadToNasStorage').mockResolvedValue({
+            success: false,
+            error: 'TrueNAS Storage offline during upload dispatch'
+        });
+        uploadService.registerClients({ nas: null, supabase: null });
 
         const buffer = Buffer.from('QUOTA-EXHAUSTION-TEST-PAYLOAD');
         const staged = await uploadService.stageFile(buffer, 'huge_cad.dwg', 'application/acad', 'make-order-files');
 
-        // Dispatch must be rejected by quota limit and retained locally
         const res = await uploadService.dispatchUpload(staged.id);
         expect(res.success).toBe(false);
         expect(res.status).toBe('staged_local');
-        expect(res.error).toMatch(/(ceiling|quota limit)/i);
+        expect(res.error).toContain('TrueNAS Storage offline');
 
         const dbRecord = (uploadService as any).db.prepare('SELECT status, last_error FROM durable_uploads WHERE id = ?').get(staged.id);
         expect(dbRecord.status).toBe('staged_local');
-        expect(dbRecord.last_error).toMatch(/(ceiling|quota limit)/i);
+        expect(dbRecord.last_error).toContain('TrueNAS Storage offline');
     });
 
-    // ── 45. (Section 5.7) Quota RPC Failure / Mismatch Fail-Safety ──────────────
-    it('Scenario 45: Missing or mismatched RPC fails visibly and safely to local outbox rather than silently violating the Supabase-first contract', async () => {
+    // ── 45. (Section 5.7) Legacy Quota RPC Client Unused After Decommission ────
+    it('Scenario 45: SupabaseQuotaManager never calls legacy Supabase quota RPCs', async () => {
         const quotaMgr = SupabaseQuotaManager.getInstance();
-
-        // Simulate PostgREST schema cache 404 (function not found)
         const mockClientWithRpcError: any = {
             rpc: vi.fn().mockResolvedValue({
                 data: null,
-                error: {
-                    code: 'PGRST202',
-                    message: 'Could not find the function public.reserve_buffer_capacity in the schema cache'
-                }
+                error: { code: 'PGRST202', message: 'decommissioned' }
             })
         };
 
         quotaMgr.registerClients({ supabase: mockClientWithRpcError });
 
-        const canReserve = await quotaMgr.reserveStorageQuota('res_rpc_fail_test', 5000);
-        expect(canReserve).toBe(false); // Strictly fails closed!
-        expect((quotaMgr as any).blockedOperationsCount).toBeGreaterThan(0);
+        expect(await quotaMgr.reserveStorageQuota('res_rpc_fail_test', 5000)).toBe(true);
+        expect(mockClientWithRpcError.rpc).not.toHaveBeenCalled();
     });
 
     // ── 46. (Section 5.8) MakeProductionService Foreign Key Defenses ─────────────
@@ -2231,9 +1882,9 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
                 eq: vi.fn(() => ({ maybeSingle }))
             }))
         };
-        const trustedCloudClient: any = { from: vi.fn(() => makeOrdersQuery) };
-        failover.registerClients({ nas: null, supabase: null, supabaseAdmin: trustedCloudClient, makeGateway: trustedCloudClient });
-        (failover as any).activeTarget = 'supabase';
+        const trustedNasClient: any = { from: vi.fn(() => makeOrdersQuery) };
+        failover.registerClients({ nas: trustedNasClient, supabase: null, supabaseAdmin: null, makeGateway: null });
+        (failover as any).activeTarget = 'nas';
         const outbox = DurableOutboxService.getInstance();
         const nonExistentId = 999999;
 
@@ -2314,13 +1965,13 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
                 })
             }))
         };
-        outbox.registerClients({ nas: null, supabase: mockClient });
+        outbox.registerClients({ nas: mockClient, supabase: null });
         const operations = Array.from({ length: 160 }, (_, index) => ({
             id: `pressure_${Date.now()}_${index}`,
             entityType: 'pressure_probe',
             operation: 'insert' as const,
             payload: { id: `row_${index}`, sequence: index },
-            target: 'supabase' as const
+            target: 'nas' as const
         }));
         outbox.enqueueBatch(operations);
 
@@ -2337,7 +1988,7 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             operation: 'upsert' as const,
             payload: { id: 'same-row', version },
             upsertConflict: 'id',
-            target: 'supabase' as const
+            target: 'nas' as const
         })));
         await outbox.drainNextBatch(2);
         expect(sameRowPeak).toBe(1);

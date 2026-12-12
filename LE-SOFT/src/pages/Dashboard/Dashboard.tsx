@@ -141,43 +141,30 @@ const Dashboard: React.FC = () => {
         return () => clearTimeout(timeout);
     }, [searchQuery]);
 
-    // ─── Chat Realtime Subscription ───
+    // ─── Chat Polling Subscription (TrueNAS PostgREST via IPC, zero Supabase WebSockets) ───
     useEffect(() => {
         if (!selectedChatUser || !currentUser) return;
-        
-        let channel: any;
 
-        const setupRealtime = async () => {
+        let cancelled = false;
+        const pollMessages = async () => {
             try {
                 // @ts-ignore
-                const config = await window.electron.getSupabaseConfig();
-                // @ts-ignore
-                const { createClient } = await import('@supabase/supabase-js');
-                const sb = createClient(config.url, config.anonKey);
-
-                channel = sb.channel(`chat:${currentUser.id}-${selectedChatUser.id}`)
-                    .on('postgres_changes', 
-                        { event: 'INSERT', schema: 'public', table: 'internal_messages' }, 
-                        (payload: any) => {
-                            const msg = payload.new;
-                            // Update local state if it belongs to this conversation
-                            if ((msg.sender_id === currentUser.id && msg.receiver_id === selectedChatUser.id) ||
-                                (msg.sender_id === selectedChatUser.id && msg.receiver_id === currentUser.id)) {
-                                // @ts-ignore
-                                window.electron.getChatMessages({ senderId: currentUser.id, receiverId: selectedChatUser.id })
-                                    .then((msgs: any) => setMessages(msgs || []));
-                            }
-                        }
-                    ).subscribe();
+                const msgs = await window.electron.getChatMessages({
+                    senderId: currentUser.id,
+                    receiverId: selectedChatUser.id,
+                });
+                if (!cancelled) {
+                    setMessages(msgs || []);
+                }
             } catch (e) {
-                console.error('Realtime setup failed:', e);
+                console.error('Chat refresh failed:', e);
             }
         };
 
-        setupRealtime();
-
+        const intervalId = setInterval(pollMessages, 4000);
         return () => {
-            if (channel) channel.unsubscribe();
+            cancelled = true;
+            clearInterval(intervalId);
         };
     }, [selectedChatUser, currentUser]);
 

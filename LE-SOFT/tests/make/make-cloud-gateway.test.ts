@@ -12,27 +12,15 @@ import {
 } from '../../supabase/functions/_shared/make-authorization';
 
 describe('MAKE cloud gateway client', () => {
-    it('sends the fluent query to the authenticated Edge Function', async () => {
-        const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 12 }], count: 1 }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-        }));
+    it('fails closed cleanly with SUPABASE_DECOMMISSIONED without performing network calls', async () => {
+        const fetcher = vi.fn();
         const client = new MakeCloudGatewayClient('https://project.supabase.co/', 'sb_publishable_test', async () => 'staff-jwt', fetcher as any);
 
         const result = await client.from('make_products').select('id,product_name').eq('id', 12).maybeSingle();
-        expect(result).toMatchObject({ data: [{ id: 12 }], error: null, count: 1 });
-        const [url, request] = fetcher.mock.calls[0] as [string, RequestInit];
-        expect(url).toBe('https://project.supabase.co/functions/v1/make-data-gateway');
-        expect(new Headers(request.headers).get('Authorization')).toBe('Bearer staff-jwt');
-        expect(new Headers(request.headers).get('apikey')).toBe('sb_publishable_test');
-        expect(JSON.parse(String(request.body))).toEqual({
-            table: 'make_products',
-            calls: [
-                { method: 'select', args: ['id,product_name'] },
-                { method: 'eq', args: ['id', 12] },
-                { method: 'maybeSingle', args: [] },
-            ],
-        });
+        expect(result.data).toBeNull();
+        expect(result.error?.code).toBe('SUPABASE_DECOMMISSIONED');
+        expect(result.status).toBe(503);
+        expect(fetcher).not.toHaveBeenCalled();
     });
 
     it('fails closed without an authenticated token and rejects unlisted tables', async () => {

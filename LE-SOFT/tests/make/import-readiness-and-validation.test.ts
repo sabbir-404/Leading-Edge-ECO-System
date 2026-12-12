@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from 'pg';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
 import { mergeLinkedProductAttributes } from '../../electron/services/make/CatalogAttributeResolver';
@@ -15,6 +15,20 @@ const STAGING_CONFIG = {
 };
 
 describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Suite', () => {
+    let lockClient: Client | null = null;
+
+    beforeAll(async () => {
+        lockClient = new Client(STAGING_CONFIG);
+        await lockClient.connect();
+        await lockClient.query('SELECT pg_advisory_lock(998877)');
+    });
+
+    afterAll(async () => {
+        if (lockClient) {
+            await lockClient.query('SELECT pg_advisory_unlock(998877)').catch(() => { });
+            await lockClient.end().catch(() => { });
+        }
+    });
 
     it('Item 3: Validates normalized specification architecture against staging database', async () => {
         const client = new Client(STAGING_CONFIG);
@@ -287,11 +301,11 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             expect(Number(prod2331DbCheck.rows[0].sale_price)).toBe(14670.00);
         } finally {
             if (orderId) {
-                await client.query('DELETE FROM public.make_order_approvals WHERE order_id = $1', [orderId]).catch(() => {});
-                await client.query('DELETE FROM public.make_orders WHERE id = $1', [orderId]).catch(() => {});
+                await client.query('DELETE FROM public.make_order_approvals WHERE order_id = $1', [orderId]).catch(() => { });
+                await client.query('DELETE FROM public.make_orders WHERE id = $1', [orderId]).catch(() => { });
             }
             if (prodId) {
-                await client.query('DELETE FROM public.make_products WHERE id = $1', [prodId]).catch(() => {});
+                await client.query('DELETE FROM public.make_products WHERE id = $1', [prodId]).catch(() => { });
             }
             await client.end();
         }
@@ -304,7 +318,9 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
         try {
             await client.query('BEGIN');
 
-            // Clean any leftover test category
+            // Clean any leftover test products/links/category
+            await client.query("DELETE FROM public.make_product_category_links WHERE category_id IN (SELECT id FROM public.make_product_categories WHERE name = 'Executive Desk')");
+            await client.query("DELETE FROM public.make_products WHERE category_id IN (SELECT id FROM public.make_product_categories WHERE name = 'Executive Desk') OR product_code = 'TEST-EXEC-01'");
             await client.query("DELETE FROM public.make_product_categories WHERE name = 'Executive Desk'");
 
             // Pre-condition: Check if Executive Desk exists
@@ -502,6 +518,19 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
             for (const [id, pid, sid] of sizeLinks) {
                 await client.query('INSERT INTO public.make_product_size_links (id, product_id, size_id) VALUES ($1, $2, $3)', [id, pid, sid]);
             }
+
+            // Advance link/spec serial sequences past seeded explicit IDs so subsequent auto-increment inserts never collide on PK.
+            for (const seqTable of [
+                'make_product_category_links',
+                'make_product_size_links',
+                'make_product_specifications',
+                'make_product_specification_links'
+            ]) {
+                await client.query(
+                    `SELECT setval(pg_get_serial_sequence('public.' || $1, 'id'), COALESCE((SELECT MAX(id) FROM public.${seqTable}), 1), (SELECT COUNT(*) > 0 FROM public.${seqTable}))`,
+                    [seqTable]
+                );
+            }
         }
 
         try {
@@ -630,8 +659,8 @@ describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Sui
 
         } finally {
             // Clean up staging database to pristine state
-            await client.query('TRUNCATE TABLE public.make_product_specification_links, public.make_product_size_links, public.make_product_category_links, public.make_product_specifications, public.make_products, public.make_product_sizes, public.make_product_categories CASCADE').catch(() => {});
+            await client.query('TRUNCATE TABLE public.make_product_specification_links, public.make_product_size_links, public.make_product_category_links, public.make_product_specifications, public.make_products, public.make_product_sizes, public.make_product_categories CASCADE').catch(() => { });
             await client.end();
         }
-    });
+    }, 30000);
 });

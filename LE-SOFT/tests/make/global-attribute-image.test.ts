@@ -40,17 +40,22 @@ const h = vi.hoisted(() => {
     return { state, makeBuilder };
 });
 
-vi.mock('electron', () => ({
-    app: { getPath: vi.fn(() => process.cwd() + '/__no_such_userdata__'), isPackaged: false },
-    dialog: { showOpenDialog: vi.fn() },
-    shell: {},
-    BrowserWindow: { getFocusedWindow: vi.fn(() => null) },
-    ipcMain: {
-        handle: vi.fn((channel: string, fn: Function) => { h.state.handlers[channel] = fn; }),
-        on: vi.fn(),
-        removeHandler: vi.fn()
-    }
-}));
+vi.mock('electron', () => {
+    const os = require('node:os');
+    const path = require('node:path');
+    const missingUserData = path.join(os.tmpdir(), `lesoft-no-such-userdata-${process.pid}`);
+    return {
+        app: { getPath: vi.fn(() => missingUserData), isPackaged: false },
+        dialog: { showOpenDialog: vi.fn() },
+        shell: {},
+        BrowserWindow: { getFocusedWindow: vi.fn(() => null) },
+        ipcMain: {
+            handle: vi.fn((channel: string, fn: Function) => { h.state.handlers[channel] = fn; }),
+            on: vi.fn(),
+            removeHandler: vi.fn()
+        }
+    };
+});
 
 vi.mock('../../electron/supabase', () => ({
     supabase: {
@@ -72,7 +77,8 @@ vi.mock('../../electron/supabase', () => ({
         }))
     },
     failoverEngine: {},
-    getCfAccessHeaders: vi.fn(() => ({}))
+    getCfAccessHeaders: vi.fn(() => ({})),
+    getNasStorageAuthHeaders: vi.fn(() => ({})),
 }));
 
 import { SessionManager, UserSession } from '../../electron/session-manager';
@@ -126,7 +132,7 @@ describe('Global Attribute image save path (make-save-global-attribute)', () => 
         expect(write.body.product_id).toBeNull();
     });
 
-    it('B. spec WITH image sends image_url when the column exists and persists it', async () => {
+    it('B. spec WITH image sends image_url when the column exists and persists without desktop service_role', async () => {
         const res = await save({}, { type: 'spec', spec_name: 'Teak Frame', image_url: IMG });
         expect(res.success).toBe(true);
         expect(res.imageSkipped).toBeUndefined();
@@ -134,7 +140,7 @@ describe('Global Attribute image save path (make-save-global-attribute)', () => 
         expect(specWrites).toHaveLength(1);
         expect(specWrites[0].body.image_url).toBe(IMG);
         expect(res.attribute.image_url).toBe(IMG);
-        expect(h.state.cloudCalls[0].table).toBe('make_product_specifications');
+        expect(h.state.cloudCalls).toHaveLength(0);
     });
 
     it('B2. spec WITH image on a database lacking migration 066 (PGRST204) fails with clear actionable error and leaves record in known state', async () => {
@@ -236,12 +242,12 @@ describe('Global Attribute image save path (make-save-global-attribute)', () => 
         expect(h.state.cloudCalls).toHaveLength(0);
     });
 
-    it('F2. cloud mirror receives exactly the row that NAS returned (including image_url when migration 066 is active)', async () => {
+    it('F2. NAS primary returns full attribute with image_url while desktop cloud service_role upsert stays disabled', async () => {
         h.state.responder = (_t, _op, body) => ({ data: { id: 9, ...body }, error: null });
         const res = await save({}, { type: 'spec', spec_name: 'Teak Frame', image_url: IMG });
         expect(res.success).toBe(true);
-        expect(h.state.cloudCalls).toHaveLength(1);
-        expect(h.state.cloudCalls[0].row.image_url).toBe(IMG);
+        expect(res.attribute.image_url).toBe(IMG);
+        expect(h.state.cloudCalls).toHaveLength(0);
     });
 });
 
@@ -290,11 +296,11 @@ describe('MakeCadService.uploadValidatedBuffer — Node crypto resolution', () =
         expect(mathSpy).not.toHaveBeenCalled();
     });
 
-    it('NAS storage failure falls back to cloud storage bucket', async () => {
+    it('NAS storage failure fails closed cleanly without falling back to decommissioned cloud storage', async () => {
         vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('NAS storage unreachable')));
         vi.spyOn(console, 'warn').mockImplementation(() => { });
         const res = await MakeCadService.uploadValidatedBuffer(png, 'b.png', 'image/png', 'make-catalog');
-        expect(res.success).toBe(true);
-        expect(res.publicUrl).toMatch(/^public\/make-catalog\/\d+_[0-9a-f]{8}_b\.png$/);
+        expect(res.success).toBe(false);
+        expect(res.error).toContain('TrueNAS Storage upload failed');
     });
 });

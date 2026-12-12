@@ -143,6 +143,7 @@ describe.runIf(isRealSqlite)('DurableUploadService Real SQLite Association Recov
         let quotaPruned = false;
 
         const quotaMgr = SupabaseQuotaManager.getInstance();
+        vi.spyOn(quotaMgr, 'hasAuthorizedReconciliationSession').mockResolvedValue(true);
         vi.spyOn(quotaMgr, 'pruneConfirmedStorage').mockImplementation(async () => {
             quotaPruned = true;
             return true;

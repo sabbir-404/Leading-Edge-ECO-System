@@ -195,13 +195,24 @@ vi.mock('better-sqlite3', async () => {
             const r = rows.find(x => x.id === id);
             if (r) { r.status = 'dead_letter'; r.last_error = err; }
           } else if (lower.includes('retry_count = ?')) {
-            const id = args[3];
+            const id = args[args.length - 1];
             const r = rows.find(x => x.id === id);
             if (r) {
-              r.retry_count = args[0];
-              r.updated_at = args[1];
-              r.next_attempt_at = args[2];
+              if (lower.includes('last_error = ?')) {
+                r.retry_count = args[0];
+                r.last_error = args[1];
+                r.updated_at = args[2];
+                r.next_attempt_at = args[3];
+              } else {
+                r.retry_count = args[0];
+                r.updated_at = args[1];
+                r.next_attempt_at = args[2];
+              }
             }
+          } else if (lower.includes('last_error = ?') && !lower.includes('status =')) {
+            const id = args[1];
+            const r = rows.find(x => x.id === id);
+            if (r) { r.last_error = args[0]; }
           } else if (lower.includes('status = ?')) {
             const status = args[0];
             const err = args[1] !== undefined ? args[1] : null;
@@ -252,17 +263,19 @@ vi.mock('better-sqlite3', async () => {
               r.last_error = args[1] || null;
             } else if (lower.includes("status = 'buffered_supabase'")) {
               r.status = 'buffered_supabase';
+              let argIdx = 0;
               if (lower.includes('remote_url_supabase = ?')) {
-                r.remote_url_supabase = args[0];
+                r.remote_url_supabase = args[argIdx++];
               }
               if (lower.includes('last_error = null')) {
                 r.last_error = null;
-                if (args[1] !== undefined) r.updated_at = args[1];
               } else if (lower.includes('last_error = ?')) {
-                r.last_error = args[1] || null;
-                if (args[2] !== undefined) r.updated_at = args[2];
+                r.last_error = args[argIdx++] ?? null;
               } else {
                 r.last_error = null;
+              }
+              if (lower.includes('updated_at = ?') && args[argIdx] !== undefined) {
+                r.updated_at = args[argIdx++];
               }
             } else if (lower.includes('remote_url_nas = ?')) {
               r.remote_url_nas = args[0];

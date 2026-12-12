@@ -13,6 +13,11 @@ import {
   isApprovedCloudflareTunnelUrl,
   downloadPdfFromNas
 } from '../../electron/ipc/handlers/make';
+import {
+  isApprovedCloudflareDbTunnelUrl,
+  isApprovedCloudflareHostUrl,
+  filterCfAccessHeadersForUrl,
+} from '../../electron/utils/cloudflareTunnel';
 
 describe('PDF Download Security & Candidate Resolution — Issue 1 Fixes', () => {
   let tempTestDir: string;
@@ -286,6 +291,30 @@ describe('PDF Download Security & Candidate Resolution — Issue 1 Fixes', () =>
       // Rejects HTTP URLs
       expect(isApprovedCloudflareTunnelUrl('http://storage.lenas.me/doc.pdf')).toBe(false);
       expect(isApprovedCloudflareTunnelUrl('http://storage.lenas.me:80/doc.pdf')).toBe(false);
+
+      // Rejects userinfo confusion, IPs, whitespace, and cross-service hostnames
+      expect(isApprovedCloudflareTunnelUrl('https://storage.lenas.me@evil.com/doc.pdf')).toBe(false);
+      expect(isApprovedCloudflareTunnelUrl('https://user:pass@storage.lenas.me/doc.pdf')).toBe(false);
+      expect(isApprovedCloudflareTunnelUrl('https://100.88.85.6/files/doc.pdf')).toBe(false);
+      expect(isApprovedCloudflareTunnelUrl('https://[::1]/files/doc.pdf')).toBe(false);
+      expect(isApprovedCloudflareTunnelUrl('https://db.lenas.me/files/doc.pdf')).toBe(false);
+      expect(isApprovedCloudflareTunnelUrl(' https://storage.lenas.me/doc.pdf')).toBe(false);
+
+      // DB tunnel helper allows only exact db.lenas.me HTTPS without userinfo
+      expect(isApprovedCloudflareDbTunnelUrl('https://db.lenas.me/make_orders')).toBe(true);
+      expect(isApprovedCloudflareDbTunnelUrl('https://db.lenas.me:443/make_orders')).toBe(true);
+      expect(isApprovedCloudflareDbTunnelUrl('https://storage.lenas.me/make_orders')).toBe(false);
+      expect(isApprovedCloudflareDbTunnelUrl('https://db.lenas.me@evil.com/make_orders')).toBe(false);
+      expect(isApprovedCloudflareDbTunnelUrl('http://db.lenas.me/make_orders')).toBe(false);
+
+      // Header scoping helper drops credentials on non-approved destinations
+      const sampleCf = { 'CF-Access-Client-Id': 'cid', 'CF-Access-Client-Secret': 'csec' };
+      expect(filterCfAccessHeadersForUrl('https://storage.lenas.me/files/a.pdf', sampleCf, 'storage')).toEqual(sampleCf);
+      expect(filterCfAccessHeadersForUrl('https://storage.lenas.me@evil.com/a.pdf', sampleCf, 'storage')).toEqual({});
+      expect(filterCfAccessHeadersForUrl('https://storage.lenas.me.evil.com/a.pdf', sampleCf, 'storage')).toEqual({});
+      expect(filterCfAccessHeadersForUrl('http://100.88.85.6:8081/a.pdf', sampleCf, 'storage')).toEqual({});
+      expect(isApprovedCloudflareHostUrl('https://db.lenas.me/rest')).toBe(true);
+      expect(isApprovedCloudflareHostUrl('https://evil.lenas.me/rest')).toBe(false);
     });
 
     it('blocks production Cloudflare tunnel downloads in the isolated test environment', async () => {

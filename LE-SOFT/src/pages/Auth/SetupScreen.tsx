@@ -1,13 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Database, Key, CheckCircle, XCircle, ShieldCheck } from 'lucide-react';
+import { Key, CheckCircle, XCircle, ShieldCheck } from 'lucide-react';
 import logoBlack from '../../assets/logo-black.png';
 import './Login.css';
 
 const SetupScreen: React.FC = () => {
     const navigate = useNavigate();
-    const [serviceKey, setServiceKey] = useState('');
     const [licenseKey, setLicenseKey] = useState('');
     
     const [validating, setValidating] = useState(false);
@@ -46,17 +45,6 @@ const SetupScreen: React.FC = () => {
             const licRes = await window.electron.activateLicense(licenseKey.replace(/\s+/g, ''));
             if (!licRes?.success) {
                 throw new Error(licRes?.error || 'Invalid License Key or activation failed');
-            }
-
-            // Step 2: If service key provided, save it separately
-            if (serviceKey.trim()) {
-                // @ts-ignore
-                const dbRes = await window.electron.saveSupabaseConfig({
-                    serviceRoleKey: serviceKey.trim()
-                });
-                if (!dbRes?.success) {
-                    throw new Error('Failed to save Service Role Key');
-                }
             }
 
             // Success
@@ -121,21 +109,6 @@ const SetupScreen: React.FC = () => {
                             />
                         </div>
                     </div>
-
-                    <div className="input-group">
-                        <label>Service Role Key <span style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>(optional — required for admin features)</span></label>
-                        <div className="input-field">
-                            <Database size={18} />
-                            <input 
-                                type="password" 
-                                placeholder="Service Role Key (eyJh...)" 
-                                value={serviceKey}
-                                onChange={(e) => setServiceKey(e.target.value)}
-                            />
-                        </div>
-                    </div>
-
-
 
                     {deviceId && (
                         <div style={{ marginTop: '1rem', padding: '0.75rem', background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', fontSize: '0.85rem', textAlign: 'center' }}>

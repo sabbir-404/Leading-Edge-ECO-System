@@ -73,6 +73,14 @@ describe('Migration 071 Real PostgreSQL Tombstone Authorization & Security Suite
                 updated_at TIMESTAMPTZ DEFAULT NOW()
             );
 
+            ALTER TABLE public.make_orders
+                ADD COLUMN IF NOT EXISTS order_number TEXT NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS furniture_name TEXT DEFAULT '',
+                ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Placed',
+                ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW(),
+                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
             CREATE TABLE IF NOT EXISTS public.make_order_updates (
                 id BIGSERIAL PRIMARY KEY,
                 order_id BIGINT REFERENCES public.make_orders(id) ON DELETE CASCADE,

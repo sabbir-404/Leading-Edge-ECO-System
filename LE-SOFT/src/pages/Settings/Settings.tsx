@@ -124,8 +124,7 @@ const Settings: React.FC = () => {
         return `${key.substring(0, 4)}-****-****-${key.substring(key.length - 4)}`;
     };
 
-    // ── Admin unlock ──────────────────────────────────────────────────────────
-    const [adminKey, setAdminKey] = useState('');
+    // ── Database status & admin unlock ────────────────────────────────────────
     const [dbConnected, setDbConnected] = useState<boolean | null>(null);
     const [websiteStatus, setWebsiteStatus] = useState<any>(null);
     const [websiteStatusLoading, setWebsiteStatusLoading] = useState(false);
@@ -141,7 +140,6 @@ const Settings: React.FC = () => {
     const [adminUnlocked, setAdminUnlocked] = useState(false);
     const [unlockPassword, setUnlockPassword] = useState('');
     const [unlockError, setUnlockError] = useState('');
-    const [adminKeyMsg, setAdminKeyMsg] = useState('');
 
     // ── Device Versions (Superadmin) ──────────────────────────────────────────
     const [deviceSessions, setDeviceSessions] = useState<any[]>([]);
@@ -340,15 +338,6 @@ const Settings: React.FC = () => {
         } catch { setUnlockError('Error verifying password'); }
     };
 
-    const handleSaveAdminKey = async () => {
-        try {
-            const result = await window.electron.saveSupabaseConfig?.({ serviceRoleKey: adminKey.trim() });
-            if (result?.success) { setAdminKey(''); setAdminKeyMsg('Saved securely. Restart App to Apply.'); }
-            else setAdminKeyMsg(result?.error || 'Failed to save');
-        } catch { setAdminKeyMsg('Failed to save admin key'); }
-        setTimeout(() => setAdminKeyMsg(''), 4000);
-    };
-
     const handleProfileSave = async () => {
         const nextName = profileName.trim();
         if (!nextName || nextName.length > 120) {
@@ -386,6 +375,7 @@ const Settings: React.FC = () => {
     const [nasTunnelStorageUrl, setNasTunnelStorageUrl] = useState('https://storage.lenas.me');
     const [nasJwtToken, setNasJwtToken] = useState('');
     const [hasNasJwtToken, setHasNasJwtToken] = useState(false);
+    const [nasJwtDiag, setNasJwtDiag] = useState<{ status: string; role: string | null; expiresAtIso: string | null; detail: string } | null>(null);
     const [cfClientId, setCfClientId] = useState('');
     const [cfClientSecret, setCfClientSecret] = useState('');
     const [showCfSecret, setShowCfSecret] = useState(false);
@@ -411,6 +401,7 @@ const Settings: React.FC = () => {
                     setNasTunnelDbUrl(cfg.nasTunnelUrl || 'https://db.lenas.me');
                     setNasTunnelStorageUrl(cfg.nasTunnelStorageUrl || 'https://storage.lenas.me');
                     setHasNasJwtToken(cfg.hasNasJwtToken === true);
+                    setNasJwtDiag(cfg.nasJwtDiagnostics || null);
                     setCfClientId(cfg.cfAccessClientId || '');
                     // Show masked secret if one exists (don't reveal the actual value)
                     setCfClientSecret(cfg.cfAccessClientSecret ? '••••••••••••••••••••••••••••••••' : '');
@@ -460,6 +451,12 @@ const Settings: React.FC = () => {
                     setHasNasJwtToken(true);
                     setNasJwtToken('');
                 }
+                window.electron.getSupabaseConfig?.().then((updated: any) => {
+                    if (updated) {
+                        setHasNasJwtToken(updated.hasNasJwtToken === true);
+                        setNasJwtDiag(updated.nasJwtDiagnostics || null);
+                    }
+                }).catch(() => {});
                 showToast('NAS Server settings saved!', 'success');
                 setNasConfigMsg('Saved! Connectivity check will run automatically.');
                 setTimeout(() => { checkNasConnectionState(); }, 1000);
@@ -1133,34 +1130,12 @@ const Settings: React.FC = () => {
                                             <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Supabase connection health</p>
                                         </div>
                                     </div>
-                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem', marginBottom: '1.5rem' }}>
-                                        {/* Supabase Status Card */}
-                                        <div style={{ padding: '1.25rem', borderRadius: '12px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                                <Database size={16} color="#3b82f6" />
-                                                <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>Supabase Cloud</span>
-                                            </div>
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                                                <div style={{ width: '12px', height: '12px', borderRadius: '50%',
-                                                    background: dbConnected === null ? '#f59e0b' : dbConnected ? '#10b981' : '#ef4444',
-                                                    boxShadow: `0 0 6px ${dbConnected === null ? '#f59e0b' : dbConnected ? '#10b981' : '#ef4444'}`,
-                                                }} />
-                                                <div>
-                                                    <p style={{ margin: 0, fontWeight: 600, fontSize: '0.85rem' }}>
-                                                        {dbConnected === null ? 'Checking…' : dbConnected ? 'Connected' : 'Disconnected'}
-                                                    </p>
-                                                    <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                                                        {dbConnected ? 'Cloud replication target active' : 'Unavailable'}
-                                                    </p>
-                                                </div>
-                                            </div>
-                                        </div>
-
-                                        {/* NAS Status Card */}
+                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1.25rem', marginBottom: '1.5rem' }}>
+                                        {/* TrueNAS Primary Database & Storage Card */}
                                         <div style={{ padding: '1.25rem', borderRadius: '12px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                                                 <Server size={16} color="#8b5cf6" />
-                                                <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>Dedicated Server</span>
+                                                <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>TrueNAS Primary PostgreSQL &amp; Storage</span>
                                             </div>
                                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                                                 <div style={{ width: '12px', height: '12px', borderRadius: '50%',
@@ -1169,10 +1144,10 @@ const Settings: React.FC = () => {
                                                 }} />
                                                 <div>
                                                     <p style={{ margin: 0, fontWeight: 600, fontSize: '0.85rem' }}>
-                                                        {!nasConnectionState.isNasOnline ? 'Offline' : nasConnectionState.nasAuthorizationError ? 'Online · access rejected' : 'Connected'}
+                                                        {!nasConnectionState.isNasOnline ? 'Offline (Local SQLite Outbox Active)' : nasConnectionState.nasAuthorizationError ? 'Online · access rejected' : 'Connected'}
                                                     </p>
                                                     <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                                                        {!nasConnectionState.isNasOnline ? 'Dedicated server is unreachable' : nasConnectionState.nasAuthorizationError ? 'NAS is reachable; database access was rejected. Using cloud fallback.' : 'Primary server online & operational'}
+                                                        {!nasConnectionState.isNasOnline ? 'TrueNAS primary server is unreachable; writes queue safely in local SQLite until reconnected.' : nasConnectionState.nasAuthorizationError ? 'NAS is reachable; PostgREST database token was rejected.' : 'Primary PostgreSQL server online & operational'}
                                                     </p>
                                                 </div>
                                             </div>
@@ -1187,11 +1162,11 @@ const Settings: React.FC = () => {
                                             <span style={{ color: 'var(--text-secondary)' }}>
                                                 {nasConnectionState.isNasOnline ? (
                                                     <>
-                                                        <strong>Dedicated Primary Database</strong> (Operating at maximum performance). {nasConnectionState.supabaseAdminConfigured ? 'Redundant cloud sync enabled.' : 'Cloud mirror is waiting for the encrypted Supabase server key in Settings.'}
+                                                        <strong>TrueNAS Primary PostgreSQL</strong> (Direct &amp; Tunnel PostgREST authoritative storage; Supabase Cloud runtime dependency removed).
                                                     </>
                                                 ) : (
                                                     <>
-                                                        <strong>Cloud Database</strong> (Operating in WAN fallback mode). {nasConnectionState.supabaseAdminConfigured ? '' : 'Cloud data access requires the encrypted Supabase server key in Settings.'}
+                                                        <strong>Offline Durable Outbox</strong> (Local SQLite staging active; syncs automatically to TrueNAS on reconnect).
                                                     </>
                                                 )}
                                             </span>
@@ -1205,16 +1180,10 @@ const Settings: React.FC = () => {
                                     </div>
 
                                     {adminUnlocked && (
-                                        <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} style={{ marginTop: '1.5rem' }}>
-                                            <span style={{ ...label, color: '#f43f5e' }}>Service Role Key (Admin)</span>
-                                            <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
-                                                Required for RLS-protected cloud fallback and database mirroring. The key is encrypted by Windows secure storage and never returned to the renderer.
-                                            </p>
-                                            <div style={{ display: 'flex', gap: '0.75rem' }}>
-                                                <input type="password" value={adminKey} onChange={e => setAdminKey(e.target.value)} placeholder="Supabase server key" style={input} />
-                                                <button onClick={handleSaveAdminKey} style={{ ...btn('#f43f5e'), whiteSpace: 'nowrap' }}>Save Key</button>
+                                        <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} style={{ marginTop: '1.25rem' }}>
+                                            <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.22)', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                                                Administrative operations use scoped TrueNAS server RPCs with your signed-in operator session. Supabase Cloud runtime dependencies are completely decommissioned.
                                             </div>
-                                            {adminKeyMsg && <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: adminKeyMsg.includes('Failed') ? '#ef4444' : '#22c55e', fontWeight: 600 }}>{adminKeyMsg}</p>}
                                         </motion.div>
                                     )}
                                 </div>
@@ -1261,7 +1230,14 @@ const Settings: React.FC = () => {
                                             <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: hasNasJwtToken ? 'rgba(34,197,94,0.06)' : 'rgba(251,146,60,0.06)', border: `1px solid ${hasNasJwtToken ? 'rgba(34,197,94,0.2)' : 'rgba(251,146,60,0.25)'}` }}>
                                                 <p style={{ margin: '0 0 0.6rem', fontSize: '0.78rem', fontWeight: 700, color: hasNasJwtToken ? '#22c55e' : '#f97316', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                                                     NAS database authorization — {hasNasJwtToken ? 'credential configured' : 'credential required'}
+                                                    {nasJwtDiag && nasJwtDiag.status !== 'valid' ? ` (${nasJwtDiag.status})` : ''}
                                                 </p>
+                                                {nasJwtDiag && (
+                                                    <p style={{ margin: '0 0 0.5rem', fontSize: '0.74rem', color: nasJwtDiag.status === 'valid' ? '#22c55e' : '#f97316' }}>
+                                                        {nasJwtDiag.detail}
+                                                        {nasJwtDiag.expiresAtIso ? ` (Expires: ${nasJwtDiag.expiresAtIso})` : ''}
+                                                    </p>
+                                                )}
                                                 <p style={{ margin: '0 0 0.65rem', fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
                                                     PostgREST needs a NAS-issued JWT with the application database role. The TrueNAS login password, Supabase anon key, and service-role key are not valid here. The JWT is encrypted with Windows secure storage and never returned to the renderer. Leave this field blank to keep the saved token.
                                                 </p>

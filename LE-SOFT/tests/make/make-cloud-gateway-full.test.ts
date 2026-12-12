@@ -120,8 +120,8 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
             expect(fetcher).not.toHaveBeenCalled();
         });
 
-        it('forwards bearer token in Authorization header for valid sessions', async () => {
-            const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 42 }] }), { status: 200 }));
+        it('rejects valid-session queries fail-closed with SUPABASE_GATEWAY_DECOMMISSIONED without hitting network', async () => {
+            const fetcher = vi.fn();
             const client = new MakeCloudGatewayClient(
                 'https://test-project.supabase.co',
                 'anon-key-123',
@@ -130,19 +130,13 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
             );
 
             const result = await client.from('make_orders').select('id').eq('id', 42).single();
-            expect(result.error).toBeNull();
-            expect(result.data).toEqual([{ id: 42 }]);
-
-            const [url, init] = fetcher.mock.calls[0] as [string, RequestInit];
-            expect(url).toContain('/functions/v1/make-data-gateway');
-            expect(new Headers(init.headers).get('Authorization')).toBe('Bearer valid-jwt-token-xyz');
-            expect(new Headers(init.headers).get('apikey')).toBe('anon-key-123');
+            expect(result.error?.code).toBe('SUPABASE_DECOMMISSIONED');
+            expect(result.status).toBe(503);
+            expect(fetcher).not.toHaveBeenCalled();
         });
 
-        it('handles gateway 401 response for expired or invalid tokens', async () => {
-            const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-                error: { code: 'INVALID_SESSION', message: 'The staff session is invalid or expired.' }
-            }), { status: 401, statusText: 'Unauthorized' }));
+        it('fails closed even when token is expired or invalid without contacting Supabase gateway', async () => {
+            const fetcher = vi.fn();
 
             const client = new MakeCloudGatewayClient(
                 'https://test-project.supabase.co',
@@ -152,8 +146,9 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
             );
 
             const result = await client.from('make_orders').select('id');
-            expect(result.error.code).toBe('INVALID_SESSION');
-            expect(result.status).toBe(401);
+            expect(result.error?.code).toBe('SUPABASE_DECOMMISSIONED');
+            expect(result.status).toBe(503);
+            expect(fetcher).not.toHaveBeenCalled();
         });
 
         it('identifies inactive or terminated staff profiles', () => {
@@ -398,104 +393,10 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
         });
     });
 
-    // ─── 6. RETRY IDEMPOTENCY & TIMEOUT HANDLING ───────────────────────────
+    // ─── 6. DECOMMISSIONED CLOUD GATEWAY FAIL-CLOSED VERIFICATION ──────────────
     describe('6. Retry Idempotency & Ambiguous Timeout Handling', () => {
-        it('gracefully handles network abort/timeout as ETIMEDOUT without crashing client', async () => {
-            const timeoutError = new Error('The operation was aborted due to timeout');
-            timeoutError.name = 'TimeoutError';
-            const fetcher = vi.fn().mockRejectedValue(timeoutError);
-
-            const client = new MakeCloudGatewayClient(
-                'https://test.supabase.co',
-                'anon-key',
-                async () => 'valid-jwt',
-                fetcher as any
-            );
-
-            const result = await client.from('make_orders').select('id').eq('id', 1).single();
-            expect(result.data).toBeNull();
-            expect(result.error).toBeDefined();
-            expect(result.error.code).toBe('ETIMEDOUT');
-            expect(result.status).toBe(0);
-        });
-
-        it('handles non-JSON error responses with HTTP status code fallback', async () => {
-            const fetcher = vi.fn().mockResolvedValue(new Response('<html>502 Bad Gateway</html>', {
-                status: 502,
-                statusText: 'Bad Gateway',
-                headers: { 'Content-Type': 'text/html' }
-            }));
-
-            const client = new MakeCloudGatewayClient(
-                'https://test.supabase.co',
-                'anon-key',
-                async () => 'valid-jwt',
-                fetcher as any
-            );
-
-            const result = await client.from('make_orders').select('id');
-            expect(result.error).toBeDefined();
-            expect(result.error.code).toBe('HTTP_502');
-            expect(result.status).toBe(502);
-        });
-
-        it('translates 409 GATEWAY_FENCED conflict responses from server', async () => {
-            const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-                error: {
-                    code: 'GATEWAY_FENCED',
-                    message: 'FENCED_WRITE_ERROR: TrueNAS is authoritative primary. Cloud gateway mutations are fenced to prevent split-brain.'
-                }
-            }), {
-                status: 409,
-                statusText: 'Conflict',
-                headers: { 'Content-Type': 'application/json' }
-            }));
-
-            const client = new MakeCloudGatewayClient(
-                'https://test.supabase.co',
-                'anon-key',
-                async () => 'valid-jwt',
-                fetcher as any
-            );
-
-            const result = await client.from('make_orders').insert({ customer_name: 'Test' });
-            expect(result.error).toBeDefined();
-            expect(result.error.code).toBe('GATEWAY_FENCED');
-            expect(result.status).toBe(409);
-        });
-
-        it('translates 409 LEASE_EXPIRED conflict responses from server', async () => {
-            const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
-                error: {
-                    code: 'LEASE_EXPIRED',
-                    message: 'FENCED_WRITE_ERROR: Supabase failover lease expired. Cloud gateway mutations are fenced.'
-                }
-            }), {
-                status: 409,
-                statusText: 'Conflict',
-                headers: { 'Content-Type': 'application/json' }
-            }));
-
-            const client = new MakeCloudGatewayClient(
-                'https://test.supabase.co',
-                'anon-key',
-                async () => 'valid-jwt',
-                fetcher as any
-            );
-
-            const result = await client.from('make_orders').update({ customer_name: 'Test' }).eq('id', 1);
-            expect(result.error).toBeDefined();
-            expect(result.error.code).toBe('LEASE_EXPIRED');
-            expect(result.status).toBe(409);
-        });
-
-        it('forwards mandatory x-failover-epoch header in client mutation request', async () => {
-            let capturedHeaders: Record<string, string> = {};
-            const fetcher = vi.fn().mockImplementation(async (url, init) => {
-                capturedHeaders = init.headers;
-                return new Response(JSON.stringify({ data: [{ id: 1 }] }), { status: 200 });
-            });
-
+        it('returns SUPABASE_GATEWAY_DECOMMISSIONED synchronously without throwing on reads or mutations', async () => {
+            const fetcher = vi.fn();
             const client = new MakeCloudGatewayClient(
                 'https://test.supabase.co',
                 'anon-key',
@@ -504,8 +405,16 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
                 () => 42
             );
 
-            await client.from('make_orders').insert({ customer_name: 'Test' });
-            expect(capturedHeaders['x-failover-epoch']).toBe('42');
+            const readRes = await client.from('make_orders').select('id').eq('id', 1).single();
+            expect(readRes.data).toBeNull();
+            expect(readRes.error?.code).toBe('SUPABASE_DECOMMISSIONED');
+            expect(readRes.status).toBe(503);
+
+            const writeRes = await client.from('make_orders').insert({ customer_name: 'Test' });
+            expect(writeRes.data).toBeNull();
+            expect(writeRes.error?.code).toBe('SUPABASE_DECOMMISSIONED');
+            expect(writeRes.status).toBe(503);
+            expect(fetcher).not.toHaveBeenCalled();
         });
     });
 

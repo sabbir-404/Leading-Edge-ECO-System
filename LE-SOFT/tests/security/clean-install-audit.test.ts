@@ -135,7 +135,7 @@ describe('Fresh Customer Installation & Credential Bootstrap Audit (Option B)', 
 
         expect(hasSupabaseConfig()).toBe(false);
         const config = loadConfig();
-        expect(config.url).toBe('http://127.0.0.1:54321');
+        expect(config.url).toBe('');
         expect(config.anonKey).toBe('');
 
         expect(decryptEmbeddedCredentials()).toBe(false);
@@ -173,8 +173,8 @@ describe('Fresh Customer Installation & Credential Bootstrap Audit (Option B)', 
         reinitSupabaseClients();
 
         const clients = getDbClients();
-        expect(clients.supabase).toBeDefined();
-        expect(clients.supabase?.supabaseUrl).toBe('http://127.0.0.1:54321');
+        expect(clients.supabase).toBeNull();
+        expect(clients.nas).toBeDefined();
     });
 
     it('4. Existing encrypted configuration → still loads and is not overwritten', () => {
@@ -190,42 +190,47 @@ describe('Fresh Customer Installation & Credential Bootstrap Audit (Option B)', 
 
         // A non-production process must ignore remote endpoints copied into its profile.
         const loaded = loadConfig();
-        expect(loaded.url).toBe('http://127.0.0.1:54321');
+        expect(loaded.url).toBe('');
         expect(loaded.anonKey).toBe('');
         expect(loaded.nasUrl).toBe('http://127.0.0.1:3001');
 
         expect(bootstrapPublicClientConfig()).toBe(false);
         const reloaded = loadConfig();
-        expect(reloaded.url).toBe('http://127.0.0.1:54321');
+        expect(reloaded.url).toBe('');
         expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).toEqual(customConfig);
     });
 
-    it('5. Privileged credentials remain safeStorage-protected', () => {
+    it('5. Privileged credentials remain safeStorage-protected and serviceRoleKey is prohibited on desktop', () => {
         mockSafeStorage.setAvailable(true);
 
         const dummyServiceKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy-service-key-for-test';
         const dummyCfSecret = '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef';
 
-        saveSupabaseConfig({
+        // Desktop clients must fail closed when attempting to store a Supabase service_role key
+        expect(() => saveSupabaseConfig({
             url: 'http://127.0.0.1:54321',
             anonKey: 'local-test-anon-key',
             serviceRoleKey: dummyServiceKey,
+        })).toThrow(/prohibited/i);
+
+        saveSupabaseConfig({
+            url: 'http://127.0.0.1:54321',
+            anonKey: 'local-test-anon-key',
             cfAccessClientSecret: dummyCfSecret
         });
 
         const configPath = path.join(tempUserData, 'supabase-config.json');
         const rawOnDisk = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
 
-        expect(rawOnDisk.serviceRoleKey).toMatch(/^enc:v1:safeStorage:/);
+        expect(rawOnDisk.serviceRoleKey).toBeUndefined();
         expect(rawOnDisk.cfAccessClientSecret).toMatch(/^enc:v1:safeStorage:/);
-        expect(rawOnDisk.serviceRoleKey).not.toBe(dummyServiceKey);
         expect(rawOnDisk.cfAccessClientSecret).not.toBe(dummyCfSecret);
 
-        // Test security policy: fallback encrypted privileged secret is rejected
+        // Even if a legacy config file contains an old serviceRoleKey blob on disk, desktop loadConfig must ignore it
         rawOnDisk.serviceRoleKey = 'enc:v1:fallback:insecure_fallback_token';
         fs.writeFileSync(configPath, JSON.stringify(rawOnDisk, null, 2), 'utf-8');
-        const configWithInsecureKey = loadConfig();
-        expect(configWithInsecureKey.serviceRoleKey).toBe('');
+        const configWithLegacyKey = loadConfig();
+        expect(configWithLegacyKey.serviceRoleKey).toBeUndefined();
     });
 
     it('6. Customer build contains no LE_GENERATION_SECRET', () => {

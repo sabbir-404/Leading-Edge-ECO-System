@@ -30,8 +30,9 @@
  *     - Order duplication mapping integrity
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import crypto from 'crypto';
+import os from 'os';
 import path from 'path';
 import fs from 'fs';
 
@@ -122,17 +123,24 @@ const h = vi.hoisted(() => {
     return { state, makeBuilder, getStorageBucket };
 });
 
-vi.mock('electron', () => ({
-    app: { getPath: vi.fn(() => path.join(process.cwd(), 'tmp_make_test_userdata')), isPackaged: false },
-    dialog: { showOpenDialog: vi.fn() },
-    shell: {},
-    BrowserWindow: { getFocusedWindow: vi.fn(() => null) },
-    ipcMain: {
-        handle: vi.fn((channel: string, fn: Function) => { h.state.handlers[channel] = fn; }),
-        on: vi.fn(),
-        removeHandler: vi.fn()
-    }
-}));
+vi.mock('electron', () => {
+    const osMod = require('node:os');
+    const pathMod = require('node:path');
+    const fsMod = require('node:fs');
+    const tempDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'lesoft-make-stability-'));
+    (globalThis as any).__lesoftMakeTestTempDir = tempDir;
+    return {
+        app: { getPath: vi.fn(() => tempDir), isPackaged: false },
+        dialog: { showOpenDialog: vi.fn() },
+        shell: {},
+        BrowserWindow: { getFocusedWindow: vi.fn(() => null) },
+        ipcMain: {
+            handle: vi.fn((channel: string, fn: Function) => { h.state.handlers[channel] = fn; }),
+            on: vi.fn(),
+            removeHandler: vi.fn()
+        }
+    };
+});
 
 vi.mock('../../electron/supabase', () => ({
     supabase: {
@@ -229,6 +237,13 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
     afterEach(() => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
+    });
+
+    afterAll(() => {
+        const tempDir = (globalThis as any).__lesoftMakeTestTempDir;
+        if (tempDir && fs.existsSync(tempDir)) {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
     });
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -498,15 +513,14 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             expect(clean2.endsWith('.pdf')).toBe(true);
         });
 
-        it('safely uploads through MakeCadService with QuotaManager reservation and commitment', async () => {
+        it('safely uploads through MakeCadService via local staging when TrueNAS is offline without touching Supabase', async () => {
             const validPdfBuffer = Buffer.from('%PDF-1.7 technical drawing content');
             const fileName = 'test_drawing.pdf';
             const mimeType = 'application/pdf';
             const subfolder = 'make-order-files/101';
 
             const quotaMgr = SupabaseQuotaManager.getInstance();
-            const reserveSpy = vi.spyOn(quotaMgr, 'reserveStorageQuota').mockResolvedValue(true);
-            const releaseSpy = vi.spyOn(quotaMgr, 'releaseStorageQuota').mockResolvedValue(true);
+            const reserveSpy = vi.spyOn(quotaMgr, 'reserveStorageQuota');
 
             const uploadRes = await MakeCadService.uploadValidatedBuffer(
                 validPdfBuffer,
@@ -515,18 +529,23 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
                 subfolder
             );
 
-            expect(uploadRes.success).toBe(true);
-            expect(uploadRes.status).toBe('buffered_supabase');
+            expect(uploadRes.status).toBe('staged_local');
             expect(uploadRes.durableKey).toBeDefined();
             expect(uploadRes.isPendingUpload).toBe(true);
-            expect(reserveSpy).toHaveBeenCalled();
-            expect(releaseSpy).toHaveBeenCalledWith(expect.any(String), expect.any(Number), 'committed');
+            expect(reserveSpy).not.toHaveBeenCalled();
         });
 
-        it('enforces 600 MB / 1 GB Supabase quota ceiling on upload', async () => {
+        it('does not block TrueNAS uploads behind legacy Supabase quota checks', async () => {
             const quotaMgr = SupabaseQuotaManager.getInstance();
-            const acceptSpy = vi.spyOn(quotaMgr, 'canAcceptStorageUpload').mockReturnValue(false);
-            const reserveSpy = vi.spyOn(quotaMgr, 'reserveStorageQuota').mockResolvedValue(false);
+            expect(quotaMgr.canAcceptStorageUpload(500 * 1024 * 1024)).toBe(true);
+
+            const uploadService = DurableUploadService.getInstance();
+            const expectedSha = require('crypto').createHash('sha256').update(Buffer.from('%PDF-1.7')).digest('hex').toUpperCase();
+            vi.spyOn(uploadService as any, 'uploadToNasStorage').mockResolvedValue({
+                success: true,
+                url: 'https://storage.lenas.me/files/make-order-files/101/oversize.pdf',
+                sha256: expectedSha,
+            });
 
             const buffer = Buffer.from('%PDF-1.7');
             const uploadRes = await MakeCadService.uploadValidatedBuffer(
@@ -536,11 +555,8 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
                 'make-order-files/101'
             );
 
-            expect(uploadRes.success).toBe(false);
-            expect(uploadRes.error).toContain('Supabase Storage quota limit reached');
-
-            acceptSpy.mockRestore();
-            reserveSpy.mockRestore();
+            expect(uploadRes.success).toBe(true);
+            expect(uploadRes.status).toBe('synced_nas');
         });
 
         it('single-flight protection: concurrent dispatchUpload calls on the same upload ID execute once and share result', async () => {
@@ -590,18 +606,17 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             expect(uploadSpy).not.toHaveBeenCalled();
         });
 
-        it('truthful private bucket URLs: resolveAttachmentUrl creates authorized signed URLs and never exposes unauthenticated public URLs', async () => {
-            // Case A: Durable object key in private bucket 'make-order-files'
+        it('truthful private bucket URLs: resolveAttachmentUrl routes object keys through authenticated app-media://nas without touching Supabase', async () => {
+            // Case A: Durable object key in 'make-order-files' resolves via authenticated TrueNAS protocol
             const privateKey = 'make-order-files/101/part_blueprint.dwg';
             const resolvedA = await resolveAttachmentUrl(privateKey);
-            expect(resolvedA.url).toContain('/sign/make-order-files/');
-            expect(resolvedA.url).toContain('token=mock_signed');
+            expect(resolvedA.url).toBe('app-media://nas/make-order-files/101/part_blueprint.dwg');
 
-            // Case B: Legacy unauthenticated public URL pointing to make-order-files
+            // Case B: Legacy Supabase URL pointing to make-order-files is migrated to app-media://nas without calling cloud
             const legacyPubUrl = 'https://mock.supabase.co/storage/v1/object/public/make-order-files/101/part_blueprint.dwg';
             const resolvedB = await resolveAttachmentUrl(legacyPubUrl);
-            expect(resolvedB.url).toContain('/sign/make-order-files/');
-            expect(resolvedB.url).not.toContain('/public/');
+            expect(resolvedB.url).toBe('app-media://nas/make-order-files/101/part_blueprint.dwg');
+            expect(resolvedB.url).not.toContain('supabase.co');
 
             // Case C: TrueNAS confirmed URL is preserved
             const nasUrl = 'https://storage.lenas.me/files/make-order-files/101/cad.dwg';
@@ -892,17 +907,15 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             expect(row.field_name).toBe('invoice_attachment_urls');
         });
 
-        it('signed URL failure never falls back to a public URL', async () => {
+        it('resolveAttachmentUrl never falls back to a public Supabase URL and ignores createSignedUrl', async () => {
             const mockStorage = (supabase.storage.from as any)('make-order-files');
-            vi.spyOn(mockStorage, 'createSignedUrl').mockResolvedValue({
-                data: null,
-                error: new Error('Permission denied')
-            } as any);
+            const signSpy = vi.spyOn(mockStorage, 'createSignedUrl');
 
             const resolved = await resolveAttachmentUrl('make-order-files/101/private_plan.dwg');
-            expect(resolved.url).toBe('');
+            expect(resolved.url).toBe('app-media://nas/make-order-files/101/private_plan.dwg');
             expect(resolved.url).not.toContain('/public/');
-            expect(resolved.isPending).toBe(true);
+            expect(resolved.url).not.toContain('supabase.co');
+            expect(signSpy).not.toHaveBeenCalled();
         });
 
         it('complete pre-order invoice lifecycle: offline buffer -> order creation -> association -> TrueNAS recovery -> reference update -> cloud/quota cleanup', async () => {
@@ -1240,11 +1253,11 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             const expiredSignedUrl = 'https://mock.supabase.co/storage/v1/object/sign/make-order-files/invoices/upl_expired_bill.pdf?token=EXPIRED_OLD_TOKEN&expires=1000';
             const resolved = await resolveAttachmentUrl(expiredSignedUrl);
 
-            // Verified: re-resolves using clean storage path to issue fresh signed URL
-            expect(resolved.url).toContain('token=FRESH_TOKEN');
+            // Verified: re-resolves cleanly onto authenticated app-media://nas without Supabase tokens
+            expect(resolved.url).toBe('app-media://nas/make-order-files/invoices/upl_expired_bill.pdf');
             expect(resolved.url).not.toContain('EXPIRED_OLD_TOKEN');
-            expect(resolved.isPending).toBe(true);
-            expect(createSignedUrlSpy).toHaveBeenCalled();
+            expect(resolved.url).not.toContain('supabase.co');
+            expect(createSignedUrlSpy).not.toHaveBeenCalled();
         });
 
         it('3. an update affecting zero rows cannot permit cloud cleanup', async () => {
@@ -1779,8 +1792,7 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             };
 
             const result = await handler({} as any, validKey);
-            expect(result.url).toContain('/sign/make-order-files/');
-            expect(result.url).toContain('token=mock_signed');
+            expect(result.url).toBe('app-media://nas/make-order-files/505/approved_blueprint.pdf');
         });
 
         it('14. IPC security gate: make-get-pdf-urls and make-download-pdf enforce authentication and authorization', async () => {
@@ -2043,8 +2055,7 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             };
 
             const result = await handler({} as any, legitKey);
-            expect(result.url).toContain('/sign/make-order-files/101/valid_attached_blueprint.pdf');
-            expect(result.url).toContain('token=mock_signed');
+            expect(result.url).toBe('app-media://nas/make-order-files/101/valid_attached_blueprint.pdf');
         });
 
         it('21. IPC security gate: pending upload with no confirmed owner cannot be signed', async () => {

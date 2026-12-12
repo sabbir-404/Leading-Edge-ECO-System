@@ -1,0 +1,65 @@
+{
+  "generatedAt": "2026-12-08T06:36:07.365Z",
+  "workspaceDir": "F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT",
+  "branch": "chore/phase1c4-jwt-fail-closed",
+  "baselineCommit": "05af3c7355a2e24fe0365430035befecc004ffc3",
+  "nonJunctionStagingUsed": true,
+  "installer": {
+    "path": "release/LESOFT-Setup-1.9.2-RC1.exe",
+    "bytes": 182687815,
+    "sha256": "7B17604EEFF4B4C6647CD910051361307801F8C94EF4980EA8B58D5BCCBBC2F0",
+    "blockmapBytes": 191313,
+    "blockmapSha256": "A735330086C8612D4445D0A5FD404E74A05B6F1483CC96C9721BB99CFD074E81",
+    "latestRc1Bytes": 354,
+    "latestRc1Sha256": "D0D434F2F3565071695BD68850C844F18741D1DC7083FB737D2FD6B0567DF22D",
+    "signingStatus": "BLOCKED_UNSIGNED",
+    "authenticodeStatus": "NotSigned",
+    "authenticodeMessage": "The file F:\\Code\\Leading-Edge-phase1c4-jwt\\LE-SOFT\\release\\LESOFT-Setup-1.9.2-RC1.exe is not digitally signed. You cannot run this script on the current system. For more information about running scripts and setting execution policy, see about_Execution_Policies at https:/go.microsoft.com/fwlink/?LinkID=135170",
+    "installerFileVersion": "1.9.2-rc.1",
+    "installerProductVersion": "1.9.2-rc.1"
+  },
+  "baselinePreserved": {
+    "path": "release/LESOFT-Setup-1.9.2.exe",
+    "bytes": 182737016,
+    "sha256": "FC0596C0F21899000E8D9799339B2F91DA7779B30C75BDC87111F156784788D8",
+    "untouched": true
+  },
+  "packagedApp": {
+    "packagedExeSigStatus": "NotSigned",
+    "packagedFileVersion": "1.9.2-rc.1",
+    "packagedProductVersion": "1.9.2.0",
+    "appAsarBytes": 232710743,
+    "appAsarSha256": "533D1AE937FB541C89747C5AB607BF6F5D93EA3768BA6C82F601DBE21868F236",
+    "asarPackageJson": {
+      "name": "le-soft",
+      "version": "1.9.2-rc.1"
+    },
+    "asarNodeModulesPackageCount": 317,
+    "coreAppMain": {
+      "bytes": 7804640,
+      "sha256": "19D197DFC12F3D0D5ACD2D8350417D6016347870AF02D0EB559FB09D1E8E3BC4",
+      "matchesWorkspaceMainBundle": true
+    },
+    "corePreload": {
+      "bytes": 41786,
+      "sha256": "D39D54989282953F98655356E12DA38E09E4D2B075D4B3F39C266279CD4F302E",
+      "matchesWorkspacePreloadBundle": true
+    },
+    "coreEntryShim": {
+      "sha256": "1019E3633156FE1A51485049FE488C100057DED1923718B7E80E791E146FE303",
+      "matchesWorkspaceEntryShim": true
+    },
+    "resourceIndexPresent": true,
+    "hasNasFetchRecorded": true,
+    "hasPsdMagicCheck": true,
+    "hardcodedJwtLiteralCountInAppMain": 0,
+    "serviceRoleStringReferenceCountInAppMain": 26,
+    "nativeRuntimeCheck": {
+      "abi": "143",
+      "sqlite": 1,
+      "sharp": "0.35.5"
+    },
+    "isolatedColdGuiBootAliveAfter5s": true,
+    "isolatedColdGuiEarlyExitCode": null
+  }
+}

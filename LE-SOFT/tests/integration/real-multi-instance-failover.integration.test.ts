@@ -55,6 +55,7 @@ describe('Phase 2.4 Directive 6: Real Multi-Instance Staging Integration Suite',
             await truenasPg.connect();
             await supabasePg.connect();
             isStagingAvailable = true;
+            await truenasPg.query('SELECT pg_advisory_lock(998877)');
         } catch (err: any) {
             console.log('[EVIDENCE - Staging Environment]: Local staging PostgreSQL containers (127.0.0.1:54333 / 54322) are offline. Multi-instance staging tests skipped safely.');
             isStagingAvailable = false;
@@ -101,6 +102,7 @@ describe('Phase 2.4 Directive 6: Real Multi-Instance Staging Integration Suite',
             WHERE id = 'active_lease';
         `).catch(() => {});
 
+        await truenasPg.query('SELECT pg_advisory_unlock(998877)').catch(() => {});
         await truenasPg.end().catch(() => {});
         await supabasePg.end().catch(() => {});
     });

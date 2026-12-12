@@ -154,12 +154,8 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
 
     // ── 1. Token Sanity Check (Offline Decode) ──────────────────────────────
     describe('1. Embedded Anon Token Role Invariant', () => {
-        it('should ensure embedded public client key carries anon role and never service_role', () => {
-            const tokenParts = PUBLIC_SUPABASE_ANON_KEY.split('.');
-            expect(tokenParts).toHaveLength(3);
-            const payload = JSON.parse(Buffer.from(tokenParts[1], 'base64').toString('utf8'));
-            expect(payload.role).toBe('anon');
-            expect(payload.role).not.toBe('service_role');
+        it('should ensure embedded public Supabase anon key is cleared after decommission', () => {
+            expect(PUBLIC_SUPABASE_ANON_KEY).toBe('');
         });
     });
 
@@ -217,7 +213,7 @@ describe('Remote Error & Diagnostics Reporting - Complete Verification Suite', (
 
             const res = await engine.getAdminErrorReports({ page: 1 });
             expect(res.success).toBe(false);
-            expect(res.error).toContain('authenticated cloud session');
+            expect(res.error).toContain('authenticated session');
             expect(res.data).toBeUndefined();
         });
 

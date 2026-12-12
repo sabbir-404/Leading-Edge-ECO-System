@@ -52,8 +52,24 @@ describe('TrueNAS Fixture Configuration & Failover Engine Verification', () => {
             decryptString: (buf: Buffer) => buf.toString('utf8')
         });
 
+        const loopbackJwt = [
+            Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+            Buffer.from(JSON.stringify({
+                role: 'nas_authenticated',
+                iat: Math.floor(Date.now() / 1000) - 60,
+                exp: Math.floor(Date.now() / 1000) + 3600,
+            })).toString('base64url'),
+            'loopback_test_signature',
+        ].join('.');
+
         server = http.createServer((req, res) => {
             const urlPath = (req.url || '').split('?')[0];
+            if (req.method !== 'HEAD' && req.headers.authorization !== `Bearer ${loopbackJwt}`) {
+                res.statusCode = 401;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ message: 'Unauthorized: missing expected NAS JWT' }));
+                return;
+            }
             res.setHeader('Content-Type', 'application/json');
 
             if (req.method === 'HEAD') {
@@ -98,6 +114,7 @@ describe('TrueNAS Fixture Configuration & Failover Engine Verification', () => {
                 anonKey: 'fixture-supabase-anon-key',
                 nasUrl: loopbackUrl,
                 nasAnonKey: 'fixture-nas-anon-key',
+                nasJwtToken: `enc:v1:safeStorage:${Buffer.from(loopbackJwt, 'utf8').toString('base64')}`,
                 nasLocalUrl: `http://127.0.0.1:${closedPort}`,
                 nasStorageUrl: loopbackUrl,
                 nasLocalStorageUrl: loopbackUrl

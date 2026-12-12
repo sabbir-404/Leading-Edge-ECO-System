@@ -146,6 +146,25 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
             expect(check.detectedMime).toBe('application/acad');
         });
 
+        it('should accept valid Adobe Photoshop PSD magic bytes (8BPS) and reject spoofed PSD payloads', () => {
+            const validPsd = Buffer.concat([
+                Buffer.from('8BPS', 'ascii'),
+                Buffer.from([0x00, 0x01]),
+                Buffer.alloc(20, 0),
+            ]);
+            const validCheck = MakeCadService.validateBufferMagicBytes(validPsd, 'psd');
+            expect(validCheck.isValid).toBe(true);
+            expect(validCheck.detectedMime).toBe('image/vnd.adobe.photoshop');
+
+            const spoofedPsd = Buffer.from('<html>not a photoshop file</html>');
+            const spoofCheck = MakeCadService.validateBufferMagicBytes(spoofedPsd, 'psd');
+            expect(spoofCheck.isValid).toBe(false);
+
+            const truncatedPsd = Buffer.from('8BPS\x00\x01short', 'latin1');
+            const truncCheck = MakeCadService.validateBufferMagicBytes(truncatedPsd, 'psd');
+            expect(truncCheck.isValid).toBe(false);
+        });
+
         it('should accept standard text-based CAD formats (DXF, STEP, STL)', () => {
             const dxfCheck = MakeCadService.validateBufferMagicBytes(Buffer.from('SECTION\n2\nHEADER'), 'dxf');
             expect(dxfCheck.isValid).toBe(true);

@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
     authClient,
     getAuthClient,
@@ -9,9 +12,17 @@ import {
     inspectJwtIssuerSafely,
     failoverEngine
 } from '../../electron/supabase';
+import { _setSafeStorageForTesting, _setCustomUserDataPathForTesting } from '../../electron/secure-storage';
 import { SessionManager } from '../../electron/session-manager';
 const TEST_SUPABASE_URL = 'http://127.0.0.1:54321';
 const TEST_SUPABASE_ANON_KEY = 'local-development-key';
+const mockNasJwtHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+const mockNasJwtPayload = Buffer.from(JSON.stringify({
+    role: 'nas_authenticated',
+    iat: Math.floor(Date.now() / 1000) - 60,
+    exp: Math.floor(Date.now() / 1000) + 3600
+})).toString('base64url');
+const mockNasJwt = `${mockNasJwtHeader}.${mockNasJwtPayload}.test_nas_sig`;
 
 describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
     // Generate a valid mock Supabase Auth JWT token for tests
@@ -43,82 +54,67 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
         }
     };
 
+    let testUserDir = '';
+    let testCfgPath = '';
+
     beforeEach(() => {
+        testUserDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lesoft-auth-sep-'));
+        testCfgPath = path.join(testUserDir, 'supabase-config.json');
+        _setCustomUserDataPathForTesting(testUserDir);
+        _setSafeStorageForTesting({
+            isEncryptionAvailable: () => true,
+            encryptString: (str: string) => Buffer.from(`SEP:${str}`, 'utf8'),
+            decryptString: (buf: Buffer) => {
+                const s = buf.toString('utf8');
+                if (!s.startsWith('SEP:')) throw new Error('Ciphertext does not appear to be encrypted.');
+                return s.slice(4);
+            }
+        });
+        fs.mkdirSync(path.dirname(testCfgPath), { recursive: true });
+        fs.writeFileSync(testCfgPath, JSON.stringify({
+            url: TEST_SUPABASE_URL,
+            anonKey: TEST_SUPABASE_ANON_KEY,
+            nasUrl: 'http://127.0.0.1:3001',
+            nasLocalUrl: 'http://127.0.0.1:3001',
+            nasAnonKey: TEST_SUPABASE_ANON_KEY,
+            nasJwtToken: `enc:v1:safeStorage:${Buffer.from(`SEP:${mockNasJwt}`, 'utf8').toString('base64')}`,
+        }), 'utf8');
         reinitSupabaseClients();
         SessionManager.clearSession();
     });
 
     afterEach(() => {
         vi.restoreAllMocks();
+        _setSafeStorageForTesting(null);
+        _setCustomUserDataPathForTesting(null);
+        try { if (testUserDir && fs.existsSync(testUserDir)) fs.rmSync(testUserDir, { recursive: true, force: true }); } catch {}
         SessionManager.clearSession();
     });
 
-    it('Test A: authClient.setSession(validSupabaseSession) uses Supabase Auth and does NOT call NAS', async () => {
-        const currentAuthClient = getAuthClient();
-        expect(currentAuthClient).toBeDefined();
-
-        // Spy on native global fetch
+    it('Test A: getAuthClient() throws fail-closed and supabase.auth never calls network', async () => {
+        expect(() => getAuthClient()).toThrow(/decommissioned/i);
         const contactedUrls: string[] = [];
-        const originalFetch = globalThis.fetch;
-        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-            const urlStr = typeof input === 'string' ? input : input.toString();
-            contactedUrls.push(urlStr);
-
-            // Mock Supabase Auth /auth/v1/user response
-            if (urlStr.includes('/auth/v1/user')) {
-                return new Response(JSON.stringify(validSupabaseSession.user), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-            return originalFetch(input, init);
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+            contactedUrls.push(typeof input === 'string' ? input : input.toString());
+            return new Response('{}', { status: 200 });
         });
 
-        // Call setSession on authClient
-        const { data, error } = await currentAuthClient.auth.setSession({
-            access_token: validSupabaseSession.access_token,
-            refresh_token: validSupabaseSession.refresh_token
-        });
-
-        expect(error).toBeNull();
-        expect(data.session).toBeDefined();
-        expect(data.user?.id).toBe(validSupabaseSession.user.id);
-
-        // Verification: Requests must only be routed to Supabase Cloud Auth, NEVER to NAS PostgREST
-        const authCalls = contactedUrls.filter(u => u.includes('/auth/v1/'));
-        expect(authCalls.length).toBeGreaterThan(0);
-        authCalls.forEach(url => {
-            expect(url).toContain(TEST_SUPABASE_URL);
-            expect(url).not.toContain(':3001');
-            expect(url).not.toContain('100.88.85.6');
-        });
+        const { error } = await supabase.auth.getSession();
+        expect(error).toBeDefined();
+        expect(contactedUrls.some(u => u.includes('/auth/v1/'))).toBe(false);
     });
 
-    it('Test B: authClient.getUser() does NOT go through NAS PostgREST', async () => {
-        const currentAuthClient = getAuthClient();
+    it('Test B: supabase.auth.signInWithPassword fails closed without contacting NAS or Supabase Auth', async () => {
         const contactedUrls: string[] = [];
-
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
-            const urlStr = typeof input === 'string' ? input : input.toString();
-            contactedUrls.push(urlStr);
-
-            if (urlStr.includes('/auth/v1/user')) {
-                return new Response(JSON.stringify(validSupabaseSession.user), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-            return new Response('Not found', { status: 404 });
+            contactedUrls.push(typeof input === 'string' ? input : input.toString());
+            return new Response('{}', { status: 200 });
         });
 
-        const { data, error } = await currentAuthClient.auth.getUser(mockAccessToken);
-
-        expect(error).toBeNull();
-        expect(data.user?.id).toBe(validSupabaseSession.user.id);
-
-        // Ensure NAS port 3001 was never contacted
-        expect(contactedUrls.some(u => u.includes(':3001'))).toBe(false);
-        expect(contactedUrls.every(u => u.startsWith(TEST_SUPABASE_URL))).toBe(true);
+        const { data, error } = await supabase.auth.signInWithPassword({ email: 'a@b.com', password: 'secret' });
+        expect(data.session).toBeNull();
+        expect(error).toBeDefined();
+        expect(contactedUrls).toHaveLength(0);
     });
 
     it('Test C: MAKE database GET uses DatabaseFailoverEngine/NAS primary when available', async () => {
@@ -150,8 +146,7 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
         expect(contactedEndpoints.length).toBeGreaterThan(0);
     });
 
-    it('Test D: NAS database unavailable -> database falls back correctly & authenticated session remains valid', async () => {
-        // 1. Establish authenticated session in SessionManager
+    it('Test D: NAS database unavailable -> query fails closed without contacting Supabase while operator session stays intact', async () => {
         SessionManager.setSession({
             id: 42,
             username: 'designer_ashraf',
@@ -159,54 +154,27 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
             permissions: { 'make:catalog:view': true }
         });
 
-        expect(SessionManager.getSession()?.username).toBe('designer_ashraf');
-
-        // 2. Simulate NAS database being completely offline / refused
         const contactedUrls: string[] = [];
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
             const urlStr = typeof input === 'string' ? input : input.toString();
             contactedUrls.push(urlStr);
-
-            if (urlStr.includes('/auth/v1/user')) {
-                return new Response(JSON.stringify(validSupabaseSession.user), { status: 200, headers: { 'Content-Type': 'application/json' } });
-            }
-
-            // NAS connection fails
             if (urlStr.includes(':3001')) {
                 throw new Error('connect ECONNREFUSED 100.88.85.6:3001');
             }
-
-            // Supabase cloud fallback goes through the signed-in server gateway.
-            if (urlStr.includes('/functions/v1/make-data-gateway')) {
-                return new Response(JSON.stringify({ data: [{ id: 201, model_code: 'CLOUD-FALLBACK-CHAIR' }] }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
-            return new Response('Not found', { status: 404 });
+            return new Response('Should not be called', { status: 500 });
         });
 
-        await getAuthClient().auth.setSession({ access_token: mockAccessToken, refresh_token: mockRefreshToken });
-        (failoverEngine as any).activeTarget = 'supabase';
         (failoverEngine as any).circuitState = 'degraded';
+        (failoverEngine as any).cooldownUntil = Date.now() + 60000;
 
-        // 3. Make database query during NAS outage
         const res = await supabase.from('make_products').select('*');
 
-        // Verification:
-        // A) Query fell back to Supabase Cloud
-        expect(res.error).toBeNull();
-        expect(res.data).toEqual([{ id: 201, model_code: 'CLOUD-FALLBACK-CHAIR' }]);
-
-        // B) Authenticated session was NOT destroyed by NAS failure
-        const sessionAfter = SessionManager.getSession();
-        expect(sessionAfter).toBeDefined();
-        expect(sessionAfter?.username).toBe('designer_ashraf');
-        expect(sessionAfter?.role).toBe('designer');
+        expect(res.error).toBeDefined();
+        expect(contactedUrls.some(u => u.includes('supabase.co') || u.includes('/functions/v1/'))).toBe(false);
+        expect(SessionManager.getSession()?.username).toBe('designer_ashraf');
     });
 
-    it('Test E: NAS returns 401 for a database request -> correctly classified as database authorization failure & does not log user out', async () => {
+    it('Test E: NAS returns 401 -> classified as database authorization failure & never falls back to Supabase or clears session', async () => {
         SessionManager.setSession({
             id: 99,
             username: 'sales_user',
@@ -214,55 +182,38 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
             permissions: {}
         });
 
-        // Simulate a PostgREST authorization rejection and a working authenticated gateway.
         const unauthorizedQuery = { select: vi.fn().mockResolvedValue({ data: null, error: { code: 'PGRST301', status: 401, message: 'JWSInvalidSignature' } }) };
-        const gatewayQuery = { select: vi.fn().mockResolvedValue({ data: [], error: null }) };
+        const gatewayQuery = { select: vi.fn() };
         const testNasClient = { from: vi.fn(() => unauthorizedQuery) } as any;
-        const testGateway = { from: vi.fn(() => gatewayQuery) } as any;
-        failoverEngine.registerClients({ nas: testNasClient, supabase: supabaseClient, supabaseAdmin: null, makeGateway: testGateway });
+        failoverEngine.registerClients({ nas: testNasClient, supabase: null, supabaseAdmin: null, makeGateway: { from: vi.fn(() => gatewayQuery) } as any });
         (failoverEngine as any).activeTarget = 'nas';
         (failoverEngine as any).circuitState = 'healthy';
 
         const result = await failoverEngine.executeRead(
             async client => await client.from('make_products').select('*'),
-            'nas-authorization-fallback',
+            'nas-authorization-fail-closed',
             { useServiceRoleForCloudFallback: true }
         );
 
-        // User must remain logged in
-        expect(result.error).toBeNull();
-        expect(result.databaseUsed).toBe('supabase');
+        expect(result.error).toBeDefined();
+        expect(gatewayQuery.select).not.toHaveBeenCalled();
+        expect(failoverEngine.getStatus().nasAuthorizationError).toContain('JWSInvalidSignature');
         expect(SessionManager.getSession()?.username).toBe('sales_user');
     });
 
-    it('Test F: Distinguishes Supabase Auth outage from NAS database outage', async () => {
-        // Case 1: Auth service is down (503), but NAS DB is up (200)
+    it('Test F: NAS query succeeds independently even when legacy Supabase auth endpoints are blocked', async () => {
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
             const urlStr = typeof input === 'string' ? input : input.toString();
-
-            if (urlStr.includes('/auth/v1/')) {
-                return new Response(JSON.stringify({ message: 'Auth Service Unavailable' }), {
-                    status: 503,
-                    statusText: 'Service Unavailable',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
             if (urlStr.includes('/make_products')) {
                 return new Response(JSON.stringify([{ id: 1, name: 'NAS OK' }]), {
                     status: 200,
                     headers: { 'Content-Type': 'application/json' }
                 });
             }
-
             return new Response('Not found', { status: 404 });
         });
 
-        const authClient = getAuthClient();
-        const { error: authErr } = await authClient.auth.getUser('test_token');
-        expect(authErr).toBeDefined();
-
-        // NAS DB query continues to work independently
+        expect(() => getAuthClient()).toThrow(/decommissioned/i);
         (failoverEngine as any).activeTarget = 'nas';
         (failoverEngine as any).circuitState = 'healthy';
         const { data: dbData, error: dbErr } = await supabase.from('make_products').select('*');
@@ -270,64 +221,23 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
         expect(dbData).toBeDefined();
     });
 
-    it('Test G: Session refresh uses Supabase Auth and NAS is not contacted', async () => {
+    it('Test G: Session lifecycle never contacts Supabase Auth /auth/v1/token', async () => {
         const contactedUrls: string[] = [];
-
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
-            const urlStr = typeof input === 'string' ? input : input.toString();
-            contactedUrls.push(urlStr);
-
-            if (urlStr.includes('/auth/v1/token')) {
-                return new Response(JSON.stringify({
-                    access_token: 'new_refreshed_access_token_789',
-                    token_type: 'bearer',
-                    expires_in: 3600,
-                    refresh_token: 'new_refreshed_refresh_token_789',
-                    user: validSupabaseSession.user
-                }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
-            return new Response('Not found', { status: 404 });
+            contactedUrls.push(typeof input === 'string' ? input : input.toString());
+            return new Response('{}', { status: 200 });
         });
 
-        const authClient = getAuthClient();
-        const { data, error } = await authClient.auth.refreshSession({
-            refresh_token: mockRefreshToken
-        });
-
-        expect(error).toBeNull();
-        expect(data.session?.access_token).toBe('new_refreshed_access_token_789');
-
-        // NAS must not be contacted during token refresh
-        expect(contactedUrls.some(u => u.includes(':3001'))).toBe(false);
-        expect(contactedUrls.every(u => u.includes(TEST_SUPABASE_URL))).toBe(true);
+        expect(() => getAuthClient()).toThrow();
+        await supabase.auth.signOut();
+        expect(contactedUrls.some(u => u.includes('/auth/v1/'))).toBe(false);
     });
 
-    it('Test H: Application restart: session restoration succeeds and MAKE database loads normally', async () => {
-        // 1. Simulate application restart
+    it('Test H: Application restart: TrueNAS reinitialization restores SessionManager & MAKE queries without Supabase', async () => {
         reinitSupabaseClients();
-        const restartedAuthClient = getAuthClient();
 
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
             const urlStr = typeof input === 'string' ? input : input.toString();
-
-            if (urlStr.includes('/auth/v1/user')) {
-                return new Response(JSON.stringify(validSupabaseSession.user), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
-            if (urlStr.includes('/functions/v1/make-data-gateway')) {
-                return new Response(JSON.stringify({ data: [{ id: 1, name: 'Executive Desk', code: 'ED-01' }] }), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
             if (urlStr.includes(':3001/make_products') || urlStr.includes('/make_products')) {
                 return new Response(JSON.stringify([
                     { id: 1, name: 'Executive Desk', code: 'ED-01' }
@@ -336,21 +246,12 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
                     headers: { 'Content-Type': 'application/json' }
                 });
             }
-
             return new Response('[]', { status: 200 });
         });
 
-        // 2. Restore session on authClient
-        const { data: authData, error: authError } = await restartedAuthClient.auth.setSession({
-            access_token: mockAccessToken,
-            refresh_token: mockRefreshToken
-        });
-
-        expect(authError).toBeNull();
-        expect(authData.session).toBeDefined();
-
-        (failoverEngine as any).activeTarget = 'supabase';
-        (failoverEngine as any).circuitState = 'degraded';
+        (failoverEngine as any).activeTarget = 'nas';
+        (failoverEngine as any).circuitState = 'healthy';
+        (failoverEngine as any).cooldownUntil = 0;
 
         SessionManager.setSession({
             id: 1,
@@ -358,10 +259,8 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
             role: 'superadmin'
         });
 
-        // 3. Query MAKE database
         const { data: products, error: dbError } = await supabase.from('make_products').select('*');
         expect(dbError).toBeNull();
-        expect(products).toBeDefined();
         expect(products?.length).toBeGreaterThan(0);
         expect(SessionManager.getSession()?.username).toBe('ashraf');
     });
@@ -382,34 +281,9 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
         }
     });
 
-    it('Test J: NAS PostgREST query NEVER inherits Supabase Cloud user JWT when user is logged in', async () => {
+    it('Test J: NAS PostgREST query NEVER uses Supabase Cloud user JWT or anon-key fallback', async () => {
         reinitSupabaseClients();
-        const activeAuthClient = getAuthClient();
 
-        // 1. Mock user login on Auth Client
-        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-            const urlStr = typeof input === 'string' ? input : input.toString();
-
-            if (urlStr.includes('/auth/v1/user')) {
-                return new Response(JSON.stringify(validSupabaseSession.user), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-
-            return new Response('[]', { status: 200 });
-        });
-
-        await activeAuthClient.auth.setSession({
-            access_token: mockAccessToken,
-            refresh_token: mockRefreshToken
-        });
-
-        // Verify authClient has active session
-        const { data: sessionData } = await activeAuthClient.auth.getSession();
-        expect(sessionData.session?.access_token).toBe(mockAccessToken);
-
-        // 2. Spy on fetch to inspect the headers sent to NAS PostgREST
         let capturedNasHeaders: Headers | null = null;
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
             const urlStr = typeof input === 'string' ? input : input.toString();
@@ -425,19 +299,16 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
             return new Response('[]', { status: 200 });
         });
 
-        // 3. Execute query on nasClient
         expect(nasClient).toBeDefined();
         const res = await nasClient!.from('make_products').select('id, name');
         expect(res.error).toBeNull();
         expect(res.data).toBeDefined();
 
-        // 4. Verify Authorization header sent to NAS PostgREST:
-        // Must NEVER contain the user's Supabase Cloud JWT!
         expect(capturedNasHeaders).not.toBeNull();
         const authHeader = capturedNasHeaders!.get('Authorization');
-        expect(authHeader).toBeDefined();
+        expect(authHeader).toBe(`Bearer ${mockNasJwt}`);
         expect(authHeader).not.toBe(`Bearer ${mockAccessToken}`);
-        expect(authHeader).toBe(`Bearer ${TEST_SUPABASE_ANON_KEY}`);
+        expect(authHeader).not.toBe(`Bearer ${TEST_SUPABASE_ANON_KEY}`);
 
         const apiKeyHeader = capturedNasHeaders!.get('apikey');
         expect(apiKeyHeader).toBe(TEST_SUPABASE_ANON_KEY);
@@ -445,26 +316,8 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
 
     it('Test K: verifyAndRecoverNas succeeds and sends NAS database credential even with active user session', async () => {
         reinitSupabaseClients();
-        const activeAuthClient = getAuthClient();
+        SessionManager.setSession({ id: 1, username: 'ashraf', role: 'superadmin' });
 
-        // Establish user session
-        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
-            const urlStr = typeof input === 'string' ? input : input.toString();
-            if (urlStr.includes('/auth/v1/user')) {
-                return new Response(JSON.stringify(validSupabaseSession.user), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-            return new Response('[]', { status: 200 });
-        });
-
-        await activeAuthClient.auth.setSession({
-            access_token: mockAccessToken,
-            refresh_token: mockRefreshToken
-        });
-
-        // Spy on NAS health probe
         let capturedProbeAuth: string | null = null;
         vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
             const urlStr = typeof input === 'string' ? input : input.toString();
@@ -483,7 +336,8 @@ describe('Auth & Database Transport Separation Suite (Tests A - I)', () => {
 
         const recovered = await failoverEngine.verifyAndRecoverNas();
         expect(recovered).toBe(true);
-        expect(capturedProbeAuth).toBe(`Bearer ${TEST_SUPABASE_ANON_KEY}`);
+        expect(capturedProbeAuth).toBe(`Bearer ${mockNasJwt}`);
+        expect(capturedProbeAuth).not.toBe(`Bearer ${TEST_SUPABASE_ANON_KEY}`);
         expect(capturedProbeAuth).not.toBe(`Bearer ${mockAccessToken}`);
     });
 });

@@ -138,6 +138,17 @@ describe('Local Media Protocol Security & Authorization Grants (Phase 2.A)', () 
         expect(win2Response.status).toBe(403);
         const text = await win2Response.text();
         expect(text).toContain('Forbidden: Cross-window media access prohibited');
+
+        // Stripping ?w= (null callerWindowId) must fail closed on window-bound grants
+        const missingWinResponse = await (service as any).handleGrantedFile(grant.token, null);
+        expect(missingWinResponse.status).toBe(403);
+
+        // Authoritative Electron webContentsId always overrides forged ?w= query parameter
+        const forgedRequest = {
+            url: `app-media://grant/${grant.token}?w=1`,
+            webContentsId: 2,
+        } as unknown as Request;
+        expect(service.resolveRequestCallerWindowId(forgedRequest)).toBe(2);
     });
 
     it('6. Expired or revoked grants are rejected', async () => {

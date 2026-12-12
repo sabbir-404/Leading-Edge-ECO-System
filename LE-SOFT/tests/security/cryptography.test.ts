@@ -26,8 +26,17 @@ import {
     decryptObject,
     initEncryptionKey,
     clearEncryptionKey,
+    inspectRecordDecryptionHealth,
+    reencryptMigratedRecord,
+    getDecryptionFailureDiagnostics,
+    resetDecryptionFailureDiagnostics,
     _setKeysForTesting,
 } from '../../electron/field-encryption';
+import {
+    saveSupabaseConfig,
+    loadConfig,
+    reinitSupabaseClients,
+} from '../../electron/supabase';
 
 import {
     saveSession,
@@ -541,11 +550,10 @@ describe('Phase 3: Cryptography and Secure Local Storage Hardening', () => {
         });
 
         it('should never expose privileged credentials to the renderer via get-supabase-config output format', () => {
-            // Simulated loaded config with privileged credentials
+            // Simulated loaded config with privileged transport credentials (desktop has no serviceRoleKey)
             const internalConfig = {
                 url: 'https://ildkkgjrolcjijwfokek.supabase.co',
                 anonKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.anon_key',
-                serviceRoleKey: 'privileged_service_role_key_value',
                 cfAccessClientId: 'client-id-12345',
                 cfAccessClientSecret: 'privileged-cf-secret-67890',
                 nasTunnelUrl: 'https://db.lenas.me',
@@ -560,19 +568,16 @@ describe('Phase 3: Cryptography and Secure Local Storage Hardening', () => {
                 nasTunnelStorageUrl: internalConfig.nasTunnelStorageUrl,
                 cfAccessClientId: internalConfig.cfAccessClientId || '',
                 cfAccessClientSecret: internalConfig.cfAccessClientSecret ? '••••••••••••••••••••••••••••••••' : '',
-                hasServiceRoleKey: !!internalConfig.serviceRoleKey,
             };
 
-            // serviceRoleKey must NEVER exist on the response object
+            // serviceRoleKey and hasServiceRoleKey must NEVER exist on the desktop response object
             expect('serviceRoleKey' in sanitizedForRenderer).toBe(false);
+            expect('hasServiceRoleKey' in sanitizedForRenderer).toBe(false);
             expect((sanitizedForRenderer as any).serviceRoleKey).toBeUndefined();
 
             // cfAccessClientSecret must ONLY be bullets, never the actual secret
             expect(sanitizedForRenderer.cfAccessClientSecret).toBe('••••••••••••••••••••••••••••••••');
             expect(sanitizedForRenderer.cfAccessClientSecret).not.toContain('privileged-cf-secret');
-
-            // Boolean flag indicates presence without exposing key material
-            expect(sanitizedForRenderer.hasServiceRoleKey).toBe(true);
         });
 
         it('should resolve decrypted Cloudflare Access headers correctly in main and make services', () => {
@@ -638,6 +643,142 @@ describe('Phase 3: Cryptography and Secure Local Storage Hardening', () => {
 
             expect(decryptStandardSecret(encClientId)).toBe('plaintext-client-id-12345');
             expect(decryptStandardSecret(encGemini)).toBe('plaintext-gemini-key-67890');
+        });
+    });
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 5. Fail-Closed Multi-Workstation Field Encryption & Legacy Recovery
+    // ─────────────────────────────────────────────────────────────────────────
+    describe('5. Fail-Closed Multi-Workstation Field Encryption & Legacy Recovery', () => {
+        afterEach(() => {
+            vi.unstubAllEnvs();
+            delete process.env.LE_FIELD_ENCRYPTION_KEY;
+            delete process.env.LE_LEGACY_FIELD_ENCRYPTION_KEY;
+            resetDecryptionFailureDiagnostics();
+        });
+
+        it('fails closed when neither LE_FIELD_ENCRYPTION_KEY nor fieldEncryptionKey is configured even if anonKey exists', () => {
+            clearEncryptionKey();
+            vi.stubEnv('LE_FIELD_ENCRYPTION_KEY', '');
+            fs.writeFileSync(
+                path.join(testDir, 'supabase-config.json'),
+                JSON.stringify({ url: 'http://127.0.0.1:54321', anonKey: 'public-anon-jwt-123', nasAnonKey: 'public-nas-anon' }),
+                'utf-8'
+            );
+
+            expect(() => initEncryptionKey()).toThrow(/Field encryption key is not configured/i);
+            expect(() => encryptField('Confidential Customer Phone')).toThrow(/Field encryption key is not configured/i);
+            expect(() => encryptObject({ company_name: 'Confidential Co' })).toThrow(/Field encryption key is not configured/i);
+        });
+
+        it('protects fieldEncryptionKey with OS safeStorage (DPAPI) via saveSupabaseConfig and isolates workstations sharing public anonKey', () => {
+            mockSafeStorage.setAvailable(true);
+            const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'lesoft-enc-wsa-'));
+            const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'lesoft-enc-wsb-'));
+            const wsWrong = fs.mkdtempSync(path.join(os.tmpdir(), 'lesoft-enc-wswrong-'));
+
+            try {
+                // Both wsA and wsB share the exact same anonKey AND workspace fieldEncryptionKey
+                vi.stubEnv('APPDATA', wsA);
+                _setCustomUserDataPathForTesting(wsA);
+                _clearFallbackKeyCacheForTesting();
+                saveSupabaseConfig({
+                    url: 'http://127.0.0.1:54321',
+                    anonKey: 'shared-public-anon-jwt',
+                    fieldEncryptionKey: 'shared-org-master-secret-9988',
+                });
+
+                const diskJsonA = JSON.parse(fs.readFileSync(path.join(wsA, 'supabase-config.json'), 'utf-8'));
+                expect(String(diskJsonA.fieldEncryptionKey).startsWith('enc:v1:safeStorage:')).toBe(true);
+                expect(String(diskJsonA.fieldEncryptionKey)).not.toContain('shared-org-master-secret-9988');
+                expect(loadConfig().fieldEncryptionKey).toBe('shared-org-master-secret-9988');
+
+                clearEncryptionKey();
+                initEncryptionKey();
+                const encrypted = encryptObject({
+                    company_name: 'Secret Client Co',
+                    customer_address: 'Floor 4, Gulshan 2',
+                    color_name: 'Dark Walnut Oak Finish',
+                });
+                expect(encrypted.company_name.startsWith('e3:')).toBe(true);
+                expect(encrypted.color_name).toBe('Dark Walnut Oak Finish');
+
+                // Authorized Workstation B with matching fieldEncryptionKey decrypts cleanly
+                vi.stubEnv('APPDATA', wsB);
+                _setCustomUserDataPathForTesting(wsB);
+                _clearFallbackKeyCacheForTesting();
+                saveSupabaseConfig({
+                    url: 'http://127.0.0.1:54321',
+                    anonKey: 'shared-public-anon-jwt',
+                    fieldEncryptionKey: 'shared-org-master-secret-9988',
+                });
+                clearEncryptionKey();
+                initEncryptionKey();
+                expect(decryptObject(encrypted).company_name).toBe('Secret Client Co');
+
+                // Workstation with the SAME public anonKey but DIFFERENT fieldEncryptionKey CANNOT decrypt!
+                vi.stubEnv('APPDATA', wsWrong);
+                _setCustomUserDataPathForTesting(wsWrong);
+                _clearFallbackKeyCacheForTesting();
+                saveSupabaseConfig({
+                    url: 'http://127.0.0.1:54321',
+                    anonKey: 'shared-public-anon-jwt',
+                    fieldEncryptionKey: 'different-tenant-master-secret',
+                });
+                clearEncryptionKey();
+                initEncryptionKey();
+                expect(decryptObject(encrypted).company_name).toBe(encrypted.company_name);
+            } finally {
+                vi.unstubAllEnvs();
+                _setCustomUserDataPathForTesting(testDir);
+                clearEncryptionKey();
+                fs.rmSync(wsA, { recursive: true, force: true });
+                fs.rmSync(wsB, { recursive: true, force: true });
+                fs.rmSync(wsWrong, { recursive: true, force: true });
+            }
+        });
+
+        it('detects undecryptable historical records without key leakage and refuses corrupting re-encryption', () => {
+            // Simulate historical record encrypted under a purged legacy service_role key
+            const purgedLegacySecret = 'legacy-service-role-key-no-longer-on-disk';
+            const legacyHmacKey = crypto.createHmac('sha256', crypto.createHash('sha256').update('lesoft-e2e-salt-v1').digest()).update(purgedLegacySecret).digest();
+            const iv = crypto.randomBytes(12);
+            const c = crypto.createCipheriv('aes-256-gcm', legacyHmacKey, iv);
+            const enc = Buffer.concat([c.update('Historical Secret Address', 'utf8'), c.final()]);
+            const legacyE1Blob = 'e1:' + Buffer.concat([iv, c.getAuthTag(), enc]).toString('base64');
+
+            vi.stubEnv('LE_FIELD_ENCRYPTION_KEY', 'current-workstation-master-secret');
+            vi.stubEnv('LE_LEGACY_FIELD_ENCRYPTION_KEY', '');
+            clearEncryptionKey();
+            resetDecryptionFailureDiagnostics();
+            initEncryptionKey();
+
+            const historicalRow = { id: 12, company_name: legacyE1Blob, customer_name: 'Plain Customer' };
+            const health = inspectRecordDecryptionHealth([historicalRow]);
+            expect(health.undecryptableRows).toBe(1);
+            expect(health.undecryptableFieldCount).toBe(1);
+            expect(health.affectedFields).toEqual(['company_name']);
+            expect(health.formats.e1).toBe(1);
+            expect(health.requiresLegacyKeyMigration).toBe(true);
+            expect(getDecryptionFailureDiagnostics().e1Failures).toBeGreaterThanOrEqual(1);
+
+            // Re-encryption must fail closed cleanly so historical ciphertext is never overwritten with double-wrapped garbage
+            const blockedMigration = reencryptMigratedRecord(historicalRow);
+            expect(blockedMigration.success).toBe(false);
+            if (!blockedMigration.success) {
+                expect(blockedMigration.undecryptableFields).toEqual(['company_name']);
+            }
+
+            // When authorized migration supplies LE_LEGACY_FIELD_ENCRYPTION_KEY, record decrypts and migrates to e3:
+            vi.stubEnv('LE_LEGACY_FIELD_ENCRYPTION_KEY', purgedLegacySecret);
+            clearEncryptionKey();
+            initEncryptionKey();
+            const healthyMigration = reencryptMigratedRecord(historicalRow);
+            expect(healthyMigration.success).toBe(true);
+            if (healthyMigration.success) {
+                expect(String(healthyMigration.record.company_name).startsWith('e3:')).toBe(true);
+                expect(decryptObject(healthyMigration.record).company_name).toBe('Historical Secret Address');
+            }
         });
     });
 });

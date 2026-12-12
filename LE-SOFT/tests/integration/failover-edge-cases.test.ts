@@ -137,11 +137,11 @@ describe('Failover & Replication Edge Cases — 15 Scenario Regression Suite (Ph
     });
 
     // ─── SCENARIO 1 ────────────────────────────────────────────────────────
-    it('Scenario 1: TrueNAS TCP drop mid-query (ECONNRESET/ECONNREFUSED) trips circuit breaker and switches to Supabase', () => {
+    it('Scenario 1: TrueNAS TCP drop mid-query (ECONNRESET/ECONNREFUSED) trips circuit breaker and stays on NAS primary without Supabase', () => {
         engine.registerClients({
             nas: mockNasClient,
-            supabase: mockSupabaseClient,
-            supabaseAdmin: mockSupabaseAdmin
+            supabase: null,
+            supabaseAdmin: null
         });
 
         const resetError = new Error('read ECONNREFUSED');
@@ -151,7 +151,7 @@ describe('Failover & Replication Edge Cases — 15 Scenario Regression Suite (Ph
         engine.recordNasFailure(resetError);
         const status = engine.getStatus();
         expect(status.isNasReachable).toBe(false);
-        expect(status.activeTarget).toBe('supabase');
+        expect(status.activeTarget).toBe('nas');
         expect(status.circuitState).toBe('degraded');
     });
 
@@ -270,14 +270,15 @@ describe('Failover & Replication Edge Cases — 15 Scenario Regression Suite (Ph
     it('Scenario 8: TrueNAS re-appears online after outage and transitions connectionState safely', () => {
         engine.registerClients({
             nas: mockNasClient,
-            supabase: mockSupabaseClient,
-            supabaseAdmin: mockSupabaseAdmin
+            supabase: null,
+            supabaseAdmin: null
         });
 
         // Set offline first
         engine.recordNasFailure(new Error('ECONNREFUSED'));
         expect(engine.getStatus().isNasReachable).toBe(false);
-        expect(engine.getStatus().activeTarget).toBe('supabase');
+        expect(engine.getStatus().activeTarget).toBe('nas');
+        expect(engine.getStatus().circuitState).toBe('degraded');
 
         // Mark recovering and success on recovery
         (engine as any).circuitState = 'recovering';
@@ -307,13 +308,13 @@ describe('Failover & Replication Edge Cases — 15 Scenario Regression Suite (Ph
     });
 
     // ─── SCENARIO 10 ───────────────────────────────────────────────────────
-    it('Scenario 10: Quota reservation failure on Supabase Storage (> 2.2GB) stages file locally in staged_local status', async () => {
+    it('Scenario 10: Legacy Supabase Storage quota manager stays unlocked (unlimited TrueNAS primary storage)', async () => {
         const quotaMgr = SupabaseQuotaManager.getInstance();
         const uploadId = `upl_${Date.now()}_oversize`;
-        const excessiveBytes = 3 * 1024 * 1024 * 1024; // 3 GB (exceeds 2.2 GB ceiling)
+        const excessiveBytes = 3 * 1024 * 1024 * 1024; // No artificial cloud ceiling with TrueNAS primary
 
         const canBuffer = await quotaMgr.reserveStorageQuota(uploadId, excessiveBytes);
-        expect(canBuffer).toBe(false);
+        expect(canBuffer).toBe(true);
     });
 
     // ─── SCENARIO 11 ───────────────────────────────────────────────────────
@@ -403,12 +404,12 @@ describe('Failover & Replication Edge Cases — 15 Scenario Regression Suite (Ph
 
         const status = engine.getStatus();
         expect(status.isNasReachable).toBe(false);
-        expect(status.activeTarget).toBe('supabase');
+        expect(status.activeTarget).toBe('nas');
         expect(status.circuitState).toBe('degraded');
         expect(status.consecutiveFailures).toBeGreaterThanOrEqual(5);
 
-        // Verify active query client returns Supabase fallback
+        // Verify active client never switches to Supabase even when degraded
         const activeClient = engine.getActiveClient();
-        expect(activeClient).toBe(mockSupabaseClient);
+        expect(activeClient).toBe(mockNasClient);
     });
 });

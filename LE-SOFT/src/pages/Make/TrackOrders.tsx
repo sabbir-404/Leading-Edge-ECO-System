@@ -2589,7 +2589,7 @@ const TrackOrders: React.FC = () => {
                                         <button
                                           onClick={async () => {
                                             let targetUrl = attUrl;
-                                            if (window.electron?.makeResolveAttachmentUrl && (!targetUrl.startsWith('http') || targetUrl.includes('supabase.co'))) {
+                                            if (window.electron?.makeResolveAttachmentUrl && !targetUrl.startsWith('http')) {
                                               try {
                                                 const resolved = await window.electron.makeResolveAttachmentUrl(targetUrl);
                                                 if (resolved?.url) targetUrl = resolved.url;
@@ -2605,7 +2605,7 @@ const TrackOrders: React.FC = () => {
                                         <button
                                           onClick={async () => {
                                             let targetUrl = attUrl;
-                                            if (window.electron?.makeResolveAttachmentUrl && (!targetUrl.startsWith('http') || targetUrl.includes('supabase.co'))) {
+                                            if (window.electron?.makeResolveAttachmentUrl && !targetUrl.startsWith('http')) {
                                               try {
                                                 const resolved = await window.electron.makeResolveAttachmentUrl(targetUrl);
                                                 if (resolved?.url) targetUrl = resolved.url;

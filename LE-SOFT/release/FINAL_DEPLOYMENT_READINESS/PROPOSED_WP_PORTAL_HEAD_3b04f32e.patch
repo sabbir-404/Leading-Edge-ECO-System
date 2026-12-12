@@ -1,0 +1,3453 @@
+diff --git a/plugins/le-make-sales-portal/includes/class-admin-settings.php b/plugins/le-make-sales-portal/includes/class-admin-settings.php
+index 52e304b..5776008 100644
+--- a/plugins/le-make-sales-portal/includes/class-admin-settings.php
++++ b/plugins/le-make-sales-portal/includes/class-admin-settings.php
+@@ -46,53 +46,56 @@ class LEMakeAdminSettings {
+         register_setting('le_make_settings_group', 'le_make_supabase_service_key', array($this, 'sanitize_service_key'));
+     }
+ 
+-    public function sanitize_cf_secret($input) {
+-        $input = is_string($input) ? trim($input) : '';
+-        if ($input === '') {
+-            return get_option('le_make_cf_client_secret', '');
+-        }
+-        return sanitize_text_field($input);
+-    }
+-
+-    public function sanitize_nas_jwt_token($input) {
++    private function encrypt_option_secret($input, $option_name, $setting_code, $label) {
+         $input = is_string($input) ? trim($input) : '';
+         if ($input === '') {
+-            return get_option('le_make_nas_jwt_token', '');
++            return get_option($option_name, '');
+         }
+-        if (strlen($input) > 16384 || count(explode('.', $input)) !== 3) {
+-            add_settings_error('le_make_nas_jwt_token', 'invalid_jwt', __('The NAS database credential must be a valid JWT. The existing credential was kept.', 'le-make-sales-portal'));
+-            return get_option('le_make_nas_jwt_token', '');
++        if (strpos($input, 'enc:v1:') === 0) {
++            return $input;
+         }
+-
+         $key_material = function_exists('wp_salt') ? wp_salt('auth') . wp_salt('secure_auth') : '';
+         if ($key_material === '' || !function_exists('openssl_encrypt')) {
+-            add_settings_error('le_make_nas_jwt_token', 'encryption_unavailable', __('NAS credential storage could not be encrypted. Configure LE_MAKE_NAS_JWT_TOKEN in wp-config.php or the server environment.', 'le-make-sales-portal'));
+-            return get_option('le_make_nas_jwt_token', '');
++            add_settings_error($option_name, $setting_code . '_encryption_unavailable', sprintf(__('%s could not be encrypted. Configure it in wp-config.php or the server environment.', 'le-make-sales-portal'), $label));
++            return get_option($option_name, '');
+         }
+-
+         try {
+             $nonce = random_bytes(12);
+         } catch (Exception $e) {
+-            add_settings_error('le_make_nas_jwt_token', 'nonce_unavailable', __('Secure random data was unavailable; the existing NAS credential was kept.', 'le-make-sales-portal'));
+-            return get_option('le_make_nas_jwt_token', '');
++            add_settings_error($option_name, $setting_code . '_nonce_unavailable', sprintf(__('Secure random data was unavailable; the existing %s was kept.', 'le-make-sales-portal'), $label));
++            return get_option($option_name, '');
+         }
+         $tag = '';
+         $key = hash('sha256', $key_material, true);
+         $ciphertext = openssl_encrypt($input, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
+         if (!is_string($ciphertext) || strlen($tag) !== 16) {
+-            add_settings_error('le_make_nas_jwt_token', 'encryption_failed', __('NAS credential encryption failed; the existing credential was kept.', 'le-make-sales-portal'));
+-            return get_option('le_make_nas_jwt_token', '');
++            add_settings_error($option_name, $setting_code . '_encryption_failed', sprintf(__('%s encryption failed; the existing value was kept.', 'le-make-sales-portal'), $label));
++            return get_option($option_name, '');
+         }
+-
+         return 'enc:v1:' . base64_encode($nonce . $tag . $ciphertext);
+     }
+ 
+-    public function sanitize_service_key($input) {
++    public function sanitize_cf_secret($input) {
++        return $this->encrypt_option_secret($input, 'le_make_cf_client_secret', 'cf_secret', 'Cloudflare Access client secret');
++    }
++
++    public function sanitize_nas_jwt_token($input) {
+         $input = is_string($input) ? trim($input) : '';
+         if ($input === '') {
+-            return get_option('le_make_supabase_service_key', '');
++            return get_option('le_make_nas_jwt_token', '');
++        }
++        if (strpos($input, 'enc:v1:') === 0) {
++            return $input;
+         }
+-        return sanitize_text_field($input);
++        if (strlen($input) > 16384 || count(explode('.', $input)) !== 3) {
++            add_settings_error('le_make_nas_jwt_token', 'invalid_jwt', __('The NAS database credential must be a valid JWT. The existing credential was kept.', 'le-make-sales-portal'));
++            return get_option('le_make_nas_jwt_token', '');
++        }
++        return $this->encrypt_option_secret($input, 'le_make_nas_jwt_token', 'nas_jwt', 'NAS credential');
++    }
++
++    public function sanitize_service_key($input) {
++        return $this->encrypt_option_secret($input, 'le_make_supabase_service_key', 'service_key', 'Supabase backend credential');
+     }
+ 
+     public function render_settings_page() {
+diff --git a/plugins/le-make-sales-portal/includes/class-api-controller.php b/plugins/le-make-sales-portal/includes/class-api-controller.php
+index 8273c30..0f806b9 100644
+--- a/plugins/le-make-sales-portal/includes/class-api-controller.php
++++ b/plugins/le-make-sales-portal/includes/class-api-controller.php
+@@ -1183,6 +1183,8 @@ class LEMakeApiController {
+         $salesman_id = !empty($nas_user_id) ? intval($nas_user_id) : null;
+ 
+         $order_data = array(
++            'order_number'            => !empty($params['order_number']) ? sanitize_text_field($params['order_number']) : null,
++            'idempotency_key'         => !empty($params['idempotency_key']) ? sanitize_text_field($params['idempotency_key']) : null,
+             'reference_bill_no'       => $reference_bill_no,
+             'target_delivery_days'    => $target_delivery_days,
+             'furniture_name'          => $params['furniture_name'] ?? $params['items'][0]['product_name'],
+@@ -1255,12 +1257,21 @@ class LEMakeApiController {
+         $comments = $params['comments'] ?? '';
+         $current_user = wp_get_current_user();
+         $approved_by = $current_user->display_name ?: $current_user->user_login;
++        $is_admin = current_user_can('administrator') || current_user_can('manage_options');
+ 
+         $client = LEMakeNasDbClient::get_instance();
+-        $res = $client->approve_order_version($order_id, $version_number, $approved_by, $comments);
++        $res = $client->approve_order_version($order_id, $version_number, $approved_by, $comments, $is_admin);
+ 
+         if (is_wp_error($res)) {
+-            return new WP_REST_Response(array('error' => $res->get_error_message()), 500);
++            $err_code = $res->get_error_code();
++            $err_data = $res->get_error_data();
++            $status = ($err_code === 'not_found') ? 404 : (in_array($err_code, array('payment_hold_required', 'production_hold'), true) ? 403 : 500);
++            $body = array('error' => $res->get_error_message(), 'code' => $err_code);
++            if (is_array($err_data)) {
++                if (isset($err_data['amount_due'])) $body['amount_due'] = $err_data['amount_due'];
++                if (isset($err_data['production_hold'])) $body['production_hold'] = $err_data['production_hold'];
++            }
++            return new WP_REST_Response($body, $status);
+         }
+ 
+         return rest_ensure_response($res);
+@@ -1453,6 +1464,7 @@ class LEMakeApiController {
+         $client = LEMakeNasDbClient::get_instance();
+         $orders_queue = get_option('le_make_pending_orders_to_nas', array());
+         $files_queue  = get_option('le_make_pending_file_transfers', array());
++        $failed_queue = get_option('le_make_durable_failed_orders', array());
+         $storage_usage = $client->get_supabase_storage_usage();
+         
+         return rest_ensure_response(array(
+@@ -1462,7 +1474,8 @@ class LEMakeApiController {
+             'active_url'         => $client->get_active_url(),
+             'pending_orders'     => count($orders_queue),
+             'pending_files'      => count($files_queue),
+-            'pending_sync_count' => count($orders_queue) + count($files_queue),
++            'pending_failed_orders' => is_array($failed_queue) ? count($failed_queue) : 0,
++            'pending_sync_count' => count($orders_queue) + count($files_queue) + (is_array($failed_queue) ? count($failed_queue) : 0),
+             'supabase_storage'   => array(
+                 'used_mb'  => $storage_usage['total_mb'],
+                 'limit_mb' => 1024,
+@@ -1475,22 +1488,31 @@ class LEMakeApiController {
+         $client = LEMakeNasDbClient::get_instance();
+         $client->resolve_active_endpoint(true);
+         $orders_synced = 0;
++        $failed_orders_recovered = 0;
+         $files_synced  = 0;
+         $backfilled    = 0;
++        $cloud_orders_synced = array('processed' => 0, 'remaining' => 0);
+         $pruned_mb     = 0;
+ 
+         if ($client->is_nas_online()) {
+-            $orders_synced = $client->sync_pending_offline_orders_to_nas();
++            $orders_synced = $client->sync_pending_offline_orders_to_nas(false);
++            $failed_orders_recovered = $client->sync_durable_failed_orders_to_nas();
+             $files_synced  = $client->sync_pending_files_to_nas();
+             $backfilled    = $client->backfill_nas_to_supabase();
++            $cloud_orders_synced = $client->process_pending_supabase_orders();
+             $prune_res     = $client->prune_supabase_storage_to_1gb();
+             $pruned_mb     = $prune_res['freed_mb'] ?? 0;
+         }
+ 
++        $failed_queue = get_option('le_make_durable_failed_orders', array());
+         return rest_ensure_response(array(
+             'nas_online'    => $client->is_nas_online(),
+             'active_tier'   => $client->get_connection_tier(),
+             'orders_synced' => $orders_synced,
++            'failed_orders_recovered' => $failed_orders_recovered,
++            'pending_failed_orders' => is_array($failed_queue) ? count($failed_queue) : 0,
++            'cloud_orders_synced' => $cloud_orders_synced['processed'] ?? 0,
++            'cloud_orders_pending' => $cloud_orders_synced['remaining'] ?? 0,
+             'files_synced'  => $files_synced,
+             'backfilled'    => $backfilled,
+             'pruned_mb'     => $pruned_mb
+@@ -1588,19 +1610,13 @@ class LEMakeApiController {
+ 
+             $headers = array(
+                 'Content-Type' => 'multipart/form-data; boundary=' . $boundary,
++                'X-Subfolder'  => 'make-order-files',
+             );
+             $nas_jwt = $client->get_nas_token();
+             if (!empty($nas_jwt)) {
+                 $headers['Authorization'] = 'Bearer ' . trim($nas_jwt);
+             }
+-            $cf_id = $client->get_cf_id();
+-            $cf_secret = $client->get_cf_secret();
+-            if (!empty($cf_id)) {
+-                $headers['CF-Access-Client-Id'] = $cf_id;
+-            }
+-            if (!empty($cf_secret)) {
+-                $headers['CF-Access-Client-Secret'] = $cf_secret;
+-            }
++            $headers = array_merge($headers, $client->get_approved_cf_headers($nas_storage, array('storage.lenas.me')));
+ 
+             $res = wp_remote_post(rtrim($nas_storage, '/') . '/upload', array(
+                 'method'    => 'POST',
+@@ -1611,7 +1627,11 @@ class LEMakeApiController {
+             ));
+ 
+             if (!is_wp_error($res) && wp_remote_retrieve_response_code($res) < 300) {
+-                $nas_file_url = rtrim($nas_storage, '/') . '/files/' . $unique_name;
++                $upload_body = json_decode(wp_remote_retrieve_body($res), true);
++                $rel_path = is_array($upload_body) && !empty($upload_body['urlPath'])
++                    ? ltrim((string) $upload_body['urlPath'], '/')
++                    : 'make-order-files/' . rawurlencode($unique_name);
++                $nas_file_url = rtrim($nas_storage, '/') . '/files/' . $rel_path;
+ 
+                 // Also keep copy in Supabase Storage and enforce 1GB rolling window
+                 $sb_url = $client->upload_file_to_supabase_storage($unique_name, $file_content, $mime_type);
+@@ -1690,9 +1710,21 @@ class LEMakeApiController {
+         $current_user = wp_get_current_user();
+         $user_roles = (array)$current_user->roles;
+         $is_admin = current_user_can('administrator') || current_user_can('manage_options');
+-        $is_designer = in_array('make_designer', $user_roles, true);
+-        $is_salesman = in_array('make_salesperson', $user_roles, true) || in_array('salesperson', $user_roles, true);
+-        $is_factory = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || current_user_can('update_production_status');
++        $is_designer = in_array('make_designer', $user_roles, true)
++            || in_array('portal_designer', $user_roles, true)
++            || in_array('furniture_designer', $user_roles, true)
++            || user_can($current_user, 'upload_make_drawings')
++            || user_can($current_user, 'alter_make');
++        $is_salesman = in_array('make_salesperson', $user_roles, true)
++            || in_array('portal_salesperson', $user_roles, true)
++            || in_array('showroom_salesperson', $user_roles, true)
++            || in_array('salesperson', $user_roles, true)
++            || user_can($current_user, 'create_make_orders')
++            || user_can($current_user, 'write_make');
++        $is_factory = in_array('make_factory_manager', $user_roles, true)
++            || in_array('portal_factory_manager', $user_roles, true)
++            || in_array('factory_manager', $user_roles, true)
++            || current_user_can('update_production_status');
+ 
+         if (!$is_admin && !$is_designer && !$is_salesman && !$is_factory) {
+             return new WP_REST_Response(array('error' => 'You do not have permission to attach files to orders.'), 403);
+@@ -1722,8 +1754,14 @@ class LEMakeApiController {
+         $current_user = wp_get_current_user();
+         $user_roles = (array)$current_user->roles;
+         $is_admin = current_user_can('administrator') || current_user_can('manage_options');
+-        $is_factory = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || current_user_can('update_production_status');
+-        $is_designer = in_array('make_designer', $user_roles, true);
++        $is_factory = in_array('make_factory_manager', $user_roles, true)
++            || in_array('portal_factory_manager', $user_roles, true)
++            || in_array('factory_manager', $user_roles, true)
++            || current_user_can('update_production_status');
++        $is_designer = in_array('make_designer', $user_roles, true)
++            || in_array('portal_designer', $user_roles, true)
++            || in_array('furniture_designer', $user_roles, true)
++            || user_can($current_user, 'alter_make');
+ 
+         if (!$is_admin && !$is_factory && !$is_designer) {
+             return new WP_REST_Response(array('error' => 'You do not have permission to update production stages.'), 403);
+@@ -1747,9 +1785,15 @@ class LEMakeApiController {
+             $stage = 'Color Ongoing (oven)';
+         }
+ 
+-        // Sequential stage verification
+-        $order_res = $client->request('make_orders?id=eq.' . $order_id . '&select=id,status', 'GET');
+-        $current_status = (!is_wp_error($order_res) && !empty($order_res)) ? ($order_res[0]['status'] ?? '') : '';
++        // Sequential stage verification via public portal request method
++        $order_res = $client->request_portal_data('make_orders?id=eq.' . $order_id . '&select=id,status', 'GET');
++        if (is_wp_error($order_res)) {
++            return new WP_REST_Response(array('error' => $order_res->get_error_message()), 502);
++        }
++        if (empty($order_res) || !is_array($order_res)) {
++            return new WP_REST_Response(array('error' => 'Order not found.'), 404);
++        }
++        $current_status = $order_res[0]['status'] ?? '';
+         if ($current_status === 'Color Ongoing') {
+             $current_status = 'Color Ongoing (oven)';
+         }
+@@ -1784,7 +1828,8 @@ class LEMakeApiController {
+         $res = $client->update_order_stage($order_id, $stage, $note, $photo_url, $updated_by, $user_role_label);
+ 
+         if (is_wp_error($res)) {
+-            return new WP_REST_Response(array('error' => $res->get_error_message()), 500);
++            $status = ($res->get_error_code() === 'production_hold') ? 403 : 500;
++            return new WP_REST_Response(array('error' => $res->get_error_message(), 'code' => $res->get_error_code()), $status);
+         }
+ 
+         return rest_ensure_response($res);
+@@ -1980,13 +2025,9 @@ class LEMakeApiController {
+             $nas_storage = get_option('le_make_nas_storage_url', LEMakeNasDbClient::DEFAULT_TUNNEL_STORAGE);
+             $target_nas_url = rtrim($nas_storage, '/') . '/files/' . $subpath;
+ 
+-            $cf_id = $client->get_cf_id();
+-            $cf_secret = $client->get_cf_secret();
+-            $headers = array();
++            $headers = $client->get_approved_cf_headers($target_nas_url, array('storage.lenas.me'));
+             $nas_token = $client->get_nas_token();
+             if (!empty($nas_token)) $headers['Authorization'] = 'Bearer ' . $nas_token;
+-            if (!empty($cf_id)) $headers['CF-Access-Client-Id'] = trim($cf_id);
+-            if (!empty($cf_secret)) $headers['CF-Access-Client-Secret'] = trim($cf_secret);
+ 
+             $response = wp_remote_get($target_nas_url, array(
+                 'headers'     => $headers,
+@@ -2069,18 +2110,31 @@ class LEMakeApiController {
+             ob_clean();
+         }
+ 
+-        header('Content-Type: ' . $content_type);
+-        header('Content-Length: ' . strlen($body));
+-        header('Content-Disposition: inline; filename="' . sanitize_file_name($file_name) . '"');
+-        // These files can contain internal production drawings; never make
+-        // authenticated media cacheable as public CDN content.
+-        header('Cache-Control: private, no-store, max-age=0');
+-        header('X-Content-Type-Options: nosniff');
++        foreach (self::build_media_proxy_headers($content_type, $file_name, strlen($body)) as $header_name => $header_value) {
++            header($header_name . ': ' . $header_value);
++        }
+ 
+         echo $body;
+         exit;
+     }
+ 
++    public static function build_media_proxy_headers($content_type, $file_name, $content_length) {
++        $is_svg = stripos((string) $content_type, 'svg') !== false
++            || strtolower((string) pathinfo((string) $file_name, PATHINFO_EXTENSION)) === 'svg';
++        $disposition = $is_svg ? 'attachment' : 'inline';
++        $headers = array(
++            'Content-Type'           => (string) $content_type,
++            'Content-Length'         => (string) intval($content_length),
++            'Content-Disposition'    => $disposition . '; filename="' . sanitize_file_name((string) $file_name) . '"',
++            'Cache-Control'          => 'private, no-store, max-age=0',
++            'X-Content-Type-Options' => 'nosniff',
++        );
++        if ($is_svg) {
++            $headers['Content-Security-Policy'] = "sandbox; default-src 'none';";
++        }
++        return $headers;
++    }
++
+     public function request_production_approval(WP_REST_Request $request) {
+         if (!current_user_can('request_make_production_approval') && !current_user_can('manage_options')) return new WP_REST_Response(array('error' => 'You do not have permission to request production approval with an outstanding balance.'), 403);
+         $order_id = intval($request->get_param('id'));
+diff --git a/plugins/le-make-sales-portal/includes/class-nas-db-client.php b/plugins/le-make-sales-portal/includes/class-nas-db-client.php
+index 52e80c9..d6338f3 100644
+--- a/plugins/le-make-sales-portal/includes/class-nas-db-client.php
++++ b/plugins/le-make-sales-portal/includes/class-nas-db-client.php
+@@ -138,6 +138,30 @@ class LEMakeNasDbClient {
+         return !empty($id) ? $id : self::DEFAULT_CF_CLIENT_ID;
+     }
+ 
++    private function decrypt_option_secret($value) {
++        if (!is_string($value) || $value === '') {
++            return '';
++        }
++        if (strpos($value, 'enc:v1:') !== 0) {
++            // Preserve compatibility with secrets provisioned before encrypted settings were added.
++            return $value;
++        }
++        if (!function_exists('wp_salt') || !function_exists('openssl_decrypt')) {
++            return '';
++        }
++        $key_material = wp_salt('auth') . wp_salt('secure_auth');
++        $payload = base64_decode(substr($value, 7), true);
++        if ($key_material === '' || !is_string($payload) || strlen($payload) <= 28) {
++            return '';
++        }
++        $nonce = substr($payload, 0, 12);
++        $tag = substr($payload, 12, 16);
++        $ciphertext = substr($payload, 28);
++        $key = hash('sha256', $key_material, true);
++        $decrypted = openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
++        return is_string($decrypted) ? $decrypted : '';
++    }
++
+     public function get_cf_secret() {
+         if (defined('LE_MAKE_CF_CLIENT_SECRET') && LE_MAKE_CF_CLIENT_SECRET) {
+             return LE_MAKE_CF_CLIENT_SECRET;
+@@ -146,8 +170,8 @@ class LEMakeNasDbClient {
+         if (!empty($env)) {
+             return $env;
+         }
+-        $secret = get_option('le_make_cf_client_secret');
+-        return !empty($secret) ? $secret : self::DEFAULT_CF_CLIENT_SECRET;
++        $secret = $this->decrypt_option_secret((string) get_option('le_make_cf_client_secret'));
++        return $secret !== '' ? $secret : self::DEFAULT_CF_CLIENT_SECRET;
+     }
+ 
+     public function get_service_key() {
+@@ -165,8 +189,8 @@ class LEMakeNasDbClient {
+         if (!empty($env)) {
+             return $env;
+         }
+-        $service = get_option('le_make_supabase_service_key');
+-        if (!empty($service)) {
++        $service = $this->decrypt_option_secret((string) get_option('le_make_supabase_service_key'));
++        if ($service !== '') {
+             return $service;
+         }
+         // Never substitute a publishable/anon key for privileged backend access.
+@@ -291,27 +315,7 @@ class LEMakeNasDbClient {
+             return $env;
+         }
+         $token = get_option('le_make_nas_jwt_token');
+-        if (empty($token)) {
+-            return '';
+-        }
+-        if (strpos($token, 'enc:v1:') !== 0) {
+-            // Preserve compatibility with tokens provisioned before encrypted settings were added.
+-            return $token;
+-        }
+-        if (!function_exists('wp_salt') || !function_exists('openssl_decrypt')) {
+-            return '';
+-        }
+-        $key_material = wp_salt('auth') . wp_salt('secure_auth');
+-        $payload = base64_decode(substr($token, 7), true);
+-        if ($key_material === '' || !is_string($payload) || strlen($payload) <= 28) {
+-            return '';
+-        }
+-        $nonce = substr($payload, 0, 12);
+-        $tag = substr($payload, 12, 16);
+-        $ciphertext = substr($payload, 28);
+-        $key = hash('sha256', $key_material, true);
+-        $decrypted = openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
+-        return is_string($decrypted) ? $decrypted : '';
++        return $this->decrypt_option_secret(is_string($token) ? $token : '');
+     }
+ 
+     /**
+@@ -378,17 +382,47 @@ class LEMakeNasDbClient {
+         return $decoded;
+     }
+ 
++    public static function is_approved_cloudflare_tunnel_url($url, $allowed_hosts = array('db.lenas.me', 'storage.lenas.me')) {
++        if (empty($url) || !is_string($url)) return false;
++        $trimmed = trim($url);
++        if ($trimmed === '' || $trimmed !== $url) return false;
++        $parts = function_exists('wp_parse_url') ? wp_parse_url($trimmed) : parse_url($trimmed);
++        if (!is_array($parts)) return false;
++        $scheme = isset($parts['scheme']) ? strtolower($parts['scheme']) : '';
++        if ($scheme !== 'https') return false;
++        if (!empty($parts['user']) || !empty($parts['pass'])) return false;
++        $host = isset($parts['host']) ? strtolower($parts['host']) : '';
++        if ($host === '') return false;
++        if (isset($parts['port']) && intval($parts['port']) !== 443) return false;
++        $allowed_lower = array_map('strtolower', (array) $allowed_hosts);
++        return in_array($host, $allowed_lower, true);
++    }
++
++    public function get_approved_cf_headers($url, $allowed_hosts = array('db.lenas.me', 'storage.lenas.me')) {
++        if (!self::is_approved_cloudflare_tunnel_url($url, $allowed_hosts)) {
++            return array();
++        }
++        $headers = array();
++        $cf_id = trim((string) $this->get_cf_id());
++        $cf_secret = trim((string) $this->get_cf_secret());
++        if ($cf_id !== '') $headers['CF-Access-Client-Id'] = $cf_id;
++        if ($cf_secret !== '') $headers['CF-Access-Client-Secret'] = $cf_secret;
++        return $headers;
++    }
++
+     public function request_nas($endpoint, $method = 'GET', $body = null, $headers = array()) {
+         $tunnel_url = rtrim(get_option('le_make_nas_tunnel_url', self::DEFAULT_TUNNEL_URL), '/');
+         $url = $tunnel_url . '/' . ltrim($endpoint, '/');
+ 
+-        $req_headers = array_merge(array(
+-            'Accept'                  => 'application/json',
+-            'Content-Type'            => 'application/json',
+-            'Prefer'                  => 'return=representation',
+-            'CF-Access-Client-Id'     => $this->get_cf_id(),
+-            'CF-Access-Client-Secret' => $this->get_cf_secret()
+-        ), $headers);
++        $req_headers = array_merge(
++            array(
++                'Accept'       => 'application/json',
++                'Content-Type' => 'application/json',
++                'Prefer'       => 'return=representation',
++            ),
++            $this->get_approved_cf_headers($url, array('db.lenas.me')),
++            $headers
++        );
+ 
+         $nas_jwt = $this->get_nas_token();
+         if (!empty($nas_jwt) && !isset($req_headers['Authorization'])) {
+@@ -465,8 +499,7 @@ class LEMakeNasDbClient {
+         );
+ 
+         if ($is_tunnel) {
+-            $args['headers']['CF-Access-Client-Id']     = $this->get_cf_id();
+-            $args['headers']['CF-Access-Client-Secret'] = $this->get_cf_secret();
++            $args['headers'] = array_merge($args['headers'], $this->get_approved_cf_headers($url, array('db.lenas.me')));
+         }
+ 
+         $res = wp_remote_get($url . '/make_products?limit=1', $args);
+@@ -502,8 +535,7 @@ class LEMakeNasDbClient {
+         }
+ 
+         if ($this->connection_tier === 'cloudflare_tunnel') {
+-            $req_headers['CF-Access-Client-Id']     = $this->get_cf_id();
+-            $req_headers['CF-Access-Client-Secret'] = $this->get_cf_secret();
++            $req_headers = array_merge($req_headers, $this->get_approved_cf_headers($url, array('db.lenas.me')));
+             $nas_jwt = $this->get_nas_token();
+             if (!empty($nas_jwt) && !isset($req_headers['Authorization'])) {
+                 $req_headers['Authorization'] = 'Bearer ' . $nas_jwt;
+@@ -1146,6 +1178,10 @@ class LEMakeNasDbClient {
+      * If NAS is online: writes to NAS, then mirrors text data to Supabase.
+      * If NAS is offline: writes directly to Supabase and queues for NAS synchronization.
+      */
++    private function preserve_nullable_price($value) {
++        return ($value !== null && $value !== '' && is_numeric($value)) ? floatval($value) : null;
++    }
++
+     public function create_order($order_data, $items = array()) {
+         $order_number = !empty($order_data['order_number'])
+             ? sanitize_text_field($order_data['order_number'])
+@@ -1211,11 +1247,11 @@ class LEMakeNasDbClient {
+             'receiver_phone'          => sanitize_text_field($order_data['receiver_phone'] ?? ''),
+             'special_instructions'    => sanitize_textarea_field($order_data['special_instructions'] ?? ''),
+             'cost_price'              => floatval($order_data['cost_price'] ?? 0),
+-            'sale_price'              => !empty($order_data['sale_price']) ? floatval($order_data['sale_price']) : null,
++            'sale_price'              => $this->preserve_nullable_price($order_data['sale_price'] ?? null),
+             'discount_type'           => !empty($order_data['discount_type']) ? sanitize_text_field($order_data['discount_type']) : null,
+             'discount_value'          => isset($order_data['discount_value']) && $order_data['discount_value'] !== '' ? floatval($order_data['discount_value']) : null,
+             'discount_amount'         => floatval($order_data['discount_amount'] ?? 0),
+-            'final_price'             => isset($order_data['final_price']) && $order_data['final_price'] !== '' ? floatval($order_data['final_price']) : (!empty($order_data['sale_price']) ? floatval($order_data['sale_price']) : null),
++            'final_price'             => isset($order_data['final_price']) && $order_data['final_price'] !== '' ? floatval($order_data['final_price']) : $this->preserve_nullable_price($order_data['sale_price'] ?? null),
+             'money_received'          => floatval($order_data['money_received'] ?? 0),
+             'amount_due'              => floatval($order_data['amount_due'] ?? 0),
+             'payment_status'          => sanitize_text_field($order_data['payment_status'] ?? 'unpaid'),
+@@ -1228,46 +1264,52 @@ class LEMakeNasDbClient {
+             'created_at'              => current_time('mysql', 1)
+         );
+ 
+-        // CANONICAL PRIMARY WRITE: Attempt Supabase Cloud first
+-        $sb_res = $this->create_order_on_supabase($payload, $items, false);
+-        if (!is_wp_error($sb_res) && !empty($sb_res['success'])) {
+-            $order_id = $sb_res['id'];
++        // PRIMARY WRITE: TrueNAS PostgreSQL is canonical; Supabase is text-only failover/backup.
++        $nas_res = $this->create_order_on_nas($payload, $items);
++        if (!is_wp_error($nas_res) && !empty($nas_res['success'])) {
++            $order_id = $nas_res['id'];
+ 
+-            // Asynchronously / secondary mirror to TrueNAS if online (non-blocking)
+-            $this->mirror_order_to_nas($payload, $items, $order_id);
++            // Secondary mirror to Supabase (non-blocking if Supabase is unavailable or over quota)
++            $cloud_mirror = $this->mirror_order_to_supabase_text($payload, $items);
++            if (is_wp_error($cloud_mirror) || !$cloud_mirror) {
++                $this->queue_order_for_supabase_mirror($payload, $items);
++            }
+ 
+             return array(
+                 'success'             => true,
+                 'id'                  => $order_id,
+                 'order_number'        => $order_number,
+-                'status'              => 'persisted',
+-                'canonical_authority' => 'supabase',
++                'status'              => (is_wp_error($cloud_mirror) || !$cloud_mirror) ? 'sync_pending' : 'persisted',
++                'canonical_authority' => 'nas',
+                 'persisted_canonical' => true,
+-                'data_source'         => 'supabase_canonical'
++                'data_source'         => 'nas_primary',
++                'cloud_sync_pending'  => (is_wp_error($cloud_mirror) || !$cloud_mirror),
++                'warning'             => (is_wp_error($cloud_mirror) || !$cloud_mirror)
++                    ? 'Order is saved on the NAS. Cloud replication is queued and will retry automatically.'
++                    : ''
+             );
+         }
+ 
+-        // FALLBACK BUFFER WRITE: Supabase Cloud unavailable, buffer locally to TrueNAS
+-        $nas_res = $this->create_order_on_nas($payload, $items);
+-        if (!is_wp_error($nas_res) && !empty($nas_res['success'])) {
+-            // Enqueue into durable WordPress retry queue for replay to Supabase
+-            $queue = get_option('le_make_pending_orders_to_supabase', array());
+-            $queue[] = array(
+-                'payload'    => self::sanitize_log_data($payload),
+-                'items'      => $items,
+-                'created_at' => time()
+-            );
+-            update_option('le_make_pending_orders_to_supabase', $queue);
++        // Fail closed for online schema/validation/conflict errors rather than diverging into Supabase.
++        $nas_err_code = is_wp_error($nas_res) ? (string) $nas_res->get_error_code() : '';
++        $is_nas_outage = in_array($nas_err_code, array('nas_error_401', 'nas_error_403', 'db_connection_error', 'http_request_failed'), true)
++            || preg_match('/^nas_error_5\d\d$/', $nas_err_code);
++        if (is_wp_error($nas_res) && !$is_nas_outage) {
++            return new WP_Error('nas_order_rejected', 'The primary NAS database rejected this order: ' . $nas_res->get_error_message());
++        }
+ 
++        // FALLBACK BUFFER WRITE: NAS unreachable, persist to Supabase Cloud and queue for NAS recovery
++        $sb_res = $this->create_order_on_supabase($payload, $items, true);
++        if (!is_wp_error($sb_res) && !empty($sb_res['success'])) {
+             return array(
+                 'success'             => true,
+-                'id'                  => $nas_res['id'],
++                'id'                  => $sb_res['id'],
+                 'order_number'        => $order_number,
+                 'status'              => 'buffered',
+-                'canonical_authority' => 'buffered_nas',
++                'canonical_authority' => 'buffered_supabase',
+                 'persisted_canonical' => false,
+-                'data_source'         => 'nas_buffer',
+-                'warning'             => 'Order buffered to local storage; canonical cloud synchronization pending.'
++                'data_source'         => 'supabase_fallback',
++                'warning'             => 'Order is saved in Supabase fallback. NAS synchronization is queued.'
+             );
+         }
+ 
+@@ -1275,13 +1317,14 @@ class LEMakeNasDbClient {
+         $sb_err = is_wp_error($sb_res) ? $sb_res->get_error_message() : 'Supabase write rejected';
+         $nas_err = is_wp_error($nas_res) ? $nas_res->get_error_message() : 'NAS buffer write rejected';
+ 
+-        // Preserve failed order in durable dead-letter queue for administrator recovery
++        // Preserve failed order in durable dead-letter queue with intact business fields
+         $failed_queue = get_option('le_make_durable_failed_orders', array());
++        if (!is_array($failed_queue)) $failed_queue = array();
+         $failed_queue[] = array(
+             'order_number' => $order_number,
+-            'payload'      => self::sanitize_log_data($payload),
++            'payload'      => $payload,
+             'items'        => $items,
+-            'errors'       => array('supabase' => $sb_err, 'nas' => $nas_err),
++            'errors'       => array('supabase' => self::sanitize_log_data($sb_err), 'nas' => self::sanitize_log_data($nas_err)),
+             'timestamp'    => time(),
+             'status'       => 'FAILED_ESCALATED'
+         );
+@@ -1290,6 +1333,48 @@ class LEMakeNasDbClient {
+         return new WP_Error('order_creation_failed', 'Failed to persist order: Cloud (' . esc_html($sb_err) . '), NAS (' . esc_html($nas_err) . '). Order preserved in durable recovery queue.');
+     }
+ 
++    private function queue_order_for_supabase_mirror($payload, $items) {
++        $queue = get_option('le_make_pending_orders_to_supabase', array());
++        if (!is_array($queue)) $queue = array();
++        $order_number = $payload['order_number'] ?? '';
++        foreach ($queue as $queued) {
++            if ($order_number && is_array($queued) && ($queued['payload']['order_number'] ?? '') === $order_number) {
++                return;
++            }
++        }
++        $queue[] = array(
++            'payload'    => $payload,
++            'items'      => $items,
++            'created_at' => time(),
++            'source'     => 'nas_primary'
++        );
++        update_option('le_make_pending_orders_to_supabase', $queue);
++    }
++
++    public function process_pending_supabase_orders() {
++        $queue = get_option('le_make_pending_orders_to_supabase', array());
++        if (empty($queue) || !is_array($queue)) {
++            return array('processed' => 0, 'remaining' => 0);
++        }
++        $processed = 0;
++        $remaining = array();
++        foreach ($queue as $item) {
++            if (!is_array($item)) { $remaining[] = $item; continue; }
++            $payload = $item['payload'] ?? array();
++            $items = is_array($item['items'] ?? null) ? $item['items'] : array();
++            $order_number = (string) ($payload['order_number'] ?? '');
++            if ($order_number === '') { $remaining[] = $item; continue; }
++            $res = $this->mirror_order_to_supabase_text($payload, $items);
++            if (!is_wp_error($res) && $res) {
++                $processed++;
++            } else {
++                $remaining[] = $item;
++            }
++        }
++        update_option('le_make_pending_orders_to_supabase', $remaining);
++        return array('processed' => $processed, 'remaining' => count($remaining));
++    }
++
+     /**
+      * Mirrors an order to TrueNAS NAS storage (secondary replication)
+      */
+@@ -1309,32 +1394,67 @@ class LEMakeNasDbClient {
+ 
+     private function queue_order_for_nas_mirror($payload, $items) {
+         $queue = get_option('le_make_pending_orders_to_nas', array());
++        if (!is_array($queue)) $queue = array();
+         $order_number = $payload['order_number'] ?? '';
+         foreach ($queue as $queued) {
+-            if ($order_number && ($queued['payload']['order_number'] ?? '') === $order_number) {
++            if ($order_number && is_array($queued) && ($queued['payload']['order_number'] ?? '') === $order_number) {
+                 return;
+             }
+         }
+         $queue[] = array(
+-            'payload' => self::sanitize_log_data($payload),
+-            'items'   => self::sanitize_log_data($items),
++            'payload' => $payload,
++            'items'   => $items,
+             'created' => time(),
+             'source'  => 'supabase_canonical'
+         );
+         update_option('le_make_pending_orders_to_nas', $queue);
+     }
+ 
++    private function rollback_created_order($target, $order_id) {
++        $request = 'supabase' === $target ? 'request_supabase' : 'request_nas';
++        $errors = array();
++        foreach (array('make_order_items', 'make_order_payments', 'make_order_updates') as $table) {
++            $result = $this->{$request}($table . '?order_id=eq.' . intval($order_id), 'DELETE');
++            if (is_wp_error($result)) $errors[] = $table . ': ' . $result->get_error_message();
++        }
++        $result = $this->{$request}('make_orders?id=eq.' . intval($order_id), 'DELETE');
++        if (is_wp_error($result)) $errors[] = 'make_orders: ' . $result->get_error_message();
++        return implode('; ', $errors);
++    }
++
+     /**
+      * Writes order directly to TrueNAS PostgREST container
+      */
+     public function create_order_on_nas($payload, $items = array()) {
++        $order_number = (string) ($payload['order_number'] ?? '');
++        if ($order_number === '') {
++            return new WP_Error('nas_order_number_missing', 'Cannot create an order without its stable order number.');
++        }
++
++        $existing = $this->request_nas('make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=id&limit=1', 'GET');
++        if (is_wp_error($existing)) {
++            return $existing;
++        }
++        if (!empty($existing[0]['id'])) {
++            return new WP_Error('nas_order_conflict', 'An order with this order number already exists on the NAS; duplicate creation was blocked.');
++        }
++
+         $order_res = $this->request_nas('make_orders', 'POST', $payload);
+         if (is_wp_error($order_res)) {
+-            return $order_res;
++            $confirmed = $this->request_nas('make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=id&limit=1', 'GET');
++            if (is_wp_error($confirmed) || empty($confirmed[0]['id'])) {
++                return $order_res;
++            }
++            $created_order = $confirmed[0];
++        } else {
++            $created_order = is_array($order_res) && !empty($order_res) ? $order_res[0] : array();
+         }
+ 
+-        $created_order = is_array($order_res) && !empty($order_res) ? $order_res[0] : array();
+         $order_id = $created_order['id'] ?? null;
++        if (!$order_id) {
++            $confirmed = $this->request_nas('make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=id&limit=1', 'GET');
++            $order_id = !is_wp_error($confirmed) && !empty($confirmed[0]['id']) ? $confirmed[0]['id'] : null;
++        }
+ 
+         if ($order_id && !empty($items) && is_array($items)) {
+             $items_payload = array();
+@@ -1353,9 +1473,9 @@ class LEMakeNasDbClient {
+                     'size_label'        => sanitize_text_field($dim_text ?? ''),
+                     'color_name'        => sanitize_text_field($item['color_name'] ?? ''),
+                     'quantity'          => intval($item['quantity'] ?? 1),
+-                    'salesperson_note'  => sanitize_textarea_field($item['notes'] ?? ''),
++                    'salesperson_note'  => sanitize_textarea_field($item['notes'] ?? ($item['salesperson_note'] ?? '')),
+                     'item_cost_price'   => floatval($item['item_cost_price'] ?? 0),
+-                    'item_sale_price'   => !empty($item['item_sale_price']) ? floatval($item['item_sale_price']) : null,
++                    'item_sale_price'   => $this->preserve_nullable_price($item['item_sale_price'] ?? null),
+                     'discount_type'     => !empty($item['discount_type']) ? sanitize_text_field($item['discount_type']) : null,
+                     'discount_value'    => isset($item['discount_value']) && $item['discount_value'] !== '' ? floatval($item['discount_value']) : null,
+                     'discount_amount'   => floatval($item['discount_amount'] ?? 0),
+@@ -1369,7 +1489,11 @@ class LEMakeNasDbClient {
+             }
+ 
+             if (!empty($items_payload)) {
+-                $this->request_nas('make_order_items', 'POST', $items_payload);
++                $items_res = $this->request_nas('make_order_items', 'POST', $items_payload);
++                if (is_wp_error($items_res)) {
++                    $rollback_error = $this->rollback_created_order('nas', $order_id);
++                    return new WP_Error('nas_order_items_failed', 'The NAS order was rolled back because its items could not be saved: ' . $items_res->get_error_message() . ($rollback_error ? ' Rollback also reported: ' . $rollback_error : ''));
++                }
+             }
+         }
+ 
+@@ -1382,7 +1506,15 @@ class LEMakeNasDbClient {
+                 'notes'          => 'Initial payment recorded at order placement',
+                 'received_by'    => sanitize_text_field($payload['salesperson_name'] ?? 'Portal')
+             );
+-            $this->request_nas('make_order_payments', 'POST', $pay_row);
++            $payment_res = $this->request_nas('make_order_payments', 'POST', $pay_row);
++            if (is_wp_error($payment_res)) {
++                $rollback_error = $this->rollback_created_order('nas', $order_id);
++                return new WP_Error('nas_order_payment_failed', 'The NAS order was rolled back because its initial payment could not be saved: ' . $payment_res->get_error_message() . ($rollback_error ? ' Rollback also reported: ' . $rollback_error : ''));
++            }
++        }
++
++        if (!$order_id) {
++            return new WP_Error('nas_order_missing_id', 'The NAS accepted the order but did not return its identifier.');
+         }
+ 
+         return array(
+@@ -1392,46 +1524,6 @@ class LEMakeNasDbClient {
+         );
+     }
+ 
+-    /**
+-     * Replays durable pending orders from TrueNAS buffer to Supabase Cloud
+-     */
+-    public function process_pending_supabase_orders() {
+-        $queue = get_option('le_make_pending_orders_to_supabase', array());
+-        if (empty($queue) || !is_array($queue)) {
+-            return array('processed' => 0, 'remaining' => 0);
+-        }
+-
+-        $processed = 0;
+-        $remaining = array();
+-
+-        foreach ($queue as $item) {
+-            $payload = $item['payload'] ?? array();
+-            $items = $item['items'] ?? array();
+-            $order_number = $payload['order_number'] ?? '';
+-
+-            if (empty($order_number)) {
+-                continue;
+-            }
+-
+-            // Check idempotency: does order already exist in Supabase?
+-            $check = $this->request_supabase('make_orders?order_number=eq.' . urlencode($order_number) . '&select=id&limit=1', 'GET');
+-            if (!is_wp_error($check) && !empty($check)) {
+-                $processed++;
+-                continue;
+-            }
+-
+-            $res = $this->create_order_on_supabase($payload, $items, false);
+-            if (!is_wp_error($res) && !empty($res['success'])) {
+-                $processed++;
+-            } else {
+-                $remaining[] = $item;
+-            }
+-        }
+-
+-        update_option('le_make_pending_orders_to_supabase', $remaining);
+-        return array('processed' => $processed, 'remaining' => count($remaining));
+-    }
+-
+     /**
+      * Stores order directly to Supabase Cloud with full columns + items when NAS is offline
+      */
+@@ -1484,8 +1576,8 @@ class LEMakeNasDbClient {
+             'receiver_phone'          => $payload['receiver_phone'],
+             'special_instructions'    => $payload['special_instructions'],
+             'cost_price'              => $payload['cost_price'],
+-            'sale_price'              => $payload['sale_price'],
+-            'custom_price'            => $payload['sale_price'] ?? $payload['cost_price'] ?? 0,
++            'sale_price'              => $this->preserve_nullable_price($payload['sale_price'] ?? null),
++            'custom_price'            => $this->preserve_nullable_price($payload['sale_price'] ?? null) ?? floatval($payload['cost_price'] ?? 0),
+             'current_stage'           => 'Work in process',
+             'invoice_attachment_urls' => $payload['invoice_attachment_urls'] ?? array(),
+             'pdf_urls'                => $payload['pdf_urls'] ?? array(),
+@@ -1519,7 +1611,7 @@ class LEMakeNasDbClient {
+                     'quantity'          => intval($it['quantity'] ?? 1),
+                     'salesperson_note'  => sanitize_textarea_field($it['notes'] ?? ''),
+                     'item_cost_price'   => floatval($it['item_cost_price'] ?? 0),
+-                    'item_sale_price'   => !empty($it['item_sale_price']) ? floatval($it['item_sale_price']) : null,
++                    'item_sale_price'   => $this->preserve_nullable_price($it['item_sale_price'] ?? null),
+                     'is_customized'     => $is_cust,
+                     'custom_dimensions' => $it['custom_dimensions'] ?? ($is_cust ? $dim_text : null)
+                 );
+@@ -1567,22 +1659,22 @@ class LEMakeNasDbClient {
+      */
+     public function mirror_order_to_supabase_text($payload, $items) {
+         $custom_details = array(
+-            'order_number'            => $payload['order_number'],
++            'order_number'            => $payload['order_number'] ?? '',
+             'reference_bill_no'       => $payload['reference_bill_no'] ?? null,
+             'target_delivery_days'    => $payload['target_delivery_days'] ?? null,
+-            'customer_name'           => $payload['customer_name'],
+-            'customer_phone'          => $payload['customer_phone'],
+-            'customer_email'          => $payload['customer_email'],
+-            'shipping_address'        => $payload['shipping_address'],
+-            'delivery_address'        => $payload['delivery_address'] ?? $payload['shipping_address'],
+-            'location_landmark'       => $payload['location_landmark'],
+-            'receiver_name'           => $payload['receiver_name'],
+-            'receiver_phone'          => $payload['receiver_phone'],
+-            'special_instructions'    => $payload['special_instructions'],
+-            'cost_price'              => $payload['cost_price'],
+-            'sale_price'              => $payload['sale_price'],
+-            'target_delivery_date'    => $payload['target_delivery_date'],
+-            'requested_delivery_date' => $payload['requested_delivery_date'],
++            'customer_name'           => $payload['customer_name'] ?? '',
++            'customer_phone'          => $payload['customer_phone'] ?? '',
++            'customer_email'          => $payload['customer_email'] ?? '',
++            'shipping_address'        => $payload['shipping_address'] ?? '',
++            'delivery_address'        => $payload['delivery_address'] ?? ($payload['shipping_address'] ?? ''),
++            'location_landmark'       => $payload['location_landmark'] ?? '',
++            'receiver_name'           => $payload['receiver_name'] ?? '',
++            'receiver_phone'          => $payload['receiver_phone'] ?? '',
++            'special_instructions'    => $payload['special_instructions'] ?? '',
++            'cost_price'              => $payload['cost_price'] ?? 0,
++            'sale_price'              => $this->preserve_nullable_price($payload['sale_price'] ?? null),
++            'target_delivery_date'    => $payload['target_delivery_date'] ?? null,
++            'requested_delivery_date' => $payload['requested_delivery_date'] ?? null,
+             'salesman_id'             => $payload['salesman_id'] ?? null,
+             'salesperson_name'        => $payload['salesperson_name'] ?? '',
+             'items'                   => $items,
+@@ -1590,37 +1682,37 @@ class LEMakeNasDbClient {
+         );
+ 
+         $supabase_payload = array(
+-            'order_number'            => $payload['order_number'],
+-            'furniture_name'          => $payload['furniture_name'],
+-            'description'             => $payload['description'],
+-            'quantity'                => $payload['quantity'],
+-            'designer_name'           => $payload['designer_name'],
+-            'status'                  => 'Placed',
+-            'priority'                => $payload['priority'],
+-            'delivery_date'           => $payload['target_delivery_date'],
+-            'target_delivery_date'    => $payload['target_delivery_date'],
+-            'requested_delivery_date' => $payload['requested_delivery_date'],
++            'order_number'            => $payload['order_number'] ?? '',
++            'furniture_name'          => $payload['furniture_name'] ?? 'Custom Order',
++            'description'             => $payload['description'] ?? '',
++            'quantity'                => intval($payload['quantity'] ?? 1),
++            'designer_name'           => $payload['designer_name'] ?? 'Designer Review',
++            'status'                  => $payload['status'] ?? 'Placed',
++            'priority'                => $payload['priority'] ?? 'Normal',
++            'delivery_date'           => $payload['target_delivery_date'] ?? ($payload['delivery_date'] ?? null),
++            'target_delivery_date'    => $payload['target_delivery_date'] ?? null,
++            'requested_delivery_date' => $payload['requested_delivery_date'] ?? null,
+             'salesman_id'             => null,
+-            'salesperson_name'        => $payload['salesperson_name'],
+-            'customer_id'             => $payload['customer_id'] ?? null,
+-            'customer_name'           => $payload['customer_name'],
+-            'customer_phone'          => $payload['customer_phone'],
+-            'customer_email'          => $payload['customer_email'],
+-            'shipping_address'        => $payload['shipping_address'],
+-            'delivery_address'        => $payload['delivery_address'] ?? $payload['shipping_address'],
+-            'location_landmark'       => $payload['location_landmark'],
+-            'receiver_name'           => $payload['receiver_name'],
+-            'receiver_phone'          => $payload['receiver_phone'],
+-            'special_instructions'    => $payload['special_instructions'],
+-            'cost_price'              => $payload['cost_price'],
+-            'sale_price'              => $payload['sale_price'],
+-            'custom_price'            => $payload['sale_price'] ?? $payload['cost_price'] ?? 0,
++            'salesperson_name'        => $payload['salesperson_name'] ?? '',
++            'customer_id'             => null,
++            'customer_name'           => $payload['customer_name'] ?? '',
++            'customer_phone'          => $payload['customer_phone'] ?? '',
++            'customer_email'          => $payload['customer_email'] ?? '',
++            'shipping_address'        => $payload['shipping_address'] ?? '',
++            'delivery_address'        => $payload['delivery_address'] ?? ($payload['shipping_address'] ?? ''),
++            'location_landmark'       => $payload['location_landmark'] ?? '',
++            'receiver_name'           => $payload['receiver_name'] ?? '',
++            'receiver_phone'          => $payload['receiver_phone'] ?? '',
++            'special_instructions'    => $payload['special_instructions'] ?? '',
++            'cost_price'              => $payload['cost_price'] ?? 0,
++            'sale_price'              => $this->preserve_nullable_price($payload['sale_price'] ?? null),
++            'custom_price'            => $this->preserve_nullable_price($payload['sale_price'] ?? null) ?? floatval($payload['cost_price'] ?? 0),
+             'current_stage'           => $payload['current_stage'] ?? 'Work in process',
+             'invoice_attachment_urls' => $payload['invoice_attachment_urls'] ?? array(),
+             'pdf_urls'                => $payload['pdf_urls'] ?? array(),
+-            'approval_status'         => 'awaiting_designer',
+-            'current_version'         => 1,
+-            'is_approved'             => true,
++            'approval_status'         => $payload['approval_status'] ?? 'awaiting_designer',
++            'current_version'         => $payload['current_version'] ?? 1,
++            'is_approved'             => $payload['is_approved'] ?? true,
+             'custom_details'          => $custom_details
+         );
+ 
+@@ -1647,7 +1739,7 @@ class LEMakeNasDbClient {
+                     'quantity'          => intval($it['quantity'] ?? 1),
+                     'salesperson_note'  => sanitize_textarea_field($it['notes'] ?? ''),
+                     'item_cost_price'   => floatval($it['item_cost_price'] ?? 0),
+-                    'item_sale_price'   => !empty($it['item_sale_price']) ? floatval($it['item_sale_price']) : null,
++                    'item_sale_price'   => $this->preserve_nullable_price($it['item_sale_price'] ?? null),
+                     'is_customized'     => $is_cust,
+                     'custom_dimensions' => $it['custom_dimensions'] ?? ($is_cust ? $dim_text : null)
+                 );
+@@ -1799,10 +1891,87 @@ class LEMakeNasDbClient {
+         );
+     }
+ 
++    /** Normalize a queued or cloud order item into NAS make_order_items schema. */
++    private function normalize_pending_order_item_for_nas($it, $order_id, $product_id_map = array()) {
++        $is_cust = !empty($it['is_customized']);
++        $dim_text = $it['size_label'] ?? $it['dimensions_text'] ?? null;
++        $src_pid = intval($it['product_id'] ?? 0);
++        $mapped_pid = ($src_pid > 0 && array_key_exists($src_pid, $product_id_map)) ? $product_id_map[$src_pid] : null;
++        $row = array(
++            'order_id'              => $order_id,
++            'product_id'            => $mapped_pid,
++            'requestion_item_id'    => null,
++            'spec_id'               => null,
++            'size_id'               => null,
++            'color_id'              => null,
++            'product_name'          => sanitize_text_field($it['product_name'] ?? 'Custom Item'),
++            'spec_name'             => sanitize_text_field($it['spec_name'] ?? ''),
++            'size_label'            => sanitize_text_field($dim_text ?? ''),
++            'color_name'            => sanitize_text_field($it['color_name'] ?? ''),
++            'quantity'              => max(1, intval($it['quantity'] ?? 1)),
++            'salesperson_note'      => sanitize_textarea_field($it['salesperson_note'] ?? ($it['notes'] ?? '')),
++            'item_cost_price'       => floatval($it['item_cost_price'] ?? 0),
++            'item_sale_price'       => $this->preserve_nullable_price($it['item_sale_price'] ?? null),
++            'is_customized'         => $is_cust,
++            'custom_dimensions'     => $it['custom_dimensions'] ?? ($is_cust ? $dim_text : null),
++            'technical_drawing_url' => !empty($it['technical_drawing_url']) ? esc_url_raw($it['technical_drawing_url']) : null
++        );
++        if (array_key_exists('discount_type', $it)) {
++            $row['discount_type'] = !empty($it['discount_type']) ? sanitize_text_field($it['discount_type']) : null;
++        }
++        if (array_key_exists('discount_value', $it)) {
++            $row['discount_value'] = ($it['discount_value'] !== null && $it['discount_value'] !== '') ? floatval($it['discount_value']) : null;
++        }
++        if (array_key_exists('discount_amount', $it)) {
++            $row['discount_amount'] = floatval($it['discount_amount'] ?? 0);
++        }
++        if (array_key_exists('final_item_price', $it)) {
++            $row['final_item_price'] = $this->preserve_nullable_price($it['final_item_price']);
++        }
++        return $row;
++    }
++
++    /** Best-effort resolution of product IDs for queued offline orders without blocking healthy NAS recovery. */
++    private function resolve_pending_product_ids_for_nas($items, $from_supabase = false) {
++        $ids = array_values(array_unique(array_filter(array_map(static function($it) {
++            return intval($it['product_id'] ?? 0);
++        }, (array) $items))));
++        if (empty($ids)) return array();
++
++        $mapping = array();
++        if ($from_supabase) {
++            $cloud_products = $this->request_supabase('make_products?id=in.(' . implode(',', $ids) . ')&select=id,product_code', 'GET');
++            if (!is_wp_error($cloud_products) && is_array($cloud_products)) {
++                foreach ($cloud_products as $cp) {
++                    $cid = intval($cp['id'] ?? 0);
++                    $code = (string) ($cp['product_code'] ?? '');
++                    if ($cid > 0 && $code !== '') {
++                        $nas = $this->request_nas('make_products?product_code=eq.' . rawurlencode($code) . '&select=id&limit=1', 'GET');
++                        if (!is_wp_error($nas) && !empty($nas[0]['id'])) {
++                            $mapping[$cid] = intval($nas[0]['id']);
++                        }
++                    }
++                }
++            }
++        }
++        $nas_existing = $this->request_nas('make_products?id=in.(' . implode(',', $ids) . ')&select=id', 'GET');
++        if (!is_wp_error($nas_existing) && is_array($nas_existing)) {
++            foreach ($nas_existing as $np) {
++                $nid = intval($np['id'] ?? 0);
++                if ($nid > 0 && !isset($mapping[$nid])) {
++                    $mapping[$nid] = $nid;
++                }
++            }
++        }
++        return $mapping;
++    }
++
+     /**
+-     * Drains pending offline orders to NAS PostgreSQL when NAS reconnects
++     * Drains pending offline orders to NAS PostgreSQL when NAS reconnects.
++     * Prefers current cloud snapshot when Supabase is healthy, and falls back cleanly
++     * to the preserved local payload/items if Supabase returns 401/402/error.
+      */
+-    public function sync_pending_offline_orders_to_nas() {
++    public function sync_pending_offline_orders_to_nas($include_durable_failed = true) {
+         if (!$this->is_nas_online) {
+             $this->resolve_active_endpoint(true);
+         }
+@@ -1811,49 +1980,198 @@ class LEMakeNasDbClient {
+         }
+ 
+         $queue = get_option('le_make_pending_orders_to_nas', array());
+-        if (empty($queue)) {
+-            return 0;
+-        }
+-
+         $synced_count = 0;
+         $remaining = array();
+ 
+-        foreach ($queue as $item) {
+-            $order_res = $this->request_nas('make_orders', 'POST', $item['payload']);
+-            if (!is_wp_error($order_res) && !empty($order_res[0]['id'])) {
+-                $order_id = $order_res[0]['id'];
+-                if (!empty($item['items'])) {
++        if (!empty($queue) && is_array($queue)) {
++            foreach ($queue as $item) {
++                if (!is_array($item)) {
++                    $remaining[] = $item;
++                    continue;
++                }
++                $queued_payload = is_array($item['payload'] ?? null) ? $item['payload'] : array();
++                $order_number = sanitize_text_field((string) ($queued_payload['order_number'] ?? ($item['order_number'] ?? '')));
++                if ($order_number === '') {
++                    $remaining[] = $item;
++                    continue;
++                }
++
++                // Prefer latest Supabase snapshot if healthy, but NEVER fail healthy NAS recovery on cloud errors (401/402).
++                $cloud_snapshot = $this->request_supabase(
++                    'make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=*,items:make_order_items(*),updates:make_order_updates(*),payments:make_order_payments(*)&limit=1',
++                    'GET'
++                );
++                $from_supabase = (!is_wp_error($cloud_snapshot) && !empty($cloud_snapshot[0]));
++                if ($from_supabase) {
++                    $source_order = $cloud_snapshot[0];
++                    $source_items = is_array($source_order['items'] ?? null) ? $source_order['items'] : array();
++                    $source_updates = is_array($source_order['updates'] ?? null) ? $source_order['updates'] : array();
++                    $source_payments = is_array($source_order['payments'] ?? null) ? $source_order['payments'] : array();
++                } else {
++                    if (empty($queued_payload)) {
++                        $remaining[] = $item;
++                        continue;
++                    }
++                    $source_order = $queued_payload;
++                    $source_items = is_array($item['items'] ?? null) ? $item['items'] : array();
++                    $source_updates = is_array($item['updates'] ?? null) ? $item['updates'] : array();
++                    $source_payments = is_array($item['payments'] ?? null) ? $item['payments'] : array();
++                }
++
++                // Idempotency guard: never create duplicate header rows on NAS
++                $existing = $this->request_nas('make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=id,order_number&limit=1', 'GET');
++                if (is_wp_error($existing)) {
++                    $remaining[] = $item;
++                    continue;
++                }
++                if (!empty($existing[0]['id'])) {
++                    $target_id = intval($existing[0]['id']);
++                    $target_items = $this->request_nas('make_order_items?order_id=eq.' . $target_id . '&select=id&limit=1000', 'GET');
++                    if (!is_wp_error($target_items) && is_array($target_items) && count($target_items) === count($source_items)) {
++                        $synced_count++;
++                        continue;
++                    }
++                    $remaining[] = $item;
++                    continue;
++                }
++
++                $nas_order = $source_order;
++                unset($nas_order['id'], $nas_order['items'], $nas_order['updates'], $nas_order['payments']);
++                $nas_order['customer_id'] = null;
++                $nas_order['salesman_id'] = null;
++                $order_res = $this->request_nas('make_orders', 'POST', $nas_order);
++                $order_id = (!is_wp_error($order_res) && !empty($order_res[0]['id'])) ? intval($order_res[0]['id']) : 0;
++                if (!$order_id) {
++                    $remaining[] = $item;
++                    continue;
++                }
++
++                $product_id_map = $this->resolve_pending_product_ids_for_nas($source_items, $from_supabase);
++                $write_error = '';
++                if (!empty($source_items)) {
+                     $items_payload = array();
+-                    foreach ($item['items'] as $it) {
+-                        $is_cust = !empty($it['is_customized']);
+-                        $dim_text = $it['dimensions_text'] ?? $it['size_label'] ?? null;
+-                        $items_payload[] = array(
+-                            'order_id'          => $order_id,
+-                            'product_name'      => sanitize_text_field($it['product_name']),
+-                            'spec_name'         => sanitize_text_field($it['spec_name'] ?? ''),
+-                            'size_label'        => sanitize_text_field($dim_text ?? ''),
+-                            'color_name'        => sanitize_text_field($it['color_name'] ?? ''),
+-                            'quantity'          => intval($it['quantity'] ?? 1),
+-                            'salesperson_note'  => sanitize_textarea_field($it['notes'] ?? ''),
+-                            'item_cost_price'   => floatval($it['item_cost_price'] ?? 0),
+-                            'item_sale_price'   => !empty($it['item_sale_price']) ? floatval($it['item_sale_price']) : null,
+-                            'is_customized'     => $is_cust,
+-                            'custom_dimensions' => $it['custom_dimensions'] ?? ($is_cust ? $dim_text : null),
+-                            'technical_drawing_url' => !empty($it['technical_drawing_url']) ? esc_url_raw($it['technical_drawing_url']) : null
+-                        );
++                    foreach ($source_items as $it) {
++                        $items_payload[] = $this->normalize_pending_order_item_for_nas($it, $order_id, $product_id_map);
+                     }
+-                    $this->request_nas('make_order_items', 'POST', $items_payload);
++                    $res_items = $this->request_nas('make_order_items', 'POST', $items_payload);
++                    if (is_wp_error($res_items)) $write_error = 'items: ' . $res_items->get_error_message();
+                 }
++                if ($write_error === '' && !empty($source_updates)) {
++                    $updates_payload = array();
++                    foreach ($source_updates as $up) {
++                        unset($up['id'], $up['order_id']);
++                        $up['order_id'] = $order_id;
++                        $updates_payload[] = $up;
++                    }
++                    $res_up = $this->request_nas('make_order_updates', 'POST', $updates_payload);
++                    if (is_wp_error($res_up)) $write_error = 'updates: ' . $res_up->get_error_message();
++                }
++                if ($write_error === '') {
++                    if (!empty($source_payments)) {
++                        $payments_payload = array();
++                        foreach ($source_payments as $pm) {
++                            unset($pm['id'], $pm['order_id']);
++                            $pm['order_id'] = $order_id;
++                            $payments_payload[] = $pm;
++                        }
++                        $res_pm = $this->request_nas('make_order_payments', 'POST', $payments_payload);
++                        if (is_wp_error($res_pm)) $write_error = 'payments: ' . $res_pm->get_error_message();
++                    } elseif (!empty($nas_order['money_received']) && floatval($nas_order['money_received']) > 0) {
++                        $res_pm = $this->request_nas('make_order_payments', 'POST', array(
++                            'order_id'       => $order_id,
++                            'amount'         => floatval($nas_order['money_received']),
++                            'payment_method' => 'CASH',
++                            'reference'      => $nas_order['reference_bill_no'] ?? null,
++                            'notes'          => 'Initial payment recorded at order placement',
++                            'received_by'    => sanitize_text_field($nas_order['salesperson_name'] ?? 'Portal')
++                        ));
++                        if (is_wp_error($res_pm)) $write_error = 'payment: ' . $res_pm->get_error_message();
++                    }
++                }
++
++                if ($write_error !== '') {
++                    $this->rollback_created_order('nas', $order_id);
++                    $remaining[] = $item;
++                    continue;
++                }
++
+                 $synced_count++;
+-            } else {
+-                $remaining[] = $item;
+             }
++
++            update_option('le_make_pending_orders_to_nas', $remaining);
+         }
+ 
+-        update_option('le_make_pending_orders_to_nas', $remaining);
++        if ($include_durable_failed) {
++            $synced_count += $this->sync_durable_failed_orders_to_nas();
++        }
+         return $synced_count;
+     }
+ 
++    /**
++     * Drains escalated dead-letter orders (le_make_durable_failed_orders) back to NAS
++     * when TrueNAS reconnects, preventing permanent data loss after dual outages.
++     */
++    public function sync_durable_failed_orders_to_nas() {
++        if (!$this->is_nas_online) {
++            $this->resolve_active_endpoint(true);
++        }
++        if (!$this->is_nas_online) {
++            return 0;
++        }
++
++        $failed_queue = get_option('le_make_durable_failed_orders', array());
++        if (empty($failed_queue) || !is_array($failed_queue)) {
++            return 0;
++        }
++
++        $recovered = 0;
++        $remaining = array();
++
++        foreach ($failed_queue as $entry) {
++            if (!is_array($entry) || empty($entry['payload']) || !is_array($entry['payload'])) {
++                $remaining[] = $entry;
++                continue;
++            }
++            $payload = $entry['payload'];
++            $items = is_array($entry['items'] ?? null) ? $entry['items'] : array();
++            $order_number = sanitize_text_field((string) ($entry['order_number'] ?? ($payload['order_number'] ?? '')));
++            if ($order_number === '') {
++                $remaining[] = $entry;
++                continue;
++            }
++            $payload['order_number'] = $order_number;
++
++            $res = $this->create_order_on_nas($payload, $items);
++            if (!is_wp_error($res) && !empty($res['success'])) {
++                $mirror = $this->mirror_order_to_supabase_text($payload, $items);
++                if (is_wp_error($mirror) || !$mirror) {
++                    $this->queue_order_for_supabase_mirror($payload, $items);
++                }
++                $recovered++;
++                continue;
++            }
++
++            if (is_wp_error($res) && $res->get_error_code() === 'nas_order_conflict') {
++                $existing = $this->request_nas('make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=id&limit=1', 'GET');
++                if (!is_wp_error($existing) && !empty($existing[0]['id'])) {
++                    $target_items = $this->request_nas('make_order_items?order_id=eq.' . intval($existing[0]['id']) . '&select=id&limit=1000', 'GET');
++                    if (!is_wp_error($target_items) && is_array($target_items) && count($target_items) === count($items)) {
++                        $recovered++;
++                        continue;
++                    }
++                }
++            }
++
++            $entry['last_retry_at'] = time();
++            $entry['retry_count'] = intval($entry['retry_count'] ?? 0) + 1;
++            $entry['last_error'] = is_wp_error($res) ? self::sanitize_log_data($res->get_error_message()) : 'NAS replay failed';
++            $remaining[] = $entry;
++        }
++
++        update_option('le_make_durable_failed_orders', $remaining);
++        return $recovered;
++    }
++
+     /**
+      * Drains pending files to TrueNAS Storage when NAS reconnects.
+      * Keeps copy in Supabase Storage (up to 1GB) so offline visitors retain context.
+@@ -1923,12 +2241,13 @@ class LEMakeNasDbClient {
+                 $upload_res = wp_remote_post(rtrim($nas_storage_url, '/') . '/upload', array(
+                     'method'    => 'POST',
+                     'timeout'   => 30,
+-                    'headers'   => array(
+-                        'Content-Type'             => 'multipart/form-data; boundary=' . $boundary,
+-                        'Authorization'           => 'Bearer ' . $this->get_nas_token(),
+-                        'X-Subfolder'              => 'make-order-files',
+-                        'CF-Access-Client-Id'     => $this->get_cf_id(),
+-                        'CF-Access-Client-Secret' => $this->get_cf_secret()
++                    'headers'   => array_merge(
++                        array(
++                            'Content-Type'  => 'multipart/form-data; boundary=' . $boundary,
++                            'Authorization' => 'Bearer ' . $this->get_nas_token(),
++                            'X-Subfolder'   => 'make-order-files',
++                        ),
++                        $this->get_approved_cf_headers($nas_storage_url, array('storage.lenas.me'))
+                     ),
+                     'body'      => $body,
+                     'sslverify' => true
+@@ -2162,24 +2481,67 @@ class LEMakeNasDbClient {
+         return wp_json_encode($nas_row) === wp_json_encode($cloud_row);
+     }
+ 
+-    public function approve_order_version($order_id, $version_number, $approved_by, $comments = '') {
++    public function approve_order_version($order_id, $version_number, $approved_by, $comments = '', $is_admin_actor = false) {
++        $order_id = intval($order_id);
++        $order_res = $this->request(
++            'make_orders?id=eq.' . $order_id . '&select=id,order_number,final_price,sale_price,money_received,amount_due,payment_status,production_hold,admin_approval_status,approval_status',
++            'GET'
++        );
++        if (is_wp_error($order_res)) {
++            return $order_res;
++        }
++        if (empty($order_res) || !is_array($order_res)) {
++            return new WP_Error('not_found', 'Order not found.');
++        }
++        $order = $order_res[0];
++
++        $total_price = isset($order['final_price']) && $order['final_price'] !== null
++            ? floatval($order['final_price'])
++            : floatval($order['sale_price'] ?? 0);
++        $received = floatval($order['money_received'] ?? 0);
++        $recorded_due = isset($order['amount_due']) && $order['amount_due'] !== null
++            ? floatval($order['amount_due'])
++            : 0.0;
++        $payment_status = strtolower(trim((string) ($order['payment_status'] ?? 'unpaid')));
++        $computed_due = ($total_price > 0 && $payment_status !== 'paid')
++            ? max(0.0, round($total_price - $received, 2))
++            : 0.0;
++        $effective_due = max($recorded_due, $computed_due);
++        $has_admin_approval = (($order['admin_approval_status'] ?? '') === 'approved');
++        $is_on_hold = !empty($order['production_hold']) || ($effective_due > 0 && !$has_admin_approval);
++
++        if ($is_on_hold && !$has_admin_approval && !$is_admin_actor) {
++            return new WP_Error(
++                'payment_hold_required',
++                'Cannot approve order for production: outstanding balance of ৳' . number_format($effective_due, 2) . ' requires full payment or Administrator production release approval.',
++                array('status' => 403, 'amount_due' => $effective_due, 'production_hold' => true)
++            );
++        }
++
++        $now = current_time('mysql', 1);
+         $payload = array(
+             'approval_status'  => 'sales_approved',
+             'approved_version' => intval($version_number),
+             'approved_by'      => sanitize_text_field($approved_by),
+-            'approved_at'      => current_time('mysql', 1),
++            'approved_at'      => $now,
+             'status'           => 'Placed',
+-            'is_approved'      => true
++            'is_approved'      => true,
++            'production_hold'  => false
+         );
++        if ($is_admin_actor && $effective_due > 0 && !$has_admin_approval) {
++            $payload['admin_approval_status'] = 'approved';
++            $payload['admin_approval_decision_by'] = sanitize_text_field($approved_by);
++            $payload['admin_approval_decision_at'] = $now;
++        }
+ 
+         $update_row = array(
+-            'order_id'   => intval($order_id),
++            'order_id'   => $order_id,
+             'status'     => 'Placed',
+             'note'       => 'Version v' . $version_number . ' approved by ' . $approved_by . '. ' . $comments,
+             'updated_by' => sanitize_text_field($approved_by)
+         );
+ 
+-        $res = $this->request('make_orders?id=eq.' . intval($order_id), 'PATCH', $payload);
++        $res = $this->request('make_orders?id=eq.' . $order_id, 'PATCH', $payload);
+         if (is_wp_error($res)) {
+             return $res;
+         }
+@@ -2188,7 +2550,7 @@ class LEMakeNasDbClient {
+ 
+         // Mirror to Supabase if NAS is active tier
+         if ($this->connection_tier === 'cloudflare_tunnel') {
+-            $this->request_supabase('make_orders?id=eq.' . intval($order_id), 'PATCH', $payload);
++            $this->request_supabase('make_orders?id=eq.' . $order_id, 'PATCH', $payload);
+             $this->request_supabase('make_order_updates', 'POST', $update_row);
+         }
+ 
+@@ -2544,9 +2906,10 @@ class LEMakeNasDbClient {
+             $order = $order_res[0];
+         }
+ 
+-        // Enforce Production Hold: If order is on hold and admin has not approved, reject transition
+-        if ($order && !empty($order['production_hold']) && ($order['admin_approval_status'] ?? '') !== 'approved') {
+-            $due_msg = !empty($order['amount_due']) ? (' (Outstanding balance: ৳' . number_format(floatval($order['amount_due'])) . ')') : '';
++        // Enforce Production Hold & due balance: reject production if hold or unpaid balance without admin approval
++        if ($order && (!empty($order['production_hold']) || floatval($order['amount_due'] ?? 0) > 0) && ($order['admin_approval_status'] ?? '') !== 'approved') {
++            $due_val = floatval($order['amount_due'] ?? 0);
++            $due_msg = $due_val > 0 ? (' (Outstanding balance: ৳' . number_format($due_val) . ')') : '';
+             return new WP_Error('production_hold', 'Cannot advance production stage: Order is on Production Hold' . $due_msg . '. Administrator approval is required to proceed.');
+         }
+ 
+@@ -3142,6 +3505,98 @@ class LEMakeNasDbClient {
+             'errors'  => $errors,
+         );
+     }
++
++    /**
++     * Best-effort non-blocking mirror of WordPress le_quotation records into TrueNAS
++     * PostgreSQL (public.quotations + public.quotation_items).
++     * Canonical portal quotation ownership remains with WordPress CPT le_quotation;
++     * failures never interrupt portal quotation saves or PDF generation.
++     */
++    public function sync_general_quotation($header, $items = array()) {
++        if (!$this->is_nas_online()) {
++            return false;
++        }
++        $quote_number = sanitize_text_field((string) ($header['quote_number'] ?? ''));
++        if ($quote_number === '') {
++            return false;
++        }
++
++        $payload = array(
++            'quote_number'     => $quote_number,
++            'quote_date'       => !empty($header['quote_date']) ? $header['quote_date'] : gmdate('Y-m-d'),
++            'valid_until'      => !empty($header['valid_until']) ? $header['valid_until'] : null,
++            'company_name'     => sanitize_text_field((string) ($header['company_name'] ?? '')),
++            'customer_name'    => sanitize_text_field((string) ($header['customer_name'] ?? '')),
++            'customer_address' => sanitize_textarea_field((string) ($header['customer_address'] ?? '')),
++            'customer_mobile'  => sanitize_text_field((string) ($header['customer_mobile'] ?? '')),
++            'customer_email'   => sanitize_email((string) ($header['customer_email'] ?? '')),
++            'concerned_name'   => sanitize_text_field((string) ($header['concerned_name'] ?? '')),
++            'concerned_phone'  => sanitize_text_field((string) ($header['concerned_phone'] ?? '')),
++            'concerned_email'  => sanitize_email((string) ($header['concerned_email'] ?? '')),
++            'fitting_charge'   => floatval($header['fitting_charge'] ?? 0),
++            'delivery_charge'  => floatval($header['delivery_charge'] ?? 0),
++            'discount'         => floatval($header['discount'] ?? 0),
++            'grand_total'      => floatval($header['grand_total'] ?? 0),
++            'prepared_by'      => sanitize_text_field((string) ($header['prepared_by'] ?? '')),
++            'prepared_by_role' => sanitize_text_field((string) ($header['prepared_by_role'] ?? '')),
++            'terms_json'       => $header['terms_json'] ?? null,
++            'notes'            => sanitize_textarea_field((string) ($header['notes'] ?? '')),
++            'status'           => sanitize_text_field((string) ($header['status'] ?? 'Published')),
++            'updated_at'       => gmdate('c')
++        );
++
++        $existing = $this->request_nas('quotations?quote_number=eq.' . rawurlencode($quote_number) . '&select=id&limit=1', 'GET');
++        if (is_wp_error($existing)) {
++            return false;
++        }
++
++        $nas_quote_id = 0;
++        if (!empty($existing[0]['id'])) {
++            $nas_quote_id = intval($existing[0]['id']);
++            $upd = $this->request_nas('quotations?id=eq.' . $nas_quote_id, 'PATCH', $payload);
++            if (is_wp_error($upd)) {
++                return false;
++            }
++            $this->request_nas('quotation_items?quotation_id=eq.' . $nas_quote_id, 'DELETE');
++        } else {
++            $ins = $this->request_nas('quotations', 'POST', $payload);
++            if (is_wp_error($ins) || empty($ins[0]['id'])) {
++                return false;
++            }
++            $nas_quote_id = intval($ins[0]['id']);
++        }
++
++        if ($nas_quote_id > 0 && !empty($items) && is_array($items)) {
++            $rows = array();
++            $sl = 1;
++            foreach ($items as $it) {
++                $spec = $it['specs'] ?? ($it['specification'] ?? ($it['name'] ?? ''));
++                if (is_array($spec)) {
++                    $parts = array();
++                    foreach ($spec as $kv) {
++                        if (!empty($kv['key'])) $parts[] = $kv['key'] . ': ' . ($kv['value'] ?? '');
++                    }
++                    $spec_text = (!empty($it['name']) ? $it['name'] . ' — ' : '') . implode('; ', $parts);
++                } else {
++                    $name_prefix = !empty($it['name']) ? ($it['name'] . ($spec !== '' ? ' — ' : '')) : '';
++                    $spec_text = $name_prefix . (string) $spec;
++                }
++                $rows[] = array(
++                    'quotation_id'  => $nas_quote_id,
++                    'sl_no'         => $sl++,
++                    'image_path'    => !empty($it['image_url']) ? esc_url_raw((string) $it['image_url']) : null,
++                    'specification' => sanitize_textarea_field($spec_text),
++                    'unit'          => sanitize_text_field((string) ($it['unit'] ?? 'pcs')),
++                    'quantity'      => max(0, floatval($it['quantity'] ?? 1)),
++                    'rate'          => max(0, floatval($it['rate'] ?? 0))
++                );
++            }
++            if (!empty($rows)) {
++                $this->request_nas('quotation_items', 'POST', $rows);
++            }
++        }
++        return $nas_quote_id;
++    }
+ }
+ 
+ 
+diff --git a/plugins/le-make-sales-portal/le-make-sales-portal.php b/plugins/le-make-sales-portal/le-make-sales-portal.php
+index 82c2dc0..4238bf4 100644
+--- a/plugins/le-make-sales-portal/le-make-sales-portal.php
++++ b/plugins/le-make-sales-portal/le-make-sales-portal.php
+@@ -146,12 +146,15 @@ class LEMakeSalesPortalPlugin {
+ 
+     public function run_background_sync() {
+         $client = LEMakeNasDbClient::get_instance();
+-        // 1. Sync pending offline orders into NAS
+-        $client->sync_pending_offline_orders_to_nas();
++        // 1. Sync pending offline orders & durable failed orders into NAS
++        $client->sync_pending_offline_orders_to_nas(false);
++        $client->sync_durable_failed_orders_to_nas();
+         // 2. Sync pending offline files into NAS Storage
+         $client->sync_pending_files_to_nas();
+         // 3. Backfill any historical NAS orders/products into Supabase
+         $client->backfill_nas_to_supabase();
++        // 3a. Retry NAS-primary orders whose Supabase replica previously failed.
++        $client->process_pending_supabase_orders();
+         // 4. Enforce 1GB rolling window limit on Supabase Storage
+         $client->prune_supabase_storage_to_1gb();
+         // 5. Automatically publish & sync software database users to website database
+diff --git a/plugins/le-portal-core/includes/class-role-manager.php b/plugins/le-portal-core/includes/class-role-manager.php
+index 1f7fcdf..4b455f4 100644
+--- a/plugins/le-portal-core/includes/class-role-manager.php
++++ b/plugins/le-portal-core/includes/class-role-manager.php
+@@ -262,6 +262,8 @@ class LE_Portal_Role_Manager {
+             $allcaps['make_salesperson']           = true;
+             $allcaps['access_make_sales_portal']   = true;
+             $allcaps['edit_posts']                 = true;
++            $allcaps['publish_posts']              = true;
++            $allcaps['edit_published_posts']       = true;
+         }
+ 
+         // Designer mappings
+diff --git a/plugins/le-portal-core/includes/class-software-identity.php b/plugins/le-portal-core/includes/class-software-identity.php
+index 8d86eca..e21e68a 100644
+--- a/plugins/le-portal-core/includes/class-software-identity.php
++++ b/plugins/le-portal-core/includes/class-software-identity.php
+@@ -140,7 +140,8 @@ final class LE_Portal_Software_Identity {
+ 			return null;
+ 		}
+ 
+-		return wp_check_password( (string) $password, $user->user_pass, $user->ID ) ? $user : null;
++		$password_hash = (string) ( $user->data->user_pass ?? '' );
++		return '' !== $password_hash && wp_check_password( (string) $password, $password_hash, $user->ID ) ? $user : null;
+ 	}
+ 
+ 	/** Store a source-verified password only as a WordPress password hash. */
+@@ -152,7 +153,8 @@ final class LE_Portal_Software_Identity {
+ 			return false;
+ 		}
+ 
+-		if ( ! wp_check_password( $password, $user->user_pass, $user_id ) ) {
++		$password_hash = (string) ( $user->data->user_pass ?? '' );
++		if ( '' === $password_hash || ! wp_check_password( $password, $password_hash, $user_id ) ) {
+ 			wp_set_password( $password, $user_id );
+ 		}
+ 		update_user_meta( $user_id, self::META_PASSWORD_SYNCED_AT, time() );
+@@ -388,13 +390,18 @@ final class LE_Portal_Software_Identity {
+ 		return (string) $session['access_token'];
+ 	}
+ 
+-	/** Clear the refresh session when a staff member signs out of the portal. */
++	/** Clear the refresh session and invalidate cached local password hash when a staff member signs out of the portal. */
+ 	public static function clear_current_supabase_session() {
+ 		$user_id = get_current_user_id();
+ 		if ( $user_id ) {
+ 			delete_user_meta( $user_id, self::META_SUPABASE_ACCESS );
+ 			delete_user_meta( $user_id, self::META_SUPABASE_REFRESH );
+ 			delete_user_meta( $user_id, self::META_SUPABASE_EXPIRES );
++			delete_user_meta( $user_id, self::META_PASSWORD_SYNCED_AT );
++			delete_user_meta( $user_id, self::META_SYNCED_AT );
++			if ( absint( get_user_meta( $user_id, self::META_SOURCE_USER_ID, true ) ) ) {
++				wp_set_password( wp_generate_password( 64, true, true ), $user_id );
++			}
+ 		}
+ 	}
+ 
+@@ -706,6 +713,7 @@ final class LE_Portal_Software_Identity {
+ 		$overrides['audit_make_orders']        = $make && ! empty( $permissions['read_make'] );
+ 		$overrides['edit_posts']               = $write_quote;
+ 		$overrides['publish_posts']            = $write_quote;
++		$overrides['edit_published_posts']     = $write_quote;
+ 		$overrides['upload_files']             = $write_quote;
+ 		$overrides['showroom_salesperson']     = $read_quote;
+ 		$overrides['make_salesperson']         = $read_make && ! $make_price && ! $make_stage;
+diff --git a/plugins/le-quotation-builder/includes/class-quotation-admin.php b/plugins/le-quotation-builder/includes/class-quotation-admin.php
+index 61ffd9f..cae440d 100644
+--- a/plugins/le-quotation-builder/includes/class-quotation-admin.php
++++ b/plugins/le-quotation-builder/includes/class-quotation-admin.php
+@@ -1404,8 +1404,10 @@ class LE_QB_Quotation_Admin {
+         }
+ 
+         $user           = wp_get_current_user();
+-        $is_admin       = current_user_can( 'manage_options' );
+-        $is_salesperson = in_array( 'showroom_salesperson', (array) $user->roles, true );
++        $is_admin       = current_user_can( 'manage_options' ) || current_user_can( 'administrator' );
++        $is_salesperson = current_user_can( 'create_quotations' )
++            || in_array( 'showroom_salesperson', (array) $user->roles, true )
++            || in_array( 'portal_salesperson', (array) $user->roles, true );
+ 
+         // 3. Role authorization check
+         if ( ! $is_admin && ! $is_salesperson ) {
+diff --git a/plugins/le-quotation-builder/includes/class-quotation-cart.php b/plugins/le-quotation-builder/includes/class-quotation-cart.php
+index fdaa783..80ca174 100644
+--- a/plugins/le-quotation-builder/includes/class-quotation-cart.php
++++ b/plugins/le-quotation-builder/includes/class-quotation-cart.php
+@@ -199,8 +199,10 @@ class LE_QB_Quotation_Cart {
+         $shipping_total = (float) WC()->cart->get_shipping_total();
+         $discount_total = (float) WC()->cart->get_discount_total();
+ 
+-        // Write meta fields
++        // Write meta fields (explicitly isolated as WP-only customer self-service quote)
+         update_post_meta( $post_id, '_le_source', 'website_cart' );
++        update_post_meta( $post_id, '_le_sync_scope', 'wp_only_customer_self_service' );
++        update_post_meta( $post_id, '_le_nas_synced', 'not_applicable' );
+         update_post_meta( $post_id, '_le_quote_number', $quote_no );
+         update_post_meta( $post_id, '_le_quote_date', date('d.m.Y') );
+         update_post_meta( $post_id, '_le_quote_days', $default_valid_days );
+diff --git a/plugins/le-quotation-builder/includes/class-quotation-cpt.php b/plugins/le-quotation-builder/includes/class-quotation-cpt.php
+index 1df8309..1a97fe6 100644
+--- a/plugins/le-quotation-builder/includes/class-quotation-cpt.php
++++ b/plugins/le-quotation-builder/includes/class-quotation-cpt.php
+@@ -88,7 +88,7 @@ class LE_QB_Quotation_CPT {
+             case 'source':
+                 $source = get_post_meta( $post_id, '_le_source', true );
+                 if ( $source === 'website_cart' ) {
+-                    echo '<span class="badge" style="background:#e2e8f0;color:#334155;padding:3px 8px;border-radius:4px;font-weight:600;font-size:11px;border:1px solid #cbd5e1;display:inline-block;">Website Cart</span>';
++                    echo '<span class="badge" style="background:#e2e8f0;color:#334155;padding:3px 8px;border-radius:4px;font-weight:600;font-size:11px;border:1px solid #cbd5e1;display:inline-block;">Website Cart (WP-Only)</span>';
+                 } else {
+                     echo '<span class="badge" style="background:#dcfce7;color:#166534;padding:3px 8px;border-radius:4px;font-weight:600;font-size:11px;border:1px solid #bbf7d0;display:inline-block;">Showroom</span>';
+                 }
+diff --git a/plugins/le-quotation-builder/includes/class-quotation-frontend.php b/plugins/le-quotation-builder/includes/class-quotation-frontend.php
+index 8f679ea..d40539d 100644
+--- a/plugins/le-quotation-builder/includes/class-quotation-frontend.php
++++ b/plugins/le-quotation-builder/includes/class-quotation-frontend.php
+@@ -208,6 +208,10 @@ class LE_QB_Quotation_Frontend {
+             if ( ! $quote || $quote->post_type !== 'le_quotation' ) {
+                 return '<div class="le-qb-frontend-alert error">Quotation not found.</div>';
+             }
++            $can_edit_others = current_user_can( 'administrator' ) || current_user_can( 'manage_options' );
++            if ( ! $can_edit_others && (int) $quote->post_author !== get_current_user_id() ) {
++                return '<div class="le-qb-frontend-alert error">You do not have permission to edit another salesperson\'s quotation.</div>';
++            }
+         }
+ 
+         // Query metadata if editing
+@@ -1171,9 +1175,18 @@ class LE_QB_Quotation_Frontend {
+         ];
+ 
+         if ( $quote_id ) {
++            $existing_quote = get_post( $quote_id );
++            if ( ! $existing_quote || $existing_quote->post_type !== 'le_quotation' ) {
++                wp_send_json_error( 'Quotation not found.' );
++            }
++            $can_edit_others = current_user_can( 'administrator' ) || current_user_can( 'manage_options' );
++            if ( ! $can_edit_others && (int) $existing_quote->post_author !== get_current_user_id() ) {
++                wp_send_json_error( 'You do not have permission to modify another salesperson\'s quotation.' );
++            }
+             $post_data['ID'] = $quote_id;
+             $saved_id = wp_update_post( $post_data );
+         } else {
++            $post_data['post_author'] = get_current_user_id();
+             $saved_id = wp_insert_post( $post_data );
+         }
+ 
+@@ -1358,6 +1371,8 @@ class LE_QB_Quotation_Frontend {
+             }
+         }
+ 
++        $this->maybe_mirror_quotation_to_nas( $saved_id, $quote_number );
++
+         $print_url = add_query_arg([
+             'le_print_quote' => $saved_id,
+             'nonce'          => wp_create_nonce( 'le_print_quote_' . $saved_id )
+@@ -1375,6 +1390,83 @@ class LE_QB_Quotation_Frontend {
+         ] );
+     }
+ 
++    /**
++     * Best-effort non-blocking mirror of WordPress le_quotation records to TrueNAS PG quotations.
++     * WordPress CPT le_quotation remains the canonical store for portal quotations.
++     */
++    private function maybe_mirror_quotation_to_nas( $quote_post_id, $quote_number = '' ) {
++        if ( get_post_meta( $quote_post_id, '_le_source', true ) === 'website_cart' ) {
++            update_post_meta( $quote_post_id, '_le_sync_scope', 'wp_only_customer_self_service' );
++            update_post_meta( $quote_post_id, '_le_nas_synced', 'not_applicable' );
++            return;
++        }
++        if ( ! class_exists( 'LEMakeNasDbClient' ) ) {
++            return;
++        }
++        try {
++            $client = LEMakeNasDbClient::get_instance();
++            if ( ! $client || ! method_exists( $client, 'sync_general_quotation' ) || ! $client->is_nas_online() ) {
++                return;
++            }
++            $quote_no = trim( (string) ( $quote_number ?: get_post_meta( $quote_post_id, '_le_quote_number', true ) ) );
++            if ( $quote_no === '' ) {
++                $quote_no = 'WP-Q-' . intval( $quote_post_id );
++            }
++            $items_raw = get_post_meta( $quote_post_id, '_le_quote_items', true );
++            $items = is_array( $items_raw ) ? $items_raw : json_decode( (string) $items_raw, true );
++            if ( ! is_array( $items ) ) {
++                $items = [];
++            }
++
++            $subtotal = 0.0;
++            foreach ( $items as $it ) {
++                $subtotal += (float) ( $it['quantity'] ?? 0 ) * (float) ( $it['rate'] ?? 0 );
++            }
++            $fitting  = (float) get_post_meta( $quote_post_id, '_le_fitting_charge', true );
++            $delivery = (float) get_post_meta( $quote_post_id, '_le_delivery_charge', true );
++            $disc_val = (float) get_post_meta( $quote_post_id, '_le_discount_value', true );
++            $disc_typ = (string) get_post_meta( $quote_post_id, '_le_discount_type', true );
++            $discount_amount = ( $disc_val > 0 )
++                ? ( $disc_typ === 'percent' ? ( $subtotal * ( $disc_val / 100 ) ) : $disc_val )
++                : 0.0;
++            $grand_total = max( 0.0, round( $subtotal + $fitting + $delivery - $discount_amount, 2 ) );
++
++            $parse_date = static function( $raw ) {
++                $s = trim( (string) $raw );
++                if ( $s === '' ) return null;
++                if ( preg_match( '/^\d{4}-\d{2}-\d{2}$/', $s ) ) return $s;
++                $dt = \DateTime::createFromFormat( 'd.m.Y', $s ) ?: \DateTime::createFromFormat( 'd/m/Y', $s );
++                return $dt ? $dt->format( 'Y-m-d' ) : null;
++            };
++
++            $terms_str = (string) get_post_meta( $quote_post_id, '_le_terms_conditions', true );
++            $client->sync_general_quotation( [
++                'quote_number'     => $quote_no,
++                'quote_date'       => $parse_date( get_post_meta( $quote_post_id, '_le_quote_date', true ) ) ?: gmdate( 'Y-m-d' ),
++                'valid_until'      => $parse_date( get_post_meta( $quote_post_id, '_le_quote_valid_until', true ) ),
++                'company_name'     => get_post_meta( $quote_post_id, '_le_customer_company', true ),
++                'customer_name'    => get_post_meta( $quote_post_id, '_le_customer_name', true ),
++                'customer_address' => get_post_meta( $quote_post_id, '_le_customer_address', true ),
++                'customer_mobile'  => get_post_meta( $quote_post_id, '_le_customer_mobile', true ),
++                'customer_email'   => get_post_meta( $quote_post_id, '_le_customer_email', true ),
++                'concerned_name'   => get_post_meta( $quote_post_id, '_le_concerned_name', true ),
++                'concerned_phone'  => get_post_meta( $quote_post_id, '_le_concerned_mobile', true ),
++                'concerned_email'  => get_post_meta( $quote_post_id, '_le_concerned_email', true ),
++                'fitting_charge'   => $fitting,
++                'delivery_charge'  => $delivery,
++                'discount'         => round( $discount_amount, 2 ),
++                'grand_total'      => $grand_total,
++                'prepared_by'      => get_post_meta( $quote_post_id, '_le_prepared_by', true ),
++                'prepared_by_role' => get_post_meta( $quote_post_id, '_le_prepared_designation', true ),
++                'terms_json'       => $terms_str !== '' ? [ 'text' => $terms_str, 'wp_post_id' => intval( $quote_post_id ) ] : [ 'wp_post_id' => intval( $quote_post_id ) ],
++                'notes'            => 'Portal le_quotation #' . intval( $quote_post_id ),
++                'status'           => 'Published',
++            ], $items );
++        } catch ( \Throwable $e ) {
++            // Non-blocking best-effort mirror only; WordPress CPT remains canonical for portal quotations.
++        }
++    }
++
+     /**
+      * AJAX Endpoint: Send Quotation to Customer via Email
+      * Hardened with nonce, permission, role, IDOR ownership, sanitization, and duplicate protection.
+diff --git a/plugins/le-quotation-builder/le-quotation-builder.php b/plugins/le-quotation-builder/le-quotation-builder.php
+index 1ad7a56..1d57856 100644
+--- a/plugins/le-quotation-builder/le-quotation-builder.php
++++ b/plugins/le-quotation-builder/le-quotation-builder.php
+@@ -47,16 +47,21 @@ function le_qb_init() {
+ }
+ 
+ function le_qb_register_roles() {
+-    if ( ! get_role( 'showroom_salesperson' ) ) {
+-        add_role( 'showroom_salesperson', 'Showroom Salesperson', [
+-            'read'                 => true,
+-            'edit_posts'           => true,
+-            'publish_posts'        => true,
+-            'edit_others_posts'    => true,
+-            'edit_published_posts' => true,
+-            'delete_posts'         => false,
+-            'upload_files'         => true,
+-        ] );
++    $role = function_exists( 'get_role' ) ? get_role( 'showroom_salesperson' ) : null;
++    if ( ! $role ) {
++        if ( function_exists( 'add_role' ) ) {
++            add_role( 'showroom_salesperson', 'Showroom Salesperson', [
++                'read'                 => true,
++                'edit_posts'           => true,
++                'publish_posts'        => true,
++                'edit_others_posts'    => false,
++                'edit_published_posts' => true,
++                'delete_posts'         => false,
++                'upload_files'         => true,
++            ] );
++        }
++    } elseif ( is_object( $role ) && method_exists( $role, 'remove_cap' ) ) {
++        $role->remove_cap( 'edit_others_posts' );
+     }
+ }
+ 
+diff --git a/tests/bootstrap.php b/tests/bootstrap.php
+index c63e955..1f3be3f 100644
+--- a/tests/bootstrap.php
++++ b/tests/bootstrap.php
+@@ -743,6 +743,42 @@ if ( ! function_exists( 'add_query_arg' ) ) {
+     }
+ }
+ 
++if ( ! function_exists( 'sanitize_file_name' ) ) {
++    function sanitize_file_name( $filename ) {
++        return preg_replace( '/[^a-zA-Z0-9._-]/', '_', (string) $filename );
++    }
++}
++
++if ( ! function_exists( 'get_user_by' ) ) {
++    function get_user_by( $field, $value ) {
++        $users = $GLOBALS['le_mock_users'] ?? [];
++        foreach ( $users as $u ) {
++            if ( $field === 'id' && $u->ID == $value ) return $u;
++            if ( $field === 'login' && $u->user_login === $value ) return $u;
++            if ( $field === 'email' && $u->user_email === $value ) return $u;
++        }
++        return false;
++    }
++}
++
++if ( ! function_exists( 'remove_query_arg' ) ) {
++    function remove_query_arg( $keys, $url = '' ) {
++        if ( ! is_array( $keys ) ) {
++            $keys = array( $keys );
++        }
++        $parts = explode( '?', (string) $url, 2 );
++        $base  = $parts[0];
++        $query = array();
++        if ( isset( $parts[1] ) ) {
++            parse_str( $parts[1], $query );
++        }
++        foreach ( $keys as $k ) {
++            unset( $query[ $k ] );
++        }
++        return empty( $query ) ? $base : $base . '?' . http_build_query( $query );
++    }
++}
++
+ if ( ! function_exists( 'wp_get_attachment_image_url' ) ) {
+     function wp_get_attachment_image_url( $attachment_id, $size = 'thumbnail' ) {
+         return 'https://dev.leadingedge.com.bd/wp-content/uploads/sample-product.jpg';
+@@ -1003,6 +1039,27 @@ if ( ! function_exists( 'update_post_meta' ) ) {
+     }
+ }
+ 
++if ( ! function_exists( 'get_user_meta' ) ) {
++    function get_user_meta( $user_id, $key = '', $single = false ) {
++        global $le_mock_user_meta;
++        if ( empty( $key ) ) {
++            return isset( $le_mock_user_meta[ $user_id ] ) ? $le_mock_user_meta[ $user_id ] : [];
++        }
++        if ( isset( $le_mock_user_meta[ $user_id ][ $key ] ) ) {
++            return $single ? $le_mock_user_meta[ $user_id ][ $key ] : [ $le_mock_user_meta[ $user_id ][ $key ] ];
++        }
++        return $single ? '' : [];
++    }
++}
++
++if ( ! function_exists( 'update_user_meta' ) ) {
++    function update_user_meta( $user_id, $key, $value, $prev_value = '' ) {
++        global $le_mock_user_meta;
++        $le_mock_user_meta[ $user_id ][ $key ] = $value;
++        return true;
++    }
++}
++
+ if ( ! function_exists( 'wp_insert_post' ) ) {
+     function wp_insert_post( $postarr, $wp_error = false ) {
+         global $le_mock_posts;
+@@ -1023,7 +1080,13 @@ if ( ! function_exists( 'wp_insert_post' ) ) {
+ 
+ if ( ! function_exists( 'wp_update_post' ) ) {
+     function wp_update_post( $postarr = array(), $wp_error = false ) {
+-        return wp_insert_post( $postarr, $wp_error );
++        global $le_mock_posts;
++        $arr = (array) $postarr;
++        $id  = ! empty( $arr['ID'] ) ? (int) $arr['ID'] : 0;
++        if ( $id && isset( $le_mock_posts[ $id ] ) ) {
++            $arr = array_merge( (array) $le_mock_posts[ $id ], $arr );
++        }
++        return wp_insert_post( $arr, $wp_error );
+     }
+ }
+ 
+@@ -1099,14 +1162,51 @@ if ( ! function_exists( 'wp_create_nonce' ) ) {
+     }
+ }
+ 
++if ( ! class_exists( 'WP_User' ) ) {
++    class WP_User {
++        public $ID = 0;
++        public $user_login = '';
++        public $display_name = '';
++        public $first_name = '';
++        public $last_name = '';
++        public $user_email = '';
++        public $roles = [];
++        public $data;
++
++        public function __construct( $id = 0, $login = '', $email = '', $roles = [] ) {
++            $this->ID = (int) $id;
++            $this->user_login = (string) $login;
++            $this->user_email = (string) $email;
++            $this->roles = is_array( $roles ) ? $roles : [];
++            $this->data = (object) [
++                'user_pass' => 'mock_hashed_pass',
++            ];
++        }
++
++        public function set_role( $role ) {
++            $this->roles = [ $role ];
++        }
++
++        public function exists() {
++            return ! empty( $this->ID );
++        }
++    }
++}
++
+ if ( ! function_exists( 'wp_get_current_user' ) ) {
+     function wp_get_current_user() {
+         global $le_mock_current_user;
+         if ( isset( $le_mock_current_user ) && is_object( $le_mock_current_user ) ) {
++            if ( ! method_exists( $le_mock_current_user, 'exists' ) ) {
++                $u = new WP_User( isset( $le_mock_current_user->ID ) ? $le_mock_current_user->ID : 0 );
++                foreach ( get_object_vars( $le_mock_current_user ) as $k => $v ) {
++                    $u->$k = $v;
++                }
++                return $u;
++            }
+             return $le_mock_current_user;
+         }
+-        $u = new stdClass();
+-        $u->ID = 42;
++        $u = new WP_User( 42 );
+         $u->user_login = 'sales_rep';
+         $u->display_name = 'John Doe';
+         $u->first_name = 'John';
+diff --git a/tests/unit/PortalEcosystemRemediationTest.php b/tests/unit/PortalEcosystemRemediationTest.php
+new file mode 100644
+index 0000000..eb84c37
+--- /dev/null
++++ b/tests/unit/PortalEcosystemRemediationTest.php
+@@ -0,0 +1,480 @@
++<?php
++
++use PHPUnit\Framework\TestCase;
++
++if (!class_exists('WP_REST_Request')) {
++    class WP_REST_Request {
++        private $json;
++        private $params;
++        public function __construct($json = array(), $params = array()) {
++            $this->json = $json;
++            $this->params = $params;
++        }
++        public function get_json_params() { return $this->json; }
++        public function get_params() { return array_merge($this->json, $this->params); }
++        public function get_param($key) { return $this->params[$key] ?? ($this->json[$key] ?? null); }
++    }
++}
++if (!class_exists('WP_REST_Response')) {
++    class WP_REST_Response {
++        private $data;
++        private $status;
++        public function __construct($data = null, $status = 200) {
++            $this->data = $data;
++            $this->status = $status;
++        }
++        public function get_status() { return $this->status; }
++        public function get_data() { return $this->data; }
++    }
++}
++if (!function_exists('user_can')) {
++    function user_can($user, $capability) {
++        return current_user_can($capability);
++    }
++}
++if (!function_exists('get_user_meta')) {
++    function get_user_meta($user_id, $key, $single = false) {
++        return $GLOBALS['le_mock_user_meta'][$user_id][$key] ?? '';
++    }
++}
++if (!function_exists('rest_ensure_response')) {
++    function rest_ensure_response($response) { return $response; }
++}
++if (!function_exists('wp_remote_get')) {
++    function wp_remote_get($url, $args = array()) {
++        if (!empty($GLOBALS['le_mock_http_handler']) && is_callable($GLOBALS['le_mock_http_handler'])) {
++            return call_user_func($GLOBALS['le_mock_http_handler'], $url, array_merge($args, array('method' => 'GET')));
++        }
++        return new WP_Error('mock_offline', 'Offline unit test stub');
++    }
++}
++if (!function_exists('wp_remote_post')) {
++    function wp_remote_post($url, $args = array()) {
++        if (!empty($GLOBALS['le_mock_http_handler']) && is_callable($GLOBALS['le_mock_http_handler'])) {
++            return call_user_func($GLOBALS['le_mock_http_handler'], $url, array_merge($args, array('method' => 'POST')));
++        }
++        return new WP_Error('mock_offline', 'Offline unit test stub');
++    }
++}
++if (!function_exists('wp_remote_request')) {
++    function wp_remote_request($url, $args = array()) {
++        if (!empty($GLOBALS['le_mock_http_handler']) && is_callable($GLOBALS['le_mock_http_handler'])) {
++            return call_user_func($GLOBALS['le_mock_http_handler'], $url, $args);
++        }
++        return new WP_Error('mock_offline', 'Offline unit test stub');
++    }
++}
++if (!function_exists('wp_remote_retrieve_response_code')) {
++    function wp_remote_retrieve_response_code($res) {
++        return (is_array($res) && isset($res['response']['code'])) ? intval($res['response']['code']) : 0;
++    }
++}
++if (!function_exists('wp_remote_retrieve_body')) {
++    function wp_remote_retrieve_body($res) {
++        return (is_array($res) && isset($res['body'])) ? (string) $res['body'] : '';
++    }
++}
++if (!function_exists('wp_remote_retrieve_header')) {
++    function wp_remote_retrieve_header($res, $header) {
++        if (!is_array($res) || empty($res['headers']) || !is_array($res['headers'])) {
++            return '';
++        }
++        foreach ($res['headers'] as $k => $v) {
++            if (strtolower((string) $k) === strtolower((string) $header)) {
++                return $v;
++            }
++        }
++        return '';
++    }
++}
++
++require_once dirname(__DIR__, 2) . '/plugins/le-make-sales-portal/includes/class-nas-db-client.php';
++require_once dirname(__DIR__, 2) . '/plugins/le-make-sales-portal/includes/class-api-controller.php';
++
++class PortalEcosystemRemediationTest extends TestCase {
++    private $prevOptions;
++    private $prevTransients;
++    private $prevUser;
++    private $prevCaps;
++    private $prevUserMeta;
++    private $prevHttp;
++    private $prevInstance;
++
++    protected function setUp(): void {
++        $this->prevOptions = $GLOBALS['le_mock_options'] ?? array();
++        $this->prevTransients = $GLOBALS['le_mock_transients'] ?? array();
++        $this->prevUser = $GLOBALS['le_mock_current_user'] ?? null;
++        $this->prevCaps = $GLOBALS['le_mock_current_user_can'] ?? null;
++        $this->prevUserMeta = $GLOBALS['le_mock_user_meta'] ?? null;
++        $this->prevHttp = $GLOBALS['le_mock_http_handler'] ?? null;
++
++        $ref = new ReflectionProperty(LEMakeNasDbClient::class, 'instance');
++        $ref->setAccessible(true);
++        $this->prevInstance = $ref->getValue();
++        $ref->setValue(null, null);
++
++        $GLOBALS['le_mock_options'] = array(
++            'le_make_nas_tunnel_url' => 'https://db.lenas.me',
++            'le_make_supabase_url' => 'https://mock.supabase.co',
++            'le_make_nas_jwt_token' => 'test.jwt.token',
++        );
++        $GLOBALS['le_mock_transients'] = array(
++            'le_make_nas_online_status' => 'online',
++        );
++        $GLOBALS['le_mock_user_meta'] = array(
++            101 => array('le_nas_user_id' => 77),
++        );
++        $GLOBALS['le_mock_current_user'] = (object) array(
++            'ID' => 101,
++            'user_login' => 'sales1',
++            'display_name' => 'Sales Rep 1',
++            'roles' => array('make_salesperson'),
++        );
++        $GLOBALS['le_mock_current_user_can'] = array(
++            'administrator' => false,
++            'manage_options' => false,
++            'approve_make_orders' => true,
++            'update_production_status' => true,
++        );
++    }
++
++    protected function tearDown(): void {
++        $ref = new ReflectionProperty(LEMakeNasDbClient::class, 'instance');
++        $ref->setAccessible(true);
++        $ref->setValue(null, $this->prevInstance);
++
++        $GLOBALS['le_mock_options'] = $this->prevOptions;
++        $GLOBALS['le_mock_transients'] = $this->prevTransients;
++        $GLOBALS['le_mock_current_user'] = $this->prevUser;
++        $GLOBALS['le_mock_current_user_can'] = $this->prevCaps;
++        $GLOBALS['le_mock_user_meta'] = $this->prevUserMeta;
++        $GLOBALS['le_mock_http_handler'] = $this->prevHttp;
++    }
++
++    private function mockJsonResponse(int $code, $body): array {
++        return array(
++            'response' => array('code' => $code),
++            'headers' => array('content-type' => 'application/json'),
++            'body' => is_string($body) ? $body : json_encode($body),
++        );
++    }
++
++    public function testUpdateStageUsesPublicRequestMethodWithoutFatalErrorAndEnforcesSequentialOrder(): void {
++        $calls = array();
++        $GLOBALS['le_mock_http_handler'] = function ($url, $args) use (&$calls) {
++            $calls[] = array('method' => $args['method'] ?? 'GET', 'url' => $url, 'body' => $args['body'] ?? null);
++            if (strpos($url, '/make_orders?id=eq.501&') !== false && ($args['method'] ?? 'GET') === 'GET') {
++                return $this->mockJsonResponse(200, array(array(
++                    'id' => 501,
++                    'status' => 'Placed',
++                    'salesman_id' => 77,
++                    'furniture_name' => 'Custom Executive Desk',
++                    'production_hold' => false,
++                    'admin_approval_status' => 'none',
++                    'amount_due' => 0,
++                )));
++            }
++            return $this->mockJsonResponse(200, array(array('id' => 501, 'status' => 'Work in process')));
++        };
++
++        $GLOBALS['le_mock_current_user']->roles = array('make_factory_manager');
++        $controller = (new ReflectionClass(LEMakeApiController::class))->newInstanceWithoutConstructor();
++        $req = new WP_REST_Request(array('stage' => 'Work in process', 'note' => 'Started frame'), array('id' => 501));
++        $res = $controller->update_stage($req);
++
++        $this->assertIsArray($res);
++        $this->assertTrue($res['success']);
++        $this->assertSame('Work in process', $res['stage']);
++
++        // Skipping ahead from Placed -> Packaging must return 400
++        $skipReq = new WP_REST_Request(array('stage' => 'Packaging'), array('id' => 501));
++        $skipRes = $controller->update_stage($skipReq);
++        $this->assertInstanceOf(WP_REST_Response::class, $skipRes);
++        $this->assertSame(400, $skipRes->get_status());
++    }
++
++    public function testCreateOrderWritesTrueNasFirstAndDoesNotBlockOnSupabase402(): void {
++        $nasWrites = array();
++        $GLOBALS['le_mock_http_handler'] = function ($url, $args) use (&$nasWrites) {
++            $method = $args['method'] ?? 'GET';
++            if (strpos($url, 'db.lenas.me') !== false) {
++                $nasWrites[] = $method . ' ' . $url;
++                if (strpos($url, '/make_orders?order_number=eq.') !== false && $method === 'GET') {
++                    return $this->mockJsonResponse(200, array());
++                }
++                if (strpos($url, '/make_orders') !== false && $method === 'POST') {
++                    return $this->mockJsonResponse(201, array(array('id' => 912)));
++                }
++                if (strpos($url, '/make_order_items') !== false && $method === 'POST') {
++                    return $this->mockJsonResponse(201, array(array('id' => 1)));
++                }
++                if (strpos($url, '/billing_customers') !== false) {
++                    return $this->mockJsonResponse(200, array(array('id' => 55)));
++                }
++                return $this->mockJsonResponse(200, array());
++            }
++            // Simulate exhausted Supabase quota (HTTP 402)
++            return $this->mockJsonResponse(402, array('message' => 'Project quota exceeded'));
++        };
++
++        $client = LEMakeNasDbClient::get_instance();
++        $res = $client->create_order(
++            array(
++                'order_number' => 'MAKE-2026-880001',
++                'furniture_name' => 'Audit Desk',
++                'customer_name' => 'Walk-in Client',
++                'customer_phone' => '01711000001',
++                'sale_price' => 0,
++            ),
++            array(
++                array('product_name' => 'Sample Unit', 'quantity' => 1, 'item_sale_price' => 0)
++            )
++        );
++
++        $this->assertIsArray($res);
++        $this->assertTrue($res['success']);
++        $this->assertSame(912, $res['id']);
++        $this->assertSame('nas', $res['canonical_authority']);
++        $this->assertNotEmpty($nasWrites);
++        $sbQueue = get_option('le_make_pending_orders_to_supabase', array());
++        $this->assertCount(1, $sbQueue);
++    }
++
++    public function testSyncPendingOrdersFallsBackToLocalPayloadWhenSupabaseReturns402AndDrainsDurableFailedOrders(): void {
++        update_option('le_make_pending_orders_to_nas', array(
++            array(
++                'payload' => array(
++                    'order_number' => 'MAKE-OFFLINE-101',
++                    'furniture_name' => 'Queued Wardrobe',
++                    'customer_name' => 'Offline Buyer',
++                    'customer_phone' => '01812345678',
++                    'cost_price' => 1000,
++                    'sale_price' => 0,
++                ),
++                'items' => array(
++                    array('product_name' => 'Wardrobe Wing', 'quantity' => 2, 'item_sale_price' => 0)
++                ),
++                'created' => time(),
++            )
++        ));
++        update_option('le_make_durable_failed_orders', array(
++            array(
++                'order_number' => 'MAKE-DEAD-202',
++                'payload' => array(
++                    'order_number' => 'MAKE-DEAD-202',
++                    'furniture_name' => 'Escalated Table',
++                    'customer_name' => 'Dual Outage Client',
++                    'customer_phone' => '01912345678',
++                    'cost_price' => 2500,
++                    'sale_price' => 4500,
++                ),
++                'items' => array(
++                    array('product_name' => 'Table Top', 'quantity' => 1, 'item_sale_price' => 4500)
++                ),
++                'errors' => array('supabase' => '402', 'nas' => 'timeout'),
++                'timestamp' => time(),
++                'status' => 'FAILED_ESCALATED',
++            )
++        ));
++
++        $postedOrders = array();
++        $postedItems = array();
++        $GLOBALS['le_mock_http_handler'] = function ($url, $args) use (&$postedOrders, &$postedItems) {
++            $method = $args['method'] ?? 'GET';
++            if (strpos($url, 'supabase.co') !== false) {
++                return $this->mockJsonResponse(402, array('message' => 'Supabase 402 Quota Exceeded'));
++            }
++            if (strpos($url, '/make_orders?order_number=eq.') !== false && $method === 'GET') {
++                return $this->mockJsonResponse(200, array());
++            }
++            if (strpos($url, '/make_orders') !== false && $method === 'POST') {
++                $decoded = json_decode((string) ($args['body'] ?? '{}'), true);
++                $id = ($decoded['order_number'] ?? '') === 'MAKE-OFFLINE-101' ? 701 : 702;
++                $postedOrders[$decoded['order_number']] = $id;
++                return $this->mockJsonResponse(201, array(array('id' => $id)));
++            }
++            if (strpos($url, '/make_order_items') !== false && $method === 'POST') {
++                $decoded = json_decode((string) ($args['body'] ?? '[]'), true);
++                $postedItems[] = $decoded;
++                return $this->mockJsonResponse(201, $decoded);
++            }
++            return $this->mockJsonResponse(200, array());
++        };
++
++        $controller = (new ReflectionClass(LEMakeApiController::class))->newInstanceWithoutConstructor();
++        $syncRes = $controller->sync_check();
++
++        $this->assertSame(1, $syncRes['orders_synced']);
++        $this->assertSame(1, $syncRes['failed_orders_recovered']);
++        $this->assertSame(0, $syncRes['pending_failed_orders']);
++        $this->assertEmpty(get_option('le_make_pending_orders_to_nas', array()));
++        $this->assertEmpty(get_option('le_make_durable_failed_orders', array()));
++        $this->assertArrayHasKey('MAKE-OFFLINE-101', $postedOrders);
++        $this->assertArrayHasKey('MAKE-DEAD-202', $postedOrders);
++        // Zero price preserved through local fallback replay
++        $this->assertSame(0, $postedItems[0][0]['item_sale_price']);
++    }
++
++    public function testApproveOrderVersionBlocksUnpaidBalanceUnlessPaidOrAdminApproved(): void {
++        $nasPatched = 0;
++        $sbPatched = 0;
++        $orderRow = array(
++            'id' => 605,
++            'order_number' => 'MAKE-2026-605',
++            'salesman_id' => 77,
++            'final_price' => 25000,
++            'sale_price' => 25000,
++            'money_received' => 0,
++            'amount_due' => 0.0, // even if stale amount_due=0 while unpaid!
++            'payment_status' => 'unpaid',
++            'production_hold' => false,
++            'admin_approval_status' => 'none',
++            'approval_status' => 'priced',
++        );
++
++        $GLOBALS['le_mock_http_handler'] = function ($url, $args) use (&$orderRow, &$nasPatched, &$sbPatched) {
++            $method = $args['method'] ?? 'GET';
++            if (strpos($url, '/make_orders?id=eq.605') !== false && $method === 'GET') {
++                return $this->mockJsonResponse(200, array($orderRow));
++            }
++            if (strpos($url, '/make_orders?id=eq.605') !== false && $method === 'PATCH') {
++                if (strpos($url, 'db.lenas.me') !== false) $nasPatched++;
++                else $sbPatched++;
++                return $this->mockJsonResponse(200, array($orderRow));
++            }
++            return $this->mockJsonResponse(201, array(array('id' => 1)));
++        };
++
++        $controller = (new ReflectionClass(LEMakeApiController::class))->newInstanceWithoutConstructor();
++        $req = new WP_REST_Request(array('version_number' => 2, 'comments' => 'Go ahead'), array('id' => 605));
++
++        $blockedRes = $controller->approve_order_version($req);
++        $this->assertInstanceOf(WP_REST_Response::class, $blockedRes);
++        $this->assertSame(403, $blockedRes->get_status());
++        $data = $blockedRes->get_data();
++        $this->assertSame('payment_hold_required', $data['code']);
++        $this->assertSame(0, $nasPatched);
++
++        // Once paid, salesperson approval succeeds (200)
++        $orderRow['money_received'] = 25000;
++        $orderRow['amount_due'] = 0;
++        $orderRow['payment_status'] = 'paid';
++        $okRes = $controller->approve_order_version($req);
++        $this->assertIsArray($okRes);
++        $this->assertTrue($okRes['success']);
++        $this->assertSame(1, $nasPatched);
++        $this->assertSame(1, $sbPatched);
++    }
++
++    public function testSyncGeneralQuotationMirrorsIdempotentlyToNasAndNoOpsOffline(): void {
++        $calls = array();
++        $GLOBALS['le_mock_http_handler'] = function ($url, $args) use (&$calls) {
++            $method = $args['method'] ?? 'GET';
++            $calls[] = $method . ' ' . $url;
++            if (strpos($url, '/quotations?quote_number=eq.') !== false && $method === 'GET') {
++                return $this->mockJsonResponse(200, array());
++            }
++            if (strpos($url, '/quotations') !== false && $method === 'POST') {
++                return $this->mockJsonResponse(201, array(array('id' => 88)));
++            }
++            if (strpos($url, '/quotation_items') !== false && $method === 'POST') {
++                return $this->mockJsonResponse(201, array(array('id' => 1)));
++            }
++            return $this->mockJsonResponse(200, array());
++        };
++
++        $client = LEMakeNasDbClient::get_instance();
++        $nasId = $client->sync_general_quotation(
++            array('quote_number' => 'Q-PORTAL-001', 'customer_name' => 'Acme Ltd', 'grand_total' => 15000),
++            array(array('name' => 'Workstation', 'quantity' => 2, 'rate' => 7500))
++        );
++        $this->assertSame(88, $nasId);
++        $this->assertNotEmpty(array_filter($calls, static fn($c) => strpos($c, 'POST') !== false && strpos($c, 'quotation_items') !== false));
++    }
++
++    public function testPortalRolesCanAttachFileAndAdvanceStage(): void {
++        $GLOBALS['le_mock_http_handler'] = function ($url, $args) {
++            $method = $args['method'] ?? 'GET';
++            if (strpos($url, '/make_orders?id=eq.502') !== false && $method === 'GET') {
++                return $this->mockJsonResponse(200, array(array(
++                    'id' => 502,
++                    'status' => 'Placed',
++                    'salesman_id' => 77,
++                    'furniture_name' => 'Executive Table',
++                    'pdf_urls' => array(),
++                    'invoice_attachment_urls' => array(),
++                    'production_hold' => false,
++                    'admin_approval_status' => 'none',
++                    'amount_due' => 0,
++                )));
++            }
++            if (strpos($url, '/make_orders?id=eq.502') !== false && $method === 'PATCH') {
++                return $this->mockJsonResponse(200, array(array('id' => 502, 'status' => 'Work in process')));
++            }
++            return $this->mockJsonResponse(201, array(array('id' => 1)));
++        };
++
++        $GLOBALS['le_mock_current_user_can'] = array(
++            'administrator' => false,
++            'manage_options' => false,
++            'approve_make_orders' => false,
++            'update_production_status' => false,
++            'upload_make_drawings' => false,
++            'alter_make' => false,
++            'create_make_orders' => false,
++            'write_make' => false,
++        );
++
++        $controller = (new ReflectionClass(LEMakeApiController::class))->newInstanceWithoutConstructor();
++
++        // portal_salesperson attaches drawing/file
++        $GLOBALS['le_mock_current_user']->roles = array('portal_salesperson');
++        $attachReq = new WP_REST_Request(
++            array(
++                'file_url' => 'https://storage.lenas.me/files/spec.pdf',
++                'file_name' => 'spec.pdf',
++                'note' => 'Customer signed spec',
++            ),
++            array('id' => 502)
++        );
++        $attachRes = $controller->attach_file_to_order($attachReq);
++        $this->assertIsArray($attachRes);
++        $this->assertTrue($attachRes['success']);
++
++        // portal_designer advances stage
++        $GLOBALS['le_mock_current_user']->roles = array('portal_designer');
++        $designerReq = new WP_REST_Request(array('stage' => 'Work in process', 'note' => 'Started'), array('id' => 502));
++        $designerRes = $controller->update_stage($designerReq);
++        $this->assertIsArray($designerRes);
++        $this->assertTrue($designerRes['success']);
++
++        // portal_factory_manager advances stage
++        $GLOBALS['le_mock_current_user']->roles = array('portal_factory_manager');
++        $factoryReq = new WP_REST_Request(array('stage' => 'Work in process', 'note' => 'Factory ack'), array('id' => 502));
++        $factoryRes = $controller->update_stage($factoryReq);
++        $this->assertIsArray($factoryRes);
++        $this->assertTrue($factoryRes['success']);
++    }
++
++    public function testCloudflareAccessHeadersRequireExactApprovedHttpsTunnelWithoutUserinfoOrLookalikes() {
++        $GLOBALS['le_mock_options'] = array_merge($GLOBALS['le_mock_options'] ?? array(), array(
++            'le_make_cf_client_id'     => 'cf-secret-id',
++            'le_make_cf_client_secret' => 'cf-secret-val',
++        ));
++        $client = LEMakeNasDbClient::get_instance();
++
++        $this->assertTrue(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://storage.lenas.me/files/spec.pdf', array('storage.lenas.me')));
++        $this->assertTrue(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://db.lenas.me:443/make_orders', array('db.lenas.me')));
++
++        $this->assertFalse(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://storage.lenas.me@evil.com/spec.pdf', array('storage.lenas.me')));
++        $this->assertFalse(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://storage.lenas.me.evil.com/spec.pdf', array('storage.lenas.me')));
++        $this->assertFalse(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('http://storage.lenas.me/files/spec.pdf', array('storage.lenas.me')));
++        $this->assertFalse(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://storage.lenas.me:8443/files/spec.pdf', array('storage.lenas.me')));
++        $this->assertFalse(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://100.88.85.6:8081/files/spec.pdf', array('storage.lenas.me')));
++        $this->assertFalse(LEMakeNasDbClient::is_approved_cloudflare_tunnel_url('https://db.lenas.me/files/spec.pdf', array('storage.lenas.me')));
++
++        $this->assertArrayHasKey('CF-Access-Client-Id', $client->get_approved_cf_headers('https://storage.lenas.me/files/spec.pdf', array('storage.lenas.me')));
++        $this->assertSame(array(), $client->get_approved_cf_headers('https://storage.lenas.me@evil.com/files/spec.pdf', array('storage.lenas.me')));
++        $this->assertSame(array(), $client->get_approved_cf_headers('https://attacker-storage.lenas.me/files/spec.pdf', array('storage.lenas.me')));
++    }
++}
+diff --git a/tests/unit/PortalSecurityHardeningTest.php b/tests/unit/PortalSecurityHardeningTest.php
+new file mode 100644
+index 0000000..ef48e5a
+--- /dev/null
++++ b/tests/unit/PortalSecurityHardeningTest.php
+@@ -0,0 +1,96 @@
++<?php
++
++use PHPUnit\Framework\TestCase;
++
++if (!function_exists('add_settings_error')) {
++    function add_settings_error($setting, $code, $message, $type = 'error') {
++        $GLOBALS['le_mock_settings_errors'][] = compact('setting', 'code', 'message', 'type');
++    }
++}
++if (!function_exists('wp_remote_get')) {
++    function wp_remote_get($url, $args = array()) {
++        if (!empty($GLOBALS['le_mock_http_handler']) && is_callable($GLOBALS['le_mock_http_handler'])) {
++            return call_user_func($GLOBALS['le_mock_http_handler'], $url, array_merge($args, array('method' => 'GET')));
++        }
++        return new WP_Error('mock_offline', 'Offline unit test stub');
++    }
++}
++if (!function_exists('wp_remote_retrieve_response_code')) {
++    function wp_remote_retrieve_response_code($res) {
++        if (!empty($GLOBALS['le_mock_http_handler']) && is_array($res) && isset($res['response']['code'])) {
++            return intval($res['response']['code']);
++        }
++        return (is_array($res) && isset($res['response']['code'])) ? intval($res['response']['code']) : 0;
++    }
++}
++
++require_once dirname(__DIR__, 2) . '/plugins/le-make-sales-portal/includes/class-admin-settings.php';
++require_once dirname(__DIR__, 2) . '/plugins/le-make-sales-portal/includes/class-nas-db-client.php';
++require_once dirname(__DIR__, 2) . '/plugins/le-make-sales-portal/includes/class-api-controller.php';
++
++class PortalSecurityHardeningTest extends TestCase {
++    private $prevOptions;
++
++    protected function setUp(): void {
++        $this->prevOptions = $GLOBALS['le_mock_options'] ?? array();
++        $GLOBALS['le_mock_settings_errors'] = array();
++    }
++
++    protected function tearDown(): void {
++        $GLOBALS['le_mock_options'] = $this->prevOptions;
++    }
++
++    public function testSettingsEncryptCfSecretAndServiceKeyAtRestAndDecryptTransparently(): void {
++        $settings = LEMakeAdminSettings::get_instance();
++        $client = LEMakeNasDbClient::get_instance();
++
++        $cfSecret = 'synthetic_cf_client_secret_value_for_test';
++        $sbKey = 'sb_secret_synthetic_key_value_for_test';
++
++        $encryptedCf = $settings->sanitize_cf_secret($cfSecret);
++        $encryptedSb = $settings->sanitize_service_key($sbKey);
++
++        $this->assertStringStartsWith('enc:v1:', $encryptedCf);
++        $this->assertNotSame($cfSecret, $encryptedCf);
++        $this->assertStringStartsWith('enc:v1:', $encryptedSb);
++        $this->assertNotSame($sbKey, $encryptedSb);
++
++        // Saving an already-encrypted option preserves enc:v1: without double-encrypting.
++        $this->assertSame($encryptedCf, $settings->sanitize_cf_secret($encryptedCf));
++
++        update_option('le_make_cf_client_secret', $encryptedCf);
++        update_option('le_make_supabase_service_key', $encryptedSb);
++
++        $this->assertSame($cfSecret, $client->get_cf_secret());
++        $this->assertSame($sbKey, $client->get_service_key());
++
++        // Plaintext legacy option still decodes cleanly during rollout.
++        update_option('le_make_cf_client_secret', 'legacy_plain_cf');
++        $this->assertSame('legacy_plain_cf', $client->get_cf_secret());
++    }
++
++    public function testZeroSalePriceIsPreservedWhileTrueNullRemainsNull(): void {
++        $client = LEMakeNasDbClient::get_instance();
++        $ref = new ReflectionMethod(LEMakeNasDbClient::class, 'preserve_nullable_price');
++        $ref->setAccessible(true);
++
++        $this->assertSame(0.0, $ref->invoke($client, 0));
++        $this->assertSame(0.0, $ref->invoke($client, 0.0));
++        $this->assertSame(0.0, $ref->invoke($client, '0'));
++        $this->assertSame(125.5, $ref->invoke($client, '125.50'));
++        $this->assertNull($ref->invoke($client, null));
++        $this->assertNull($ref->invoke($client, ''));
++    }
++
++    public function testMediaProxyEnforcesSandboxCspAndAttachmentForSvgWhileKeepingRasterInline(): void {
++        $svgHeaders = LEMakeApiController::build_media_proxy_headers('image/svg+xml', 'diagram.svg', 512);
++        $this->assertSame("sandbox; default-src 'none';", $svgHeaders['Content-Security-Policy']);
++        $this->assertStringStartsWith('attachment;', $svgHeaders['Content-Disposition']);
++        $this->assertSame('private, no-store, max-age=0', $svgHeaders['Cache-Control']);
++        $this->assertSame('nosniff', $svgHeaders['X-Content-Type-Options']);
++
++        $pngHeaders = LEMakeApiController::build_media_proxy_headers('image/png', 'photo.png', 1024);
++        $this->assertArrayNotHasKey('Content-Security-Policy', $pngHeaders);
++        $this->assertStringStartsWith('inline;', $pngHeaders['Content-Disposition']);
++    }
++}
+diff --git a/tests/unit/QuotationRegressionTest.php b/tests/unit/QuotationRegressionTest.php
+index 3afa426..8a9fc1a 100644
+--- a/tests/unit/QuotationRegressionTest.php
++++ b/tests/unit/QuotationRegressionTest.php
+@@ -408,4 +408,628 @@ class QuotationRegressionTest extends TestCase {
+         $this->assertNotEmpty( $attachments );
+         $this->assertStringEndsWith( 'Leading-Edge-Quotation-LE-REG-601.pdf', $attachments[0] );
+     }
++    // =========================================================================
++    // SECTION F: SALESPERSON SUMMARY ROW VISIBILITY & CHARGE PROTECTION
++    // =========================================================================
++
++    public function testFrontendFormRendersSummaryCheckboxesEnabledForSalespersonWhileChargesRemainDisabled() {
++        global $le_mock_current_user, $le_mock_current_user_can;
++
++        // Ensure user is showroom_salesperson without elevated caps
++        $this->assertEquals( [ 'showroom_salesperson' ], $le_mock_current_user->roles );
++        $this->assertFalse( current_user_can( 'manage_woocommerce' ) );
++        $this->assertFalse( current_user_can( 'administrator' ) );
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        $html = $frontend->render_frontend_builder();
++
++        // 1. All six summary row visibility checkboxes must NOT be disabled for salesperson
++        $summary_checkbox_names = [
++            'le_show_subtotal',
++            'le_show_fitting',
++            'le_show_delivery',
++            'le_show_discount',
++            'le_show_grand_total',
++            'le_show_advance'
++        ];
++        foreach ( $summary_checkbox_names as $name ) {
++            $this->assertMatchesRegularExpression(
++                '/<input[^>]*type="checkbox"[^>]*name="' . preg_quote( $name, '/' ) . '"(?!.*disabled)/i',
++                $html,
++                "Summary visibility checkbox '{$name}' must NOT have disabled attribute for salesperson."
++            );
++        }
++
++        // 2. Financial charge inputs MUST remain disabled for salesperson
++        $restricted_charge_inputs = [
++            'le_fitting_charge',
++            'le_delivery_charge',
++            'le_discount_value',
++            'le_discount_type',
++            'le_advance_value',
++            'le_advance_type'
++        ];
++        foreach ( $restricted_charge_inputs as $name ) {
++            $this->assertMatchesRegularExpression(
++                '/<(input|select)[^>]*name="' . preg_quote( $name, '/' ) . '"[^>]*disabled/i',
++                $html,
++                "Restricted charge input '{$name}' MUST have disabled attribute for salesperson."
++            );
++        }
++    }
++
++    public function testSalespersonCanSaveUncheckedSummaryVisibilityRowsWhileFinancialChargesRemainProtected() {
++        global $le_mock_current_user, $le_mock_current_user_can;
++        $this->createQuotationWithItems( 701, 2, 42 );
++
++        // Initial metadata: all summary checkboxes 'yes', with existing non-zero financial charges
++        update_post_meta( 701, '_le_show_subtotal', 'yes' );
++        update_post_meta( 701, '_le_show_fitting', 'yes' );
++        update_post_meta( 701, '_le_show_delivery', 'yes' );
++        update_post_meta( 701, '_le_show_discount', 'yes' );
++        update_post_meta( 701, '_le_show_grand_total', 'yes' );
++        update_post_meta( 701, '_le_show_advance', 'yes' );
++
++        update_post_meta( 701, '_le_fitting_charge', 1500.0 );
++        update_post_meta( 701, '_le_delivery_charge', 750.0 );
++        update_post_meta( 701, '_le_discount_value', 10.0 );
++        update_post_meta( 701, '_le_discount_type', 'percent' );
++        update_post_meta( 701, '_le_advance_value', 50.0 );
++        update_post_meta( 701, '_le_advance_type', 'percent' );
++
++        // Salesperson unchecks subtotal and discount (omits them from POST),
++        // leaves fitting, delivery, grand_total, advance checked ('yes'),
++        // and attempts to tamper with restricted financial charge fields
++        $_POST = [
++            'le_quote_frontend_nonce' => 'mock_nonce',
++            'quote_id'                => 701,
++            'quote_no'                => 'LE-REG-701',
++            'customer_name'           => 'Jane Doe',
++            // Omitted: le_show_subtotal (unchecked)
++            'le_show_fitting'         => 'yes',
++            'le_show_delivery'        => 'yes',
++            // Omitted: le_show_discount (unchecked)
++            'le_show_grand_total'     => 'yes',
++            'le_show_advance'         => 'yes',
++            // Tampered financial fields:
++            'le_fitting_charge'       => 0.0,
++            'le_delivery_charge'      => 0.0,
++            'le_discount_value'       => 99.0,
++            'le_discount_type'        => 'fixed',
++            'le_advance_value'        => 5.0,
++            'le_advance_type'         => 'fixed',
++            'items'                   => [
++                [
++                    'name'      => 'Item 1',
++                    'image_url' => '',
++                    'image_id'  => 0,
++                    'quantity'  => 1,
++                    'rate'      => 5000,
++                    'unit'      => 'pcs',
++                    'specs'     => 'Test Spec'
++                ]
++            ]
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_success' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_SUCCESS', $e->getMessage() );
++        }
++
++        // 1. Visibility preferences must persist correctly: unchecked -> 'no', checked -> 'yes'
++        $this->assertEquals( 'no', get_post_meta( 701, '_le_show_subtotal', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 701, '_le_show_fitting', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 701, '_le_show_delivery', true ) );
++        $this->assertEquals( 'no', get_post_meta( 701, '_le_show_discount', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 701, '_le_show_grand_total', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 701, '_le_show_advance', true ) );
++
++        // 2. Financial charges must remain strictly unchanged (protected against tampering)
++        $this->assertEquals( 1500.0, get_post_meta( 701, '_le_fitting_charge', true ) );
++        $this->assertEquals( 750.0, get_post_meta( 701, '_le_delivery_charge', true ) );
++        $this->assertEquals( 10.0, get_post_meta( 701, '_le_discount_value', true ) );
++        $this->assertEquals( 'percent', get_post_meta( 701, '_le_discount_type', true ) );
++        $this->assertEquals( 50.0, get_post_meta( 701, '_le_advance_value', true ) );
++        $this->assertEquals( 'percent', get_post_meta( 701, '_le_advance_type', true ) );
++    }
++
++    public function testSalespersonSummaryVisibilityPreferencesControlRenderedHtml() {
++        $this->createQuotationWithItems( 701, 1, 42 );
++
++        // Case 1: Fitting charge and discount are hidden ('no')
++        update_post_meta( 701, '_le_show_subtotal', 'yes' );
++        update_post_meta( 701, '_le_show_fitting', 'no' );
++        update_post_meta( 701, '_le_show_delivery', 'yes' );
++        update_post_meta( 701, '_le_show_discount', 'no' );
++        update_post_meta( 701, '_le_show_grand_total', 'yes' );
++        update_post_meta( 701, '_le_show_advance', 'yes' );
++        update_post_meta( 701, '_le_fitting_charge', 500.0 );
++        update_post_meta( 701, '_le_delivery_charge', 300.0 );
++        update_post_meta( 701, '_le_discount_value', 10.0 );
++
++        $html = LE_QB_Quotation_PDF::get_quotation_html( 701 );
++
++        $this->assertStringContainsString( 'Subtotal', $html );
++        $this->assertStringNotContainsString( 'Fitting charge', $html, 'Fitting charge row must be omitted when visibility is no.' );
++        $this->assertStringContainsString( 'Delivery charge', $html );
++        $this->assertStringNotContainsString( 'Discount', $html, 'Discount row must be omitted when visibility is no.' );
++        $this->assertStringContainsString( 'Total Cost:', $html );
++
++        // Case 2: Re-enable fitting charge and discount ('yes')
++        update_post_meta( 701, '_le_show_fitting', 'yes' );
++        update_post_meta( 701, '_le_show_discount', 'yes' );
++
++        $html2 = LE_QB_Quotation_PDF::get_quotation_html( 701 );
++        $this->assertStringContainsString( 'Fitting charge', $html2, 'Fitting charge row must appear when visibility is yes.' );
++        $this->assertStringContainsString( 'Discount', $html2, 'Discount row must appear when visibility is yes.' );
++    }
++
++    public function testSalespersonCanRecheckAndSavePreviouslyUncheckedSummaryVisibilityRows() {
++        $this->createQuotationWithItems( 702, 1, 42 );
++
++        // Initial metadata: subtotal and fitting are 'no'
++        update_post_meta( 702, '_le_show_subtotal', 'no' );
++        update_post_meta( 702, '_le_show_fitting', 'no' );
++        update_post_meta( 702, '_le_show_delivery', 'yes' );
++        update_post_meta( 702, '_le_show_discount', 'no' );
++        update_post_meta( 702, '_le_show_grand_total', 'yes' );
++        update_post_meta( 702, '_le_show_advance', 'no' );
++
++        // Salesperson re-checks ALL six checkboxes
++        $_POST = [
++            'le_quote_frontend_nonce' => 'mock_nonce',
++            'quote_id'                => 702,
++            'quote_no'                => 'LE-REG-702',
++            'customer_name'           => 'Jane Doe',
++            'le_show_subtotal'        => 'yes',
++            'le_show_fitting'         => 'yes',
++            'le_show_delivery'        => 'yes',
++            'le_show_discount'        => 'yes',
++            'le_show_grand_total'     => 'yes',
++            'le_show_advance'         => 'yes',
++            'items'                   => [
++                [
++                    'name'      => 'Item 1',
++                    'image_url' => '',
++                    'image_id'  => 0,
++                    'quantity'  => 1,
++                    'rate'      => 5000,
++                    'unit'      => 'pcs',
++                    'specs'     => 'Test Spec'
++                ]
++            ]
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_success' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_SUCCESS', $e->getMessage() );
++        }
++
++        // All six visibility settings must now be 'yes'
++        $this->assertEquals( 'yes', get_post_meta( 702, '_le_show_subtotal', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 702, '_le_show_fitting', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 702, '_le_show_delivery', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 702, '_le_show_discount', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 702, '_le_show_grand_total', true ) );
++        $this->assertEquals( 'yes', get_post_meta( 702, '_le_show_advance', true ) );
++    }
++
++    public function testSalespersonCanUncheckAllSixSummaryVisibilityRows() {
++        $this->createQuotationWithItems( 703, 1, 42 );
++
++        // Salesperson unchecks ALL six checkboxes
++        $_POST = [
++            'le_quote_frontend_nonce' => 'mock_nonce',
++            'quote_id'                => 703,
++            'quote_no'                => 'LE-REG-703',
++            'customer_name'           => 'Jane Doe',
++            // All six le_show_* omitted
++            'items'                   => [
++                [
++                    'name'      => 'Item 1',
++                    'image_url' => '',
++                    'image_id'  => 0,
++                    'quantity'  => 1,
++                    'rate'      => 5000,
++                    'unit'      => 'pcs',
++                    'specs'     => 'Test Spec'
++                ]
++            ]
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_success' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_SUCCESS', $e->getMessage() );
++        }
++
++        // All six visibility settings must be saved as 'no'
++        $checkbox_keys = [
++            '_le_show_subtotal',
++            '_le_show_fitting',
++            '_le_show_delivery',
++            '_le_show_discount',
++            '_le_show_grand_total',
++            '_le_show_advance'
++        ];
++        foreach ( $checkbox_keys as $key ) {
++            $this->assertEquals( 'no', get_post_meta( 703, $key, true ), "Key {$key} must be persisted as 'no'." );
++        }
++    }
++
++    public function testSalespersonCanToggleEachCheckboxIndependentlyAndPersistAcrossReopen() {
++        $this->createQuotationWithItems( 705, 1, 42 );
++
++        $checkbox_map = [
++            'le_show_subtotal'    => '_le_show_subtotal',
++            'le_show_fitting'     => '_le_show_fitting',
++            'le_show_delivery'    => '_le_show_delivery',
++            'le_show_discount'    => '_le_show_discount',
++            'le_show_grand_total' => '_le_show_grand_total',
++            'le_show_advance'     => '_le_show_advance',
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++
++        // Test each checkbox toggled independently to OFF while the other five remain ON
++        foreach ( $checkbox_map as $target_post_key => $target_meta_key ) {
++            $_POST = [
++                'le_quote_frontend_nonce' => 'mock_nonce',
++                'quote_id'                => 705,
++                'quote_no'                => 'LE-REG-705',
++                'customer_name'           => 'Jane Doe',
++                'items'                   => [
++                    [
++                        'name'      => 'Item 1',
++                        'image_url' => '',
++                        'image_id'  => 0,
++                        'quantity'  => 1,
++                        'rate'      => 5000,
++                        'unit'      => 'pcs',
++                        'specs'     => 'Test Spec'
++                    ]
++                ]
++            ];
++
++            // Turn all ON except target
++            foreach ( $checkbox_map as $k => $m ) {
++                if ( $k !== $target_post_key ) {
++                    $_POST[ $k ] = 'yes';
++                }
++            }
++
++            try {
++                $frontend->ajax_save_quote_frontend();
++                $this->fail( 'Expected RuntimeException from wp_send_json_success' );
++            } catch ( \RuntimeException $e ) {
++                $this->assertStringContainsString( 'WP_SEND_JSON_SUCCESS', $e->getMessage() );
++            }
++
++            // Verify target saved as 'no' and all others saved as 'yes'
++            foreach ( $checkbox_map as $k => $m ) {
++                if ( $k === $target_post_key ) {
++                    $this->assertEquals( 'no', get_post_meta( 705, $m, true ), "Key {$m} must be 'no' when unchecked independently." );
++                } else {
++                    $this->assertEquals( 'yes', get_post_meta( 705, $m, true ), "Key {$m} must remain 'yes' when {$target_post_key} is unchecked." );
++                }
++            }
++
++            // Verify reopening the quotation loads saved state into frontend HTML
++            $_GET['edit_quote'] = 705;
++            $html = $frontend->render_frontend_builder();
++
++            // Target checkbox must NOT be checked
++            $this->assertMatchesRegularExpression(
++                '/<input[^>]*name="' . preg_quote( $target_post_key, '/' ) . '"(?!.*checked)/i',
++                $html,
++                "Checkbox {$target_post_key} must be unchecked upon reopening quotation."
++            );
++
++            // Other checkboxes MUST be checked
++            foreach ( $checkbox_map as $k => $m ) {
++                if ( $k !== $target_post_key ) {
++                    $this->assertMatchesRegularExpression(
++                        '/<input[^>]*name="' . preg_quote( $k, '/' ) . '"[^>]*checked/i',
++                        $html,
++                        "Checkbox {$k} must remain checked upon reopening quotation."
++                    );
++                }
++            }
++        }
++        unset( $_GET['edit_quote'] );
++    }
++
++    public function testAdministratorCanUpdateSummaryCheckboxesAndFinancialCharges() {
++        global $le_mock_current_user, $le_mock_current_user_can;
++        $this->createQuotationWithItems( 704, 1, 42 );
++
++        // Switch to administrator user
++        $le_mock_current_user->ID = 1;
++        $le_mock_current_user->roles = [ 'administrator' ];
++        $le_mock_current_user_can = [ 'edit_posts' => true, 'manage_woocommerce' => true, 'administrator' => true ];
++
++        $_POST = [
++            'le_quote_frontend_nonce' => 'mock_nonce',
++            'quote_id'                => 704,
++            'quote_no'                => 'LE-REG-704',
++            'customer_name'           => 'Jane Doe',
++            'le_show_subtotal'        => 'yes',
++            'le_show_fitting'         => 'yes',
++            // le_show_delivery omitted -> 'no'
++            // le_show_discount omitted -> 'no'
++            'le_show_grand_total'     => 'yes',
++            'le_show_advance'         => 'yes',
++            'le_fitting_charge'       => 2200.0,
++            'le_delivery_charge'      => 900.0,
++            'le_discount_value'       => 25.0,
++            'le_discount_type'        => 'fixed',
++            'le_advance_value'        => 45.0,
++            'le_advance_type'         => 'fixed',
++            'items'                   => [
++                [
++                    'name'      => 'Item 1',
++                    'image_url' => '',
++                    'image_id'  => 0,
++                    'quantity'  => 1,
++                    'rate'      => 5000,
++                    'unit'      => 'pcs',
++                    'specs'     => 'Test Spec'
++                ]
++            ]
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_success' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_SUCCESS', $e->getMessage() );
++        }
++
++        // Check visibility preferences
++        $this->assertEquals( 'yes', get_post_meta( 704, '_le_show_subtotal', true ) );
++        $this->assertEquals( 'no', get_post_meta( 704, '_le_show_delivery', true ) );
++        $this->assertEquals( 'no', get_post_meta( 704, '_le_show_discount', true ) );
++
++        // Check administrator was able to update financial charges
++        $this->assertEquals( 2200.0, get_post_meta( 704, '_le_fitting_charge', true ) );
++        $this->assertEquals( 900.0, get_post_meta( 704, '_le_delivery_charge', true ) );
++        $this->assertEquals( 25.0, get_post_meta( 704, '_le_discount_value', true ) );
++        $this->assertEquals( 'fixed', get_post_meta( 704, '_le_discount_type', true ) );
++        $this->assertEquals( 45.0, get_post_meta( 704, '_le_advance_value', true ) );
++        $this->assertEquals( 'fixed', get_post_meta( 704, '_le_advance_type', true ) );
++    }
++
++    public function testUnauthorizedRequestRejectedByAjaxSaveFrontend() {
++        global $le_mock_logged_in, $le_mock_current_user_can;
++        $le_mock_logged_in = false;
++        $le_mock_current_user_can = false;
++
++        $_POST = [
++            'le_quote_frontend_nonce' => 'mock_nonce',
++            'quote_id'                => 0,
++            'quote_no'                => 'LE-NEW-999',
++            'customer_name'           => 'Unauthorized',
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_error' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_ERROR', $e->getMessage() );
++            $this->assertStringContainsString( 'Unauthorized access', $e->getMessage() );
++        }
++    }
++    // =========================================================================
++    // SECTION G: PUBLISHED QUOTATION EDIT PERMISSIONS & SALESPERSON OWNERSHIP
++    // =========================================================================
++
++    public function testLinkedSalespersonRoleOverridesGrantEditPublishedPostsOnOwnQuotationsOnly() {
++        require_once dirname( __DIR__, 2 ) . '/plugins/le-portal-core/includes/class-role-manager.php';
++        require_once dirname( __DIR__, 2 ) . '/plugins/le-portal-core/includes/class-software-identity.php';
++
++        $prevUsers = $GLOBALS['le_mock_users'] ?? [];
++        $prevUserMeta = $GLOBALS['le_mock_user_meta'] ?? [];
++        try {
++            // Case 1: Linked salesperson (mirrors akib/mohim with le_nas_user_id + write_quotation)
++            $linkedUser = new \WP_User( 42, 'sales_akib', 'akib@leadingedge.com.bd', [ 'portal_salesperson', 'showroom_salesperson' ] );
++            $GLOBALS['le_mock_users'][42] = $linkedUser;
++            update_user_meta( 42, \LE_Portal_Software_Identity::META_SOURCE_USER_ID, 713 );
++            update_user_meta( 42, \LE_Portal_Software_Identity::META_GROUP_ID, 3 );
++            update_user_meta( 42, \LE_Portal_Software_Identity::META_GROUP_ACTIVE, 1 );
++            update_user_meta( 42, \LE_Portal_Software_Identity::META_GROUP_PORTAL_SYNC, 1 );
++            update_user_meta( 42, \LE_Portal_Software_Identity::META_GROUP_PERMISSIONS, [
++                'read_quotation'  => true,
++                'write_quotation' => true,
++                'read_make'       => true,
++                'write_make'      => true,
++            ] );
++
++            $overrides = \LE_Portal_Software_Identity::get_capability_overrides( $linkedUser );
++            $this->assertTrue( $overrides['edit_posts'] );
++            $this->assertTrue( $overrides['publish_posts'] );
++            $this->assertTrue( $overrides['edit_published_posts'], 'Linked salesperson with write_quotation must be allowed to edit own published quotations.' );
++            $this->assertFalse( $overrides['edit_others_posts'] );
++            $this->assertFalse( $overrides['delete_published_posts'] );
++            $this->assertFalse( $overrides['manage_woocommerce'] );
++
++            $effective = \LE_Portal_Role_Manager::filter_backward_compatibility_caps( [], [ 'edit_published_posts' ], [], $linkedUser );
++            $this->assertTrue( $effective['edit_published_posts'] );
++            $this->assertFalse( $effective['edit_others_posts'] );
++
++            // Case 2: Unlinked portal_salesperson fallback role also permits own published edits without edit_others_posts
++            $unlinkedSales = new \WP_User( 43, 'sales_unlinked', 'unlinked@leadingedge.com.bd', [ 'portal_salesperson' ] );
++            $GLOBALS['le_mock_users'][43] = $unlinkedSales;
++            $fallbackCaps = \LE_Portal_Role_Manager::filter_backward_compatibility_caps( [], [ 'edit_published_posts' ], [], $unlinkedSales );
++            $this->assertTrue( $fallbackCaps['edit_posts'] );
++            $this->assertTrue( $fallbackCaps['publish_posts'] );
++            $this->assertTrue( $fallbackCaps['edit_published_posts'] );
++            $this->assertArrayNotHasKey( 'edit_others_posts', $fallbackCaps );
++        } finally {
++            $GLOBALS['le_mock_users'] = $prevUsers;
++            $GLOBALS['le_mock_user_meta'] = $prevUserMeta;
++        }
++    }
++
++    public function testSalespersonCanEditOwnPublishedQuotationCheckboxesWhileBlockedOnOthersQuotation() {
++        $this->createQuotationWithItems( 710, 1, 42 );
++        $this->createQuotationWithItems( 711, 1, 999 );
++
++        // Owning salesperson toggles checkboxes on own published quote (710) -> succeeds cleanly
++        $_POST = [
++            'le_quote_frontend_nonce' => 'mock_nonce',
++            'quote_id'                => 710,
++            'quote_no'                => 'LE-REG-710',
++            'customer_name'           => 'Published Owner Edit',
++            'le_show_subtotal'        => 'yes',
++            // le_show_fitting omitted -> 'no'
++            'le_show_delivery'        => 'yes',
++            'le_show_discount'        => 'yes',
++            'le_show_grand_total'     => 'yes',
++            'le_show_advance'         => 'yes',
++            'items'                   => [
++                [
++                    'name'      => 'Item A',
++                    'image_url' => '',
++                    'image_id'  => 0,
++                    'quantity'  => 2,
++                    'rate'      => 1000,
++                    'unit'      => 'pcs',
++                    'specs'     => 'Oak',
++                ]
++            ]
++        ];
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_success' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_SUCCESS', $e->getMessage() );
++        }
++        $this->assertSame( 'no', get_post_meta( 710, '_le_show_fitting', true ) );
++
++        // Non-admin salesperson (ID 42) must NOT overwrite another salesperson's published quote (711)
++        $_POST['quote_id'] = 711;
++        try {
++            $frontend->ajax_save_quote_frontend();
++            $this->fail( 'Expected RuntimeException from wp_send_json_error' );
++        } catch ( \RuntimeException $e ) {
++            $this->assertStringContainsString( 'WP_SEND_JSON_ERROR', $e->getMessage() );
++            $this->assertStringContainsString( 'another salesperson', $e->getMessage() );
++        }
++
++        // Direct GET ?edit_quote=711 for another salesperson must render permission error
++        $_GET['edit_quote'] = 711;
++        $blockedHtml = $frontend->render_frontend_builder();
++        $this->assertStringContainsString( 'permission', strtolower( $blockedHtml ) );
++        unset( $_GET['edit_quote'] );
++    }
++
++    public function testShowroomSalespersonRoleNeverGrantsEditOthersPostsAndBlocksUnlinkedCrossAuthorAccess() {
++        $this->createQuotationWithItems( 730, 1, 999 );
++
++        // Verify role definition sets edit_others_posts => false and actively strips pre-existing cap if present
++        $pluginFile = dirname( __DIR__, 2 ) . '/plugins/le-quotation-builder/le-quotation-builder.php';
++        $src = file_get_contents( $pluginFile );
++        $this->assertNotFalse( $src );
++        $this->assertStringContainsString( "'edit_others_posts'    => false", $src );
++        $this->assertStringContainsString( "remove_cap( 'edit_others_posts' )", $src );
++
++        global $le_mock_current_user, $le_mock_current_user_can;
++        $prevUser = $le_mock_current_user;
++        $prevCap = $le_mock_current_user_can;
++        try {
++            // Simulate a rogue/legacy user holding edit_others_posts WITHOUT administrator/manage_options
++            $le_mock_current_user = new \WP_User( 55, 'unlinked_salesperson', 'unlinked@test.com', [ 'showroom_salesperson' ] );
++            $le_mock_current_user_can = [
++                'edit_posts'        => true,
++                'publish_posts'     => true,
++                'edit_others_posts' => true,
++                'manage_options'    => false,
++                'administrator'     => false,
++            ];
++
++            $frontend = new LE_QB_Quotation_Frontend();
++
++            // 1. Direct frontend GET ?edit_quote=730 must deny even if edit_others_posts is true
++            $_GET['edit_quote'] = 730;
++            $html = $frontend->render_frontend_builder();
++            $this->assertStringContainsString( 'permission to edit another salesperson', strtolower( $html ) );
++            unset( $_GET['edit_quote'] );
++
++            // 2. ajax_save_quote_frontend on 730 must deny even if edit_others_posts is true
++            $_POST = [
++                'le_quote_frontend_nonce' => 'mock_nonce',
++                'quote_id'                => 730,
++                'le_quote_number'         => 'LE-IDOR-730',
++                'le_customer_name'        => 'Tampered Customer',
++                'items'                   => [],
++            ];
++            try {
++                $frontend->ajax_save_quote_frontend();
++                $this->fail( 'Expected IDOR rejection on ajax_save_quote_frontend.' );
++            } catch ( \RuntimeException $e ) {
++                $this->assertStringContainsString( 'modify another salesperson', $e->getMessage() );
++            }
++
++            // 3. Linked portal_salesperson cannot access others' quotes either
++            $le_mock_current_user = new \WP_User( 56, 'linked_portal_sales', 'portal@test.com', [ 'portal_salesperson' ] );
++            $le_mock_current_user_can = [
++                'edit_posts'        => true,
++                'create_quotations' => true,
++                'manage_options'    => false,
++                'administrator'     => false,
++            ];
++            $_GET['edit_quote'] = 730;
++            $portalHtml = $frontend->render_frontend_builder();
++            $this->assertStringContainsString( 'permission to edit another salesperson', strtolower( $portalHtml ) );
++            unset( $_GET['edit_quote'] );
++
++            // 4. Administrator / manage_options CAN edit quotation 730
++            $le_mock_current_user = new \WP_User( 1, 'admin', 'admin@test.com', [ 'administrator' ] );
++            $le_mock_current_user_can = [
++                'edit_posts'     => true,
++                'manage_options' => true,
++                'administrator'  => true,
++            ];
++            $_GET['edit_quote'] = 730;
++            $adminHtml = $frontend->render_frontend_builder();
++            $this->assertStringNotContainsString( 'permission to edit another salesperson', strtolower( $adminHtml ) );
++            unset( $_GET['edit_quote'] );
++        } finally {
++            $le_mock_current_user = $prevUser;
++            $le_mock_current_user_can = $prevCap;
++            $_GET = [];
++            $_POST = [];
++        }
++    }
++
++    public function testWebsiteCartQuotesAreClassifiedAsWpOnlySelfServiceAndExcludedFromNasMirror() {
++        $postId = wp_insert_post( [
++            'post_title'  => 'Cart Customer Quote',
++            'post_status' => 'publish',
++            'post_type'   => 'le_quotation',
++            'post_author' => 0,
++        ] );
++        update_post_meta( $postId, '_le_source', 'website_cart' );
++        update_post_meta( $postId, '_le_quote_number', 'WEB-261126-1001' );
++
++        $frontend = new LE_QB_Quotation_Frontend();
++        $ref = new \ReflectionMethod( LE_QB_Quotation_Frontend::class, 'maybe_mirror_quotation_to_nas' );
++        $ref->setAccessible( true );
++        $ref->invoke( $frontend, $postId, 'WEB-261126-1001' );
++
++        $this->assertSame( 'wp_only_customer_self_service', get_post_meta( $postId, '_le_sync_scope', true ) );
++        $this->assertSame( 'not_applicable', get_post_meta( $postId, '_le_nas_synced', true ) );
++    }
+ }
+diff --git a/tests/unit/SoftwareIdentityTest.php b/tests/unit/SoftwareIdentityTest.php
+new file mode 100644
+index 0000000..f2ce875
+--- /dev/null
++++ b/tests/unit/SoftwareIdentityTest.php
+@@ -0,0 +1,295 @@
++<?php
++
++use PHPUnit\Framework\TestCase;
++
++if (!function_exists('sanitize_user')) {
++	function sanitize_user($username, $strict = false) {
++		return preg_replace('/[^a-zA-Z0-9_\-\.\@]/', '', (string)$username);
++	}
++}
++
++if (!function_exists('is_email')) {
++	function is_email($email) {
++		return (bool)filter_var($email, FILTER_VALIDATE_EMAIL);
++	}
++}
++
++if (!function_exists('sanitize_email')) {
++	function sanitize_email($email) {
++		return filter_var($email, FILTER_SANITIZE_EMAIL);
++	}
++}
++
++if (!class_exists('WP_User')) {
++	class WP_User {
++		public $ID;
++		public $user_login;
++		public $user_email;
++		public $roles = [];
++		public $data;
++		public function __construct($id = 0, $login = '', $email = '', $roles = []) {
++			$this->ID = $id;
++			$this->user_login = $login;
++			$this->user_email = $email;
++			$this->roles = $roles;
++			$this->data = (object)[
++				'user_pass' => 'mock_hashed_pass'
++			];
++		}
++		public function set_role($role) {
++			$this->roles = [$role];
++		}
++	}
++}
++
++if (!class_exists('LE_Portal_User_Manager')) {
++	class LE_Portal_User_Manager {
++		const STATUS_ACTIVE = 'active';
++		const STATUS_DISABLED = 'disabled';
++		public static $mock_user_status = 'active';
++		public static function get_user_status($user_id) {
++			return is_array(self::$mock_user_status) ? (self::$mock_user_status[$user_id] ?? self::STATUS_ACTIVE) : self::$mock_user_status;
++		}
++	}
++}
++
++if (!function_exists('get_user_meta')) {
++	function get_user_meta($user_id, $key = '', $single = false) {
++		if (empty($key)) return $GLOBALS['le_mock_user_meta'][$user_id] ?? [];
++		return $GLOBALS['le_mock_user_meta'][$user_id][$key] ?? '';
++	}
++}
++
++if (!function_exists('update_user_meta')) {
++	function update_user_meta($user_id, $key, $value) {
++		$GLOBALS['le_mock_user_meta'][$user_id][$key] = $value;
++		return true;
++	}
++}
++
++if (!function_exists('delete_user_meta')) {
++	function delete_user_meta($user_id, $key) {
++		unset($GLOBALS['le_mock_user_meta'][$user_id][$key]);
++		return true;
++	}
++}
++
++if (!function_exists('get_user_by')) {
++	function get_user_by($field, $value) {
++		$users = $GLOBALS['le_mock_users'] ?? [];
++		foreach ($users as $u) {
++			if ($field === 'id' && $u->ID == $value) return $u;
++			if ($field === 'login' && $u->user_login === $value) return $u;
++			if ($field === 'email' && $u->user_email === $value) return $u;
++		}
++		return false;
++	}
++}
++
++if (!function_exists('wp_set_password')) {
++	function wp_set_password($password, $user_id) {
++		$GLOBALS['le_mock_user_passwords'][$user_id] = $password;
++	}
++}
++
++if (!function_exists('wp_check_password')) {
++	function wp_check_password($password, $hash, $user_id = '') {
++		return ($GLOBALS['le_mock_user_passwords'][$user_id] ?? '') === $password;
++	}
++}
++
++if (!function_exists('wp_generate_password')) {
++	function wp_generate_password($length = 12, $special_chars = true, $extra_special_chars = false) {
++		return bin2hex(random_bytes(max(1, (int)($length / 2))));
++	}
++}
++
++if (!function_exists('get_current_user_id')) {
++	function get_current_user_id() {
++		return $GLOBALS['le_mock_current_user_id'] ?? 0;
++	}
++}
++
++if (!function_exists('wp_salt')) {
++	function wp_salt($scheme = 'auth') {
++		return 'mock-wordpress-salt-at-least-64-characters-long-for-tests-1234567890';
++	}
++}
++
++require_once dirname(__DIR__, 2) . '/plugins/le-portal-core/includes/class-software-identity.php';
++require_once dirname(__DIR__, 2) . '/plugins/le-make-sales-portal/includes/class-nas-db-client.php';
++
++class SoftwareIdentityTest extends TestCase {
++
++	protected function setUp(): void {
++		$GLOBALS['le_mock_user_meta'] = [];
++		$GLOBALS['le_mock_users'] = [];
++		$GLOBALS['le_mock_user_passwords'] = [];
++		$GLOBALS['le_mock_current_user_id'] = 0;
++		LE_Portal_User_Manager::$mock_user_status = 'active';
++	}
++
++	/**
++	 * Scenario 1: 900-second password cache TTL.
++	 * Within 900s, local cache authentication succeeds without querying upstream.
++	 * After 900s, local cache expires and returns null, forcing upstream re-verification.
++	 */
++	public function testPasswordCacheExpiresAfter900Seconds(): void {
++		$user_id = 101;
++		$user = new WP_User($user_id, 'sales_alice', 'alice@leadingedge.com', ['staff']);
++		$GLOBALS['le_mock_users'][$user_id] = $user;
++		$GLOBALS['le_mock_user_passwords'][$user_id] = 'local_valid_password';
++
++		$now = time();
++		// Set valid metadata within TTL
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SOURCE_USER_ID, 501);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, $now - 300); // 300s ago (< 900s)
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SYNCED_AT, $now - 100);          // 100s ago (< 300s)
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_ACTIVE, true);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_PORTAL_SYNC, true);
++
++		$method = new ReflectionMethod('LE_Portal_Software_Identity', 'authenticate_from_local_cache');
++		$method->setAccessible(true);
++
++		// Fresh cache within TTL -> returns WP_User
++		$result = $method->invoke(null, 'sales_alice', 'local_valid_password');
++		$this->assertInstanceOf(WP_User::class, $result);
++		$this->assertSame(101, $result->ID);
++
++		// Expire password cache: 901s ago (> 900s TTL)
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, $now - 901);
++		$expiredResult = $method->invoke(null, 'sales_alice', 'local_valid_password');
++		$this->assertNull($expiredResult, 'Password cache older than 900 seconds must expire and return null.');
++	}
++
++	/**
++	 * Scenario 2: Logout scrambling.
++	 * On sign-out, clear_current_supabase_session removes tokens, timestamps,
++	 * and scrambles the local WordPress password to a 64-character random string.
++	 */
++	public function testLogoutScramblesLocalPasswordAndInvalidatesSession(): void {
++		$user_id = 102;
++		$user = new WP_User($user_id, 'designer_bob', 'bob@leadingedge.com', ['staff']);
++		$GLOBALS['le_mock_users'][$user_id] = $user;
++		$GLOBALS['le_mock_user_passwords'][$user_id] = 'bobs_cached_password';
++		$GLOBALS['le_mock_current_user_id'] = $user_id;
++		$GLOBALS['le_mock_current_user'] = $user;
++
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SOURCE_USER_ID, 502);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, time());
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SYNCED_AT, time());
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SUPABASE_ACCESS, 'secret-access-token');
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SUPABASE_REFRESH, 'secret-refresh-token');
++
++		// Perform logout
++		LE_Portal_Software_Identity::clear_current_supabase_session();
++
++		// Tokens and timestamps must be deleted
++		$this->assertEmpty(get_user_meta($user_id, LE_Portal_Software_Identity::META_SUPABASE_ACCESS, true));
++		$this->assertEmpty(get_user_meta($user_id, LE_Portal_Software_Identity::META_SUPABASE_REFRESH, true));
++		$this->assertEmpty(get_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, true));
++		$this->assertEmpty(get_user_meta($user_id, LE_Portal_Software_Identity::META_SYNCED_AT, true));
++
++		// Local password must be scrambled and NOT match the previous password
++		$newPassword = $GLOBALS['le_mock_user_passwords'][$user_id];
++		$this->assertNotSame('bobs_cached_password', $newPassword);
++		$this->assertGreaterThanOrEqual(32, strlen($newPassword));
++	}
++
++	/**
++	 * Scenario 3: Account deactivation in LE_Portal_User_Manager.
++	 * If user status is 'disabled', local cache authentication is immediately denied.
++	 */
++	public function testDisabledUserAccountIsRejectedFromLocalCache(): void {
++		$user_id = 103;
++		$user = new WP_User($user_id, 'staff_charlie', 'charlie@leadingedge.com', ['staff']);
++		$GLOBALS['le_mock_users'][$user_id] = $user;
++		$GLOBALS['le_mock_user_passwords'][$user_id] = 'charlie_pass';
++
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SOURCE_USER_ID, 503);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, time() - 50);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SYNCED_AT, time() - 50);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_ACTIVE, true);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_PORTAL_SYNC, true);
++
++		// Deactivate the user
++		LE_Portal_User_Manager::$mock_user_status = 'disabled';
++
++		$method = new ReflectionMethod('LE_Portal_Software_Identity', 'authenticate_from_local_cache');
++		$method->setAccessible(true);
++
++		$result = $method->invoke(null, 'staff_charlie', 'charlie_pass');
++		$this->assertNull($result, 'Disabled user must be rejected from local cache.');
++	}
++
++	/**
++	 * Scenario 4: Group deactivation.
++	 * If user's group is deactivated in TrueNAS (META_GROUP_ACTIVE = false),
++	 * local cache authentication is rejected.
++	 */
++	public function testDeactivatedGroupIsRejectedFromLocalCache(): void {
++		$user_id = 104;
++		$user = new WP_User($user_id, 'staff_dave', 'dave@leadingedge.com', ['staff']);
++		$GLOBALS['le_mock_users'][$user_id] = $user;
++		$GLOBALS['le_mock_user_passwords'][$user_id] = 'dave_pass';
++
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SOURCE_USER_ID, 504);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, time() - 50);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SYNCED_AT, time() - 50);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_ACTIVE, false); // Deactivated group
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_PORTAL_SYNC, true);
++
++		$method = new ReflectionMethod('LE_Portal_Software_Identity', 'authenticate_from_local_cache');
++		$method->setAccessible(true);
++
++		$result = $method->invoke(null, 'staff_dave', 'dave_pass');
++		$this->assertNull($result, 'User in deactivated group must be rejected.');
++	}
++
++	/**
++	 * Scenario 5: Multi-session token encryption and preservation.
++	 * Encrypts and decrypts auth tokens using authenticated AES-256-GCM without corruption.
++	 */
++	public function testTokenEncryptionAndDecryptionParity(): void {
++		$encryptMethod = new ReflectionMethod('LE_Portal_Software_Identity', 'encrypt_auth_token');
++		$encryptMethod->setAccessible(true);
++
++		$decryptMethod = new ReflectionMethod('LE_Portal_Software_Identity', 'decrypt_auth_token');
++		$decryptMethod->setAccessible(true);
++
++		$testToken = 'supabase_access_token_header_payload_signature_12345';
++		$encrypted = $encryptMethod->invoke(null, $testToken);
++
++		$this->assertStringStartsWith('enc:v1:', $encrypted);
++		$this->assertNotSame($testToken, $encrypted);
++
++		$decrypted = $decryptMethod->invoke(null, $encrypted);
++		$this->assertSame($testToken, $decrypted, 'Decrypted token must exactly match original plaintext token.');
++	}
++
++	/**
++	 * Scenario 6: Outage tolerance.
++	 * When remote authority is offline, active cached user continues to operate
++	 * normally until the 900s TTL expires.
++	 */
++	public function testOutageToleranceAllowsValidCachedUser(): void {
++		$user_id = 106;
++		$user = new WP_User($user_id, 'sales_eve', 'eve@leadingedge.com', ['staff']);
++		$GLOBALS['le_mock_users'][$user_id] = $user;
++		$GLOBALS['le_mock_user_passwords'][$user_id] = 'eve_pass';
++
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SOURCE_USER_ID, 506);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_PASSWORD_SYNCED_AT, time() - 200);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_SYNCED_AT, time() - 100);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_ACTIVE, true);
++		update_user_meta($user_id, LE_Portal_Software_Identity::META_GROUP_PORTAL_SYNC, true);
++
++		$method = new ReflectionMethod('LE_Portal_Software_Identity', 'authenticate_from_local_cache');
++		$method->setAccessible(true);
++
++		// During remote outage, authenticate_from_local_cache resolves user without remote call
++		$result = $method->invoke(null, 'sales_eve', 'eve_pass');
++		$this->assertInstanceOf(WP_User::class, $result);
++		$this->assertSame(106, $result->ID);
++	}
++}

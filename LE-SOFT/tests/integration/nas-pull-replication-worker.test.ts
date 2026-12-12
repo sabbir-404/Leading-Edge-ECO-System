@@ -40,6 +40,8 @@ const {
     pullBusinessData,
     pullAttachments,
     runReplicationCycle,
+    preserveNullablePrice,
+    resolveOrderPricePair,
     validateFailoverRecord,
     drainFailoverRecoveryRecords,
     verifyRecoveryDrainComplete,
@@ -3854,6 +3856,100 @@ describe('NAS-Side Pull Replication Worker Suite', () => {
 
             expect(status.complete).toBe(true);
             expect(status.stagedRemaining).toBe(0);
+        });
+    });
+
+    describe('12. Unpriced NULL vs Explicit Zero Pricing Preservation', () => {
+        it('initCheckpoints alters make_products and make_orders pricing columns with DEFAULT NULL and preserves unpriced NULL values', async () => {
+            await initCheckpoints(mockPg);
+            const sqlCalls = mockPg.query.mock.calls.map((c: any[]) => String(c[0]).replace(/\s+/g, ' ').trim());
+            expect(sqlCalls.some((s: string) => /ALTER TABLE make_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC\(14, 2\) DEFAULT NULL/i.test(s))).toBe(true);
+            expect(sqlCalls.some((s: string) => /ALTER TABLE make_products ADD COLUMN IF NOT EXISTS sale_price NUMERIC\(14, 2\) DEFAULT NULL/i.test(s))).toBe(true);
+            expect(sqlCalls.some((s: string) => /ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT NULL/i.test(s))).toBe(true);
+            expect(sqlCalls.some((s: string) => /ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS sale_price NUMERIC DEFAULT NULL/i.test(s))).toBe(true);
+            expect(sqlCalls.some((s: string) => /ALTER TABLE make_products ALTER COLUMN cost_price SET DEFAULT NULL/i.test(s))).toBe(true);
+            expect(sqlCalls.some((s: string) => /ALTER TABLE make_orders ALTER COLUMN sale_price SET DEFAULT NULL/i.test(s))).toBe(true);
+        });
+
+        it('preserveNullablePrice and resolveOrderPricePair preserve 0, null, undefined, empty, and positive numbers accurately', () => {
+            expect(preserveNullablePrice(0)).toBe(0);
+            expect(preserveNullablePrice('0')).toBe(0);
+            expect(preserveNullablePrice(null)).toBeNull();
+            expect(preserveNullablePrice(undefined)).toBeNull();
+            expect(preserveNullablePrice('')).toBeNull();
+            expect(preserveNullablePrice(14500.5)).toBe(14500.5);
+
+            expect(resolveOrderPricePair({ total_price: null, sale_price: null })).toEqual({ totalPrice: null, salePrice: null });
+            expect(resolveOrderPricePair({ total_price: undefined, sale_price: undefined })).toEqual({ totalPrice: null, salePrice: null });
+            expect(resolveOrderPricePair({ total_price: 0, sale_price: 5000 })).toEqual({ totalPrice: 0, salePrice: 5000 });
+            expect(resolveOrderPricePair({ total_price: 0, sale_price: 0 })).toEqual({ totalPrice: 0, salePrice: 0 });
+            expect(resolveOrderPricePair({ total_price: 25000, sale_price: 25000 })).toEqual({ totalPrice: 25000, salePrice: 25000 });
+        });
+
+        it('replicates unpriced NULL, explicit 0, missing pricing, and positive pricing across products & orders idempotently including retries', async () => {
+            const nowTs = '2026-11-20T12:00:00Z';
+            mockSupabaseProducts.push(
+                { id: 101, product_code: 'UP-NULL', product_name: 'Unpriced Desk', cost_price: null, sale_price: null, is_active: true, updated_at: nowTs },
+                { id: 102, product_code: 'UP-UNDEF', product_name: 'Missing Price Chair', is_active: true, updated_at: nowTs },
+                { id: 103, product_code: 'UP-ZERO', product_name: 'Complimentary Sample', cost_price: 0, sale_price: 0, is_active: true, updated_at: nowTs },
+                { id: 104, product_code: 'UP-POS', product_name: 'Priced Table', cost_price: 8500, sale_price: 12900, is_active: true, updated_at: nowTs }
+            );
+            mockSupabaseOrders.push(
+                { id: 501, order_number: 'ORD-NULL', furniture_name: 'Custom Sofa', total_price: null, sale_price: null, current_stage: 'Draft', status: 'Placed', created_at: nowTs, updated_at: nowTs },
+                { id: 502, order_number: 'ORD-ZERO', furniture_name: 'Sample Rack', total_price: 0, sale_price: 0, current_stage: 'Draft', status: 'Placed', created_at: nowTs, updated_at: nowTs },
+                { id: 503, order_number: 'ORD-POS', furniture_name: 'Executive Desk', total_price: 45000, sale_price: 45000, current_stage: 'Draft', status: 'Placed', created_at: nowTs, updated_at: nowTs }
+            );
+
+            // Simulate collision with an existing different product at ID 101 so sequence-allocated branch runs too
+            mockTrueNasProducts.set(101, { id: 101, product_code: 'OTHER-EXISTING', product_name: 'Other Product', cost_price: 100, sale_price: 200 });
+
+            // Simulate a transient write error on the very first make_products write, then retry cleanly
+            let injectedOnce = false;
+            const origQuery = mockPg.query;
+            mockPg.query = vi.fn(async (sql: string, params?: any[]) => {
+                const s = String(sql);
+                if (!injectedOnce && s.includes('INSERT INTO make_products') && params?.includes('UP-POS')) {
+                    injectedOnce = true;
+                    throw new Error('transient connection reset');
+                }
+                return origQuery(sql, params);
+            });
+
+            const firstRun = await pullBusinessData(mockSupabase, mockPg);
+            expect(firstRun.success).toBe(false);
+            expect(firstRun.errors.make_products).toContain('transient connection reset');
+
+            // Retry full cycle + second idempotent pass
+            const secondRun = await pullBusinessData(mockSupabase, mockPg);
+            expect(secondRun.success).toBe(true);
+            expect(secondRun.errors ?? {}).toEqual({});
+            const thirdRun = await pullBusinessData(mockSupabase, mockPg);
+            expect(thirdRun.success).toBe(true);
+            expect(thirdRun.errors ?? {}).toEqual({});
+
+            const byCode = new Map<string, any>();
+            for (const row of mockTrueNasProducts.values()) {
+                byCode.set(row.product_code, row);
+            }
+            expect(byCode.get('UP-NULL')?.cost_price).toBeNull();
+            expect(byCode.get('UP-NULL')?.sale_price).toBeNull();
+            expect(byCode.get('UP-UNDEF')?.cost_price).toBeNull();
+            expect(byCode.get('UP-UNDEF')?.sale_price).toBeNull();
+            expect(byCode.get('UP-ZERO')?.cost_price).toBe(0);
+            expect(byCode.get('UP-ZERO')?.sale_price).toBe(0);
+            expect(byCode.get('UP-POS')?.cost_price).toBe(8500);
+            expect(byCode.get('UP-POS')?.sale_price).toBe(12900);
+
+            const byOrd = new Map<string, any>();
+            for (const row of mockTrueNasOrders.values()) {
+                byOrd.set(row.order_number, row);
+            }
+            expect(byOrd.get('ORD-NULL')?.total_price).toBeNull();
+            expect(byOrd.get('ORD-NULL')?.sale_price).toBeNull();
+            expect(byOrd.get('ORD-ZERO')?.total_price).toBe(0);
+            expect(byOrd.get('ORD-ZERO')?.sale_price).toBe(0);
+            expect(byOrd.get('ORD-POS')?.total_price).toBe(45000);
+            expect(byOrd.get('ORD-POS')?.sale_price).toBe(45000);
         });
     });
 });

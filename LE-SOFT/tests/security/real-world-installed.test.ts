@@ -141,9 +141,9 @@ describe('LESOFT v1.8.4 Real-World Clean-Install & Production Validation', () =>
         expect(fs.existsSync(configFile)).toBe(false);
 
         const config = loadConfig();
-        expect(config.url).toBe('http://127.0.0.1:54321');
+        expect(config.url).toBe('');
         expect(config.anonKey).toBe('');
-        expect(config.serviceRoleKey).toBe('');
+        expect(config.serviceRoleKey).toBeUndefined();
         expect(config.cfAccessClientSecret).toBe('');
 
         reinitSupabaseClients();
@@ -166,7 +166,7 @@ describe('LESOFT v1.8.4 Real-World Clean-Install & Production Validation', () =>
         // Config checks
         bootstrapPublicClientConfig();
         const cfg = loadConfig();
-        expect(cfg.serviceRoleKey).toBe('');
+        expect(cfg.serviceRoleKey).toBeUndefined();
         expect(cfg.cfAccessClientSecret).toBe('');
 
         // Ensure no private key in log
@@ -216,12 +216,12 @@ describe('LESOFT v1.8.4 Real-World Clean-Install & Production Validation', () =>
 
         // Verify custom config preserved
         const loaded = loadConfig();
-        expect(loaded.url).toBe('http://127.0.0.1:54321');
+        expect(loaded.url).toBe('');
         expect(loaded.nasUrl).toBe('http://127.0.0.1:3001');
 
         expect(bootstrapPublicClientConfig()).toBe(false);
         const reloaded = loadConfig();
-        expect(reloaded.url).toBe('http://127.0.0.1:54321');
+        expect(reloaded.url).toBe('');
         expect(JSON.parse(fs.readFileSync(existingConfigFile, 'utf-8'))).toEqual(customConfig);
     });
 

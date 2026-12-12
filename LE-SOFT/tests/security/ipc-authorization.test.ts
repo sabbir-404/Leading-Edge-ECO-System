@@ -60,6 +60,10 @@ vi.mock('../../electron/supabase', () => {
                 send: vi.fn().mockResolvedValue({}),
             }),
             removeChannel: vi.fn(),
+            auth: {
+                getSession: vi.fn().mockResolvedValue({ data: { session: null }, error: null }),
+                signOut: vi.fn().mockResolvedValue({ error: null }),
+            },
         },
         supabase: {
             from: vi.fn().mockReturnValue(mockQueryBuilder),
@@ -68,23 +72,36 @@ vi.mock('../../electron/supabase', () => {
                 send: vi.fn().mockResolvedValue({}),
             }),
             removeChannel: vi.fn(),
-        },
-        supabaseAdmin: {
-            from: vi.fn().mockReturnValue(mockQueryBuilder),
-            channel: vi.fn().mockReturnValue({
-                send: vi.fn().mockResolvedValue({}),
-            }),
-            removeChannel: vi.fn(),
             auth: {
-                signInWithPassword: vi.fn().mockResolvedValue({ data: { user: {} }, error: null }),
-                admin: {
-                    updateUserById: vi.fn().mockResolvedValue({ data: {}, error: null }),
-                    createUser: vi.fn().mockResolvedValue({ data: { user: { id: 'auth_123' } }, error: null }),
-                    deleteUser: vi.fn().mockResolvedValue({ data: {}, error: null }),
-                },
+                getSession: vi.fn().mockResolvedValue({ data: { session: null }, error: null }),
+                signOut: vi.fn().mockResolvedValue({ error: null }),
             },
         },
-        nasClient: null,
+        supabaseAdmin: null,
+        nasClient: {
+            from: vi.fn().mockReturnValue(mockQueryBuilder),
+            rpc: vi.fn().mockImplementation(async (fnName: string, params: any = {}) => {
+                if (!params?.p_session_token) {
+                    return { data: null, error: { code: '42501', message: 'UNAUTHORIZED_SESSION' } };
+                }
+                if (fnName === 'erp_create_user') {
+                    return { data: { success: true, id: 101, user: { id: 101, username: params.p_username } }, error: null };
+                }
+                if (fnName === 'erp_delete_user') {
+                    return { data: { success: true, id: params.p_target_user_id, deleted_username: 'deleted_staff' }, error: null };
+                }
+                if (fnName === 'erp_delete_billing_customer') {
+                    return { data: { success: true, id: params.p_customer_id }, error: null };
+                }
+                if (fnName === 'erp_verify_admin_password') {
+                    return { data: params.p_password === 'secret', error: null };
+                }
+                if (fnName === 'erp_get_device_sessions') {
+                    return { data: [], error: null };
+                }
+                return { data: { success: true }, error: null };
+            }),
+        },
         isNasOnline: vi.fn().mockReturnValue(false),
         decryptEmbeddedCredentials: vi.fn(),
         reinitSupabaseClients: vi.fn(),
@@ -335,6 +352,7 @@ describe('Security Audit Phase 1 — IPC Authentication & Authorization Boundari
                 username: 'admin_creator',
                 role: 'admin'
             });
+            SessionManager.setOperatorSessionToken('mock_valid_operator_token_1234567890abcdef');
 
             const res = await handler!({}, {
                 username: 'new_operator',
@@ -346,6 +364,25 @@ describe('Security Audit Phase 1 — IPC Authentication & Authorization Boundari
 
             expect(res.success).toBe(true);
             expect(res.id).toBeDefined();
+        });
+
+        it('should fail closed on create-user if no volatile operator session token is present', async () => {
+            const handler = ipcHandlers.get('create-user');
+            SessionManager.setSession({
+                id: 1,
+                username: 'admin_creator',
+                role: 'admin'
+            });
+            SessionManager.setOperatorSessionToken(null);
+
+            const res = await handler!({}, {
+                username: 'new_operator',
+                password: 'password123',
+                role: 'operator',
+            });
+
+            expect(res.success).toBe(false);
+            expect(res.error).toMatch(/operator session token required/i);
         });
 
         it('should reject delete-user without session', async () => {
@@ -558,6 +595,7 @@ describe('Security Audit Phase 1 — IPC Authentication & Authorization Boundari
                 role: 'admin',
                 full_name: 'Legit Admin',
             });
+            SessionManager.setOperatorSessionToken('mock_valid_operator_token_1234567890abcdef');
 
             // Test delete-bill specifically
             const billHandler = ipcHandlers.get('delete-bill');
@@ -1034,6 +1072,106 @@ describe('Security Audit Phase 1 — IPC Authentication & Authorization Boundari
                     sender_name: 'Fake Admin',
                 });
                 expect(chatRes.success).toBe(true);
+            });
+        });
+
+        // 3.4 Phase A Remediation — Closed Read/Config/Audit/Make IPC Endpoints & Role Checks
+        describe('3.4 Closed Read, Config, Audit, and Customization Handlers', () => {
+            it('should fail closed when unauthenticated on all business read, config, and health IPC handlers', async () => {
+                SessionManager.clearSession();
+
+                const gatedReadHandlers: Array<{ channel: string; args?: any[] }> = [
+                    { channel: 'get-voucher-types' },
+                    { channel: 'get-units' },
+                    { channel: 'get-stock-groups' },
+                    { channel: 'get-stock-items' },
+                    { channel: 'get-dashboard-stats' },
+                    { channel: 'get-godowns' },
+                    { channel: 'get-products' },
+                    { channel: 'get-product', args: [1] },
+                    { channel: 'get-product-ledger-detail', args: [1] },
+                    { channel: 'get-product-requisition-summary', args: [1] },
+                    { channel: 'get-product-model-rules' },
+                    { channel: 'get-product-origins' },
+                    { channel: 'get-product-attributes' },
+                    { channel: 'get-damaged-goods' },
+                    { channel: 'get-product-price-history' },
+                    { channel: 'get-bill-audit', args: [1] },
+                    { channel: 'get-exchange-orders' },
+                    { channel: 'get-exchange-details', args: [1] },
+                    { channel: 'get-purchase-bills' },
+                    { channel: 'get-supabase-config' },
+                    { channel: 'get-salesmen' },
+                    { channel: 'get-make-furniture-names' },
+                    { channel: 'get-audit-log', args: [{}] },
+                    { channel: 'get-pending-alterations' },
+                    { channel: 'get-bill-shipping', args: [1] },
+                    { channel: 'get-shipment-history', args: [1] },
+                    { channel: 'get-db-monitoring' },
+                    { channel: 'get-connected-devices' },
+                    { channel: 'get-bill-exchange-count', args: [1] },
+                    { channel: 'get-permission-levels' },
+                    { channel: 'get-competitor-urls', args: [1] },
+                    { channel: 'get-market-analysis-history', args: [1] },
+                    { channel: 'get-payment-methods' },
+                    { channel: 'get-purchase-requisition-history', args: ['req-1'] },
+                    { channel: 'get-purchase-requisition-quotes', args: ['req-1'] },
+                    { channel: 'get-product-purchase-history', args: [1] },
+                    { channel: 'get-supplier-settlements', args: [1] },
+                    { channel: 'website-get-dashboard-data' },
+                    { channel: 'get-stability-diagnostics' },
+                    { channel: 'get-outbox-status' },
+                    { channel: 'get-dead-letter-operations' },
+                    { channel: 'get-supabase-quota-status' },
+                    { channel: 'get-consolidated-health' },
+                    { channel: 'get-pending-uploads' },
+                ];
+
+                for (const { channel, args = [] } of gatedReadHandlers) {
+                    const handler = ipcHandlers.get(channel);
+                    expect(handler, `Handler for ${channel} must exist`).toBeDefined();
+                    await expect(
+                        handler!({}, ...args),
+                        `Expected unauthenticated call to ${channel} to fail closed`
+                    ).rejects.toThrow(/Unauthorized: Authentication required/i);
+                }
+            });
+
+            it('should enforce role restrictions on get-audit-log, mark-customization-paid, and update-make-order-status', async () => {
+                SessionManager.setSession({
+                    id: 88,
+                    username: 'factory_op',
+                    role: 'factory_manager',
+                    full_name: 'Factory User',
+                    permissions: {},
+                });
+
+                const auditHandler = ipcHandlers.get('get-audit-log')!;
+                await expect(auditHandler({}, {})).rejects.toThrow(/Unauthorized: Admin or Auditor access required/i);
+
+                const paidHandler = ipcHandlers.get('mark-customization-paid')!;
+                await expect(paidHandler({}, { orderId: 1 })).rejects.toThrow(/Insufficient permissions to mark customization orders paid/i);
+
+                SessionManager.setSession({
+                    id: 89,
+                    username: 'sales_viewer',
+                    role: 'operator',
+                    full_name: 'Operator User',
+                    permissions: {},
+                });
+
+                const statusHandler = ipcHandlers.get('update-make-order-status')!;
+                await expect(statusHandler({}, { orderId: 1, status: 'Delivered' })).rejects.toThrow(/Insufficient permissions to update make order status/i);
+
+                SessionManager.setSession({
+                    id: 90,
+                    username: 'auditor_user',
+                    role: 'auditor',
+                    full_name: 'Internal Auditor',
+                    permissions: {},
+                });
+                const auditRows = await auditHandler({}, {});
+                expect(Array.isArray(auditRows)).toBe(true);
             });
         });
     });

@@ -1,0 +1,47 @@
+# LE-SOFT — Final Pre-Deployment Status (`2026-11-26`)
+
+**Updated:** `2026-11-27` (`Asia/Dhaka` / UTC+06:00 — Phase 2 Release Handoff & Blocker Closure Prep)  
+**Workspace:** `F:\Code\Leading-Edge-phase1c4-jwt\LE-SOFT`  
+**Branch & Baseline:** `chore/phase1c4-jwt-fail-closed` (`HEAD` = `05af3c7355a2e24fe0365430035befecc004ffc3`)  
+**Verified Release Candidate:** `release/LESOFT-Setup-1.9.2-RC1.exe` (`182,739,236` B, `83b41983ff6d0d0ae7962be2b1163c268a0fe4434fcd7e4ad07f7ed71d6e943b`, `resources\app.asar` `9a10b57e...` matching `core/app-main.cjs` `4137de33...` and `core/preload.cjs` `d39d5498...`)  
+**Frozen Baseline Preserved:** [LESOFT-Setup-1.9.2.exe](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/release/LESOFT-Setup-1.9.2.exe) (`182,737,016` B, `fc0596c0f21899000e8d9799339b2f91da7779b30c75bdc87111f156784788d8`)
+
+> [!CAUTION]
+> **FINAL RELEASE DECISION: `PRODUCTION_CUTOVER_PENDING / NO-GO`**
+> All safe isolated software engineering remediations, RC1 packaging parity, automated local/isolated verification suites, SHA-256 release manifests, and operator/QA handoff guides are complete. Live production cutover and pilot/fleet distribution remain **NO-GO** until the external operator, signing, VM QA, infrastructure, and maintenance gates below are completed with captured evidence.
+
+---
+
+## 1. Final Release Gate Matrix
+
+| Blocker | Status | Local work complete | External requirement | Required evidence |
+|---|---|---|---|---|
+| **BLK-01** | `BLOCKED` | **Yes** (`007`, `008`, rollback SQL, PG `28/28`, recon `4/4`, E2E `6/6`, PS `run-truenas-maintenance-session.ps1` audited) | Approved maintenance window, live `100.88.85.6` SSH/`sudo` execution (`KeyCheckOnly` -> `Backup` -> `VerifyBackupRestore` -> `IxPostgres` -> `Migrate` -> `Authenticator`), manual PostgREST UI/compose update & recreate | Live `JWT_SIGNING_KEYS_MATCH`, fresh `OFF_NAS_RESTORE_VERIFIED.json`, `MIGRATIONS_007_008_APPLIED_OK`, `pg_stat_activity` showing `usename = authenticator`, live `401`/`403`/`200` checks |
+| **BLK-02** | `BLOCKED` | **Yes** (`0` desktop `service_role` JWTs; `cloud-staff-admin-sync` & `truenas-to-supabase-sync-daemon.cjs` verified in isolated E2E) | Clear `HTTP 402 exceed_egress_quota` strictly on Supabase **`ildkkgjrolcjijwfokek`** *(never `qqbmenzwhbdzliuzdbqk`)*, inject `CLOUD_SYNC_INTERNAL_SECRET`, deploy Edge Function & TrueNAS sync daemon | Billing cleared (`HTTP 200` REST probe), Edge Function deploy receipt, running `truenas-cloud-sync-daemon` advancing `nas_cloud_push_checkpoints` with `last_error IS NULL` |
+| **BLK-03** | `BLOCKED` | **Yes** (Strict `db.lenas.me` & `storage.lenas.me` header allowlists verified in Desktop `cloudflareTunnel.ts` & WP PHPUnit) | Add Cloudflare Zero Trust **Service Auth** policy for `storage.lenas.me` (`AUD: f7396a5756561321141f2a4ed04bff96581921e4034f9955eacce52ac0aa3e77`) matching `le_make_cf_client_id` | Public unauthenticated `https://storage.lenas.me/health` returns denial (`403`), while authorized Service Token returns `200` health JSON after Session 3 |
+| **BLK-04** | `OPEN` | **Yes** (Patches verified: `PROPOSED_WP_PORTAL_HEAD_3b04f32e.patch` `201/1049` & `PROPOSED_WP_PORTAL_HARDENING.patch` `214/1085`, `StageAndVerifyLocal` pass) | Live Hostinger SSH backup (`BackupLive`), patch deploy during Session 4, WP Admin/WP-CLI `enc:v1:` option migration, cache flush | `WP_LIVE_BACKUP_OK`, deployed file SHA-256 parity, `enc:v1:` boolean check `ENCRYPTED_V1`, `HAS_EDIT_OTHERS_POSTS=FALSE_PASS`, live IDOR & zero-price smoke checks |
+| **BLK-05** | `BLOCKED` | **Yes** (`LESOFT-Setup-1.9.2-RC1.exe` rebuilt with `4137de33...`, `sign-and-stage-pilot.ps1` audited, `CODE_SIGNING_OPERATOR_GUIDE.md` written) | Organizational Authenticode certificate (`EKU 1.3.6.1.5.5.7.3.3`) + RFC 3161 timestamping on signing host, update manifest SHA-256 post-signing | `CODE_SIGNING_CERT_COUNT >= 1`, `Get-AuthenticodeSignature` `Status: Valid`, `signtool verify /pa /v` exit `0`, updated manifests + `-Mode PilotPreflight` pass |
+| **BLK-07** | `OPEN` | **Yes** (Read-only live telemetry captured; `IxPostgres`, `tally-offsite-backup.ps1` & prioritized hardening plan documented) | Stop `ix-postgres`, cap ARC / upgrade TrueNAS `7.6 GiB` RAM + swap, migrate unmirrored striped `data_pool` to mirrors, enable `NUT` UPS, automate daily off-NAS backups | `IX_POSTGRES_ARCHIVED_OK`, UPS `upsc` & power-loss shutdown test, automated off-NAS `MANIFEST` verification logs, ZFS mirror status & `> 2 GiB` available RAM headroom |
+| **BLK-08** | `OPEN` | **Yes** (Docker Desktop `29.6.2` Linux engine operational in interactive session; dependency documented) | Keep Docker Desktop Linux engine running before & during operator maintenance for off-NAS `VerifyBackupRestore` drills | Clean `docker info` exit `0` + current `OFF_NAS_RESTORE_VERIFIED.json` before `IxPostgres` / `Migrate` |
+| **BLK-09** | `BLOCKED` | **Yes** (Rebuilt RC1 `app.asar`, ABI `143`, `--user-data-dir` cold boot passed; `WINDOWS_VM_QA_EXECUTION_GUIDE.md` & template ready) | Provision clean isolated Windows 10/11 VM (`pre-rc1-qa-clean`) and run full 7-step install -> staging login/persistence -> upgrade -> uninstall -> canary survival -> reinstall suite | Completed `vm-qa-results.json` (`overallVmLifecycleVerdict: "PASS"`), `VM-01..VM-07` screenshots, sanitized `app.log`, zero surviving LESOFT keys, all canaries intact |
+| **BLK-10** | `OPEN` | **Yes** (`nas-storage-server.js` `6de56f7e...`, `nas-pull-replication-worker.cjs` `d4f350ce...`, pricing fix patch & E2E verified; `-Phase Workers` audited) | Execute Session 3 `-Phase Workers -PostgrestAuthVerified` on TrueNAS after `BLK-01` & verify authenticated storage & pull cycle | In-container `sha256sum` matches `d4f350ce...`, `WORKERS_DEPLOYED_AND_VERIFIED=1`, `GET /health` `200`, authenticated `storage.lenas.me` upload/download `200`, `401`/`403` unauthenticated |
+| **BLK-11** | `BLOCKED` | **Yes** (`initEncryptionKey()` fail-closed, DPAPI wrapping in `supabase.ts`/`secure-storage.ts`, `inspectRecordDecryptionHealth()` & `WORKSTATION_ENCRYPTION_PROVISIONING_GUIDE.md` complete) | Obtain vault `LE_FIELD_ENCRYPTION_KEY`, provision locally per workstation into Windows DPAPI (`enc:v1:safeStorage:`), run read-only `inspectRecordDecryptionHealth()` + authorized legacy migration | `hasFieldEncryptionKey: true` per station, `enc:v1:safeStorage:` in local `supabase-config.json`, `inspectRecordDecryptionHealth()` reporting `undecryptableFieldCount === 0` (`requiresLegacyKeyMigration: false`) |
+
+### Previously Verified Local Gates (Reference Continuity)
+- **`BLK-06` (Portal URL):** **`VERIFIED`** (`https://portal.leadingedge.com.bd` confirmed everywhere; typo `portal.leadinged.ge.com.bd` excluded).
+- **`BLK-12` (Source, Build & Manifest Integrity):** **`VERIFIED LOCALLY`** (`4137de33...` main bundle inside `83b41983...` RC1, `77`/`16`/`13`-entry patches clean under `git apply --check`, post-rebuild unit/PG/DPAPI/PHP/E2E checks green, and SHA-256 manifests synchronized).
+
+---
+
+## 2. Authoritative Phase 1 & Phase 2 Documentation Index
+
+| Document | Focus | Link |
+|---|---|---|
+| **Handoff Execution Checklist** | Consolidated gate-by-gate sign-off tracker (`Gates A..F`) | [RELEASE_HANDOFF_CHECKLIST.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/RELEASE_HANDOFF_CHECKLIST.md) |
+| **Cutover Runbook + Audit (`BLK-01/07/08/10`)** | Sessions 0–5, TrueNAS script audit findings, prioritized infra plan | [PRODUCTION_CUTOVER_RUNBOOK.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/PRODUCTION_CUTOVER_RUNBOOK.md) |
+| **Code Signing Guide (`BLK-05`)** | Cert/EKU/store rules, `signtool` / TSA commands, post-sign manifest update | [CODE_SIGNING_OPERATOR_GUIDE.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/CODE_SIGNING_OPERATOR_GUIDE.md) |
+| **Windows VM QA Guide (`BLK-09`)** | Clean VM lifecycle, upgrade/uninstall canaries, structured test template | [WINDOWS_VM_QA_EXECUTION_GUIDE.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/WINDOWS_VM_QA_EXECUTION_GUIDE.md) |
+| **Encryption Provisioning Guide (`BLK-11`)** | Shared key DPAPI wrapping, legacy `inspectRecordDecryptionHealth()` & migration | [WORKSTATION_ENCRYPTION_PROVISIONING_GUIDE.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/WORKSTATION_ENCRYPTION_PROVISIONING_GUIDE.md) |
+| **WordPress Deployment Guide (`BLK-04`)** | Patch parity, `BackupLive`, `enc:v1:` option migration, cap & IDOR checks, rollback | [WORDPRESS_HARDENING_DEPLOYMENT_GUIDE.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/WORDPRESS_HARDENING_DEPLOYMENT_GUIDE.md) |
+| **Cloud Prerequisites (`BLK-02/03`)** | Supabase `ildkkgjrolcjijwfokek` billing/secrets/sync & Cloudflare `storage.lenas.me` AUD | [CLOUD_SERVICE_PREREQUISITES.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/CLOUD_SERVICE_PREREQUISITES.md) |
+| **Verification Evidence** | Post-RC1 test suite, security audit, ASAR verification & VM blockage details | [FINAL_TEST_RESULTS.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/FINAL_TEST_RESULTS.md), [SECURITY_REMEDIATION_VERIFICATION.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/SECURITY_REMEDIATION_VERIFICATION.md), [RC1_INSTALLER_BUILD_REPORT.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/RC1_INSTALLER_BUILD_REPORT.md), [WINDOWS_INSTALLER_LIFECYCLE_REPORT.md](file:///F:/Code/Leading-Edge-phase1c4-jwt/LE-SOFT/docs/release/WINDOWS_INSTALLER_LIFECYCLE_REPORT.md) |

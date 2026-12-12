@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Printer, ArrowLeft } from 'lucide-react';
 import { resolveImageSrc } from '../../utils/imageSrc';
@@ -31,9 +31,51 @@ function numToWords(n: number): string {
   return result.trim();
 }
 
-// ── Bold formatter ─────────────────────────────────────────────────────────────
-function renderBold(html: string) {
-  return <span dangerouslySetInnerHTML={{ __html: html }} />;
+// ── Safe inline formatter (no raw HTML injection) ─────────────────────────────
+function renderStarBoldSegments(text: string, keyPrefix: string): ReactNode[] {
+  const parts = text.split(/(\*[^*\n]+\*)/g);
+  return parts.map((part, idx) => {
+    if (part.length > 2 && part.startsWith('*') && part.endsWith('*')) {
+      return <strong key={`${keyPrefix}-b-${idx}`}>{part.slice(1, -1)}</strong>;
+    }
+    return <Fragment key={`${keyPrefix}-t-${idx}`}>{part}</Fragment>;
+  });
+}
+
+export function renderBold(input: string, allowBasicBoldTags = true): ReactNode {
+  const text = String(input ?? '');
+  if (!text) return '\u00A0';
+  if (!allowBasicBoldTags) {
+    return renderStarBoldSegments(text, 'spec');
+  }
+
+  const tokenRegex = /(<b>[\s\S]*?<\/b>|<strong>[\s\S]*?<\/strong>|<br\s*\/?>)/gi;
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(...renderStarBoldSegments(text.slice(lastIndex, match.index), `p-${idx}`));
+    }
+    const token = match[0];
+    const lower = token.toLowerCase();
+    if (lower.startsWith('<br')) {
+      nodes.push(<br key={`br-${idx}`} />);
+    } else {
+      const inner = token.replace(/^<\/?(?:b|strong)>/i, '').replace(/<\/(?:b|strong)>$/i, '');
+      nodes.push(<strong key={`s-${idx}`}>{renderStarBoldSegments(inner, `sb-${idx}`)}</strong>);
+    }
+    lastIndex = match.index + token.length;
+    idx += 1;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(...renderStarBoldSegments(text.slice(lastIndex), `tail-${idx}`));
+  }
+
+  return nodes.length > 0 ? nodes : '\u00A0';
 }
 
 export default function QuotationPreview() {
@@ -176,7 +218,7 @@ export default function QuotationPreview() {
                   </td>
                   <td className="spec-cell">
                     {(item.specification || '').split('\n').map((line: string, li: number) => (
-                      <div key={li} dangerouslySetInnerHTML={{ __html: line.replace(/\*(.*?)\*/g, '<strong>$1</strong>') || '&nbsp;' }} />
+                      <div key={li}>{renderBold(line, false)}</div>
                     ))}
                   </td>
                   <td>{item.unit || 'pcs'}</td>

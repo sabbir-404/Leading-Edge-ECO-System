@@ -94,8 +94,8 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         expect(engine.getStatus().circuitState).toBe('healthy');
     });
 
-    // 2. NAS actual database query times out: failover activates correctly
-    it('2. NAS actual database query times out -> failover activates to Supabase Cloud', { timeout: 20000 }, async () => {
+    // 2. NAS actual database query times out: trips circuit breaker without falling back to Supabase
+    it('2. NAS actual database query times out -> trips circuit breaker after threshold without touching Supabase', { timeout: 20000 }, async () => {
         // NAS times out (exceeds 6000ms executeRead timeout)
         mockNasClient.from.mockImplementation(() => {
             return {
@@ -105,37 +105,28 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
             };
         });
 
-        // Supabase succeeds
-        const fallbackData = [{ id: 2, product_name: 'Fallback Chair' }];
-        mockSupabaseAdmin.from.mockImplementation((table: string) => {
-            return {
-                select: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({ data: fallbackData, error: null })
-                })
-            };
-        });
-
-        // First timeout: falls back but circuit stays healthy (1 transient failure)
+        // First timeout: fails closed cleanly without calling Supabase; circuit stays healthy (1 transient failure)
         const res1 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
         }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
-        expect(res1.databaseUsed).toBe('supabase');
-        expect(res1.data).toEqual(fallbackData);
-        // Circuit not yet degraded after single timeout
+        expect(res1.databaseUsed).toBe('nas');
+        expect(res1.error).toBeDefined();
+        expect(mockSupabaseAdmin.from).not.toHaveBeenCalled();
+        expect(mockSupabaseClient.from).not.toHaveBeenCalled();
         expect(engine.getStatus().circuitState).toBe('healthy');
 
-        // Second timeout: NOW trips circuit breaker to degraded
+        // Second timeout: NOW trips circuit breaker to degraded while keeping activeTarget on NAS
         const res2 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
         }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
-        expect(res2.databaseUsed).toBe('supabase');
+        expect(res2.databaseUsed).toBe('nas');
         expect(engine.getStatus().circuitState).toBe('degraded');
     });
 
-    // 3. NAS returns genuine database/API failure: failover activates correctly
-    it('3. NAS returns genuine database/API failure -> failover activates to Supabase', async () => {
+    // 3. NAS returns genuine database/API failure: trips circuit breaker without calling Supabase
+    it('3. NAS returns genuine database/API failure -> trips circuit breaker without calling Supabase', async () => {
         // NAS returns connection error (PGRST000 is treated as connection failure)
         mockNasClient.from.mockImplementation(() => {
             return {
@@ -148,34 +139,26 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
             };
         });
 
-        const fallbackData = [{ id: 3, product_name: 'Fallback Sofa' }];
-        mockSupabaseAdmin.from.mockImplementation(() => {
-            return {
-                select: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({ data: fallbackData, error: null })
-                })
-            };
-        });
-
-        // First call: falls back but circuit not yet degraded (1 transient failure)
+        // First call: returns error without falling back to Supabase
         const res1 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
         }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
-        expect(res1.databaseUsed).toBe('supabase');
-        expect(res1.data).toEqual(fallbackData);
+        expect(res1.databaseUsed).toBe('nas');
+        expect(res1.error).toBeDefined();
+        expect(mockSupabaseAdmin.from).not.toHaveBeenCalled();
 
         // Second call: now trips to degraded
         const res2 = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
         }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
-        expect(res2.databaseUsed).toBe('supabase');
+        expect(res2.databaseUsed).toBe('nas');
         expect(engine.getStatus().circuitState).toBe('degraded');
     });
 
-    // 4. NAS rejects database authorization: keep NAS online and use cloud fallback
-    it('4. NAS rejects the protected query -> reports NAS reachable and falls back to Supabase', async () => {
+    // 4. NAS rejects database authorization: keep NAS online and fail closed (never fall back to Supabase)
+    it('4. NAS rejects the protected query -> reports NAS reachable, records auth error, never calls Supabase', async () => {
         mockNasClient.from.mockImplementation(() => {
             return {
                 select: vi.fn().mockReturnValue({
@@ -191,7 +174,9 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
         }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
-        expect(res.databaseUsed).toBe('supabase');
+        expect(res.databaseUsed).toBe('nas');
+        expect(res.error).toBeDefined();
+        expect(mockSupabaseAdmin.from).not.toHaveBeenCalled();
         expect(engine.getStatus().isNasReachable).toBe(true);
         expect(engine.getStatus().nasAuthorizationError).toContain('permission denied');
     });
@@ -229,26 +214,19 @@ describe('NAS Health Probe & False-Negative Recovery Tests (v1.8.6)', () => {
         expect(engine.getStatus().circuitState).toBe('healthy');
     });
 
-    // 7. NAS unavailable: Supabase fallback still works
-    it('7. NAS completely unavailable -> Supabase fallback serves catalog seamlessly', async () => {
+    // 7. NAS degraded: fails closed to local cache/offline without touching Supabase
+    it('7. NAS degraded in cooldown -> returns offline error cleanly without calling Supabase', async () => {
         (engine as any).circuitState = 'degraded';
         (engine as any).cooldownUntil = Date.now() + 60000;
-
-        const cloudCatalog = [{ id: 20, product_name: 'Cloud Desk' }];
-        mockSupabaseAdmin.from.mockImplementation(() => {
-            return {
-                select: vi.fn().mockReturnValue({
-                    order: vi.fn().mockResolvedValue({ data: cloudCatalog, error: null })
-                })
-            };
-        });
 
         const res = await engine.executeRead(async (client) => {
             return client.from('make_products').select('*').order('created_at', { ascending: false });
         }, 'make-get-catalog-products', { useServiceRoleForCloudFallback: true });
 
-        expect(res.databaseUsed).toBe('supabase');
-        expect(res.data).toEqual(cloudCatalog);
+        expect(res.databaseUsed).toBe('nas');
+        expect(res.error?.message).toMatch(/unavailable/i);
+        expect(mockSupabaseAdmin.from).not.toHaveBeenCalled();
+        expect(mockSupabaseClient.from).not.toHaveBeenCalled();
     });
 
     // 8. Mutation safety: no POST/PUT/PATCH/DELETE is blindly replayed after an ambiguous NAS timeout
