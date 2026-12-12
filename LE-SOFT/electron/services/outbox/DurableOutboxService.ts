@@ -21,9 +21,10 @@ import path from 'path';
 import crypto from 'crypto';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseQuotaManager } from '../quota/SupabaseQuotaManager';
-import { encryptObject, encryptRowsAsync } from '../../field-encryption';
+import { encryptObject, encryptRowsAsync, decryptField } from '../../field-encryption';
+import { isMissingSchemaError } from '../../utils/postgrestError';
 
-export type OutboxStatus = 
+export type OutboxStatus =
     | 'pending'
     | 'synced_nas'
     | 'buffered_supabase'
@@ -159,10 +160,10 @@ export class DurableOutboxService {
             `);
 
             // Seamless SQLite schema upgrade for existing databases
-            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN filter_json TEXT"); } catch {}
-            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN upsert_conflict TEXT"); } catch {}
-            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN metadata_json TEXT"); } catch {}
-            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0"); } catch {}
+            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN filter_json TEXT"); } catch { }
+            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN upsert_conflict TEXT"); } catch { }
+            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN metadata_json TEXT"); } catch { }
+            try { this.db.exec("ALTER TABLE outbox_operations ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0"); } catch { }
 
             // Replace the old actionable index with a due-time index once per
             // existing database. Delayed retries can then be skipped cheaply.
@@ -311,9 +312,9 @@ export class DurableOutboxService {
                             updatedAt: r.updated_at
                         };
                     }
-                } catch {}
+                } catch { }
             }
-        } catch {}
+        } catch { }
         return null;
     }
 
@@ -321,7 +322,7 @@ export class DurableOutboxService {
 
     public startWorker(intervalMs = 500): void {
         if (this.drainTimer) return;
-        this.drainTimer = setInterval(() => this.drainNextBatch().catch(() => {}), intervalMs);
+        this.drainTimer = setInterval(() => this.drainNextBatch().catch(() => { }), intervalMs);
         if (typeof (this.drainTimer as any)?.unref === 'function') {
             (this.drainTimer as any).unref();
         }
@@ -362,24 +363,24 @@ export class DurableOutboxService {
             if (rows.length === 0) return 0;
 
             const records: OutboxRecord[] = rows.map((r: any) => ({
-                    id: r.id,
-                    entityType: r.entity_type,
-                    operation: r.operation,
-                    payload: JSON.parse(r.payload_json || '{}'),
-                    filter: r.filter_json ? JSON.parse(r.filter_json) : null,
-                    primaryKeyCol: r.primary_key_col || 'id',
-                    primaryKeyVal: r.primary_key_val,
-                    upsertConflict: r.upsert_conflict || null,
-                    dependencyOpId: r.dependency_op_id,
-                    metadata: r.metadata_json ? JSON.parse(r.metadata_json) : null,
-                    target: r.target,
-                    status: r.status,
-                    retryCount: r.retry_count,
-                    maxRetries: r.max_retries,
-                    lastError: r.last_error,
-                    createdAt: r.created_at,
-                    updatedAt: r.updated_at
-                }));
+                id: r.id,
+                entityType: r.entity_type,
+                operation: r.operation,
+                payload: JSON.parse(r.payload_json || '{}'),
+                filter: r.filter_json ? JSON.parse(r.filter_json) : null,
+                primaryKeyCol: r.primary_key_col || 'id',
+                primaryKeyVal: r.primary_key_val,
+                upsertConflict: r.upsert_conflict || null,
+                dependencyOpId: r.dependency_op_id,
+                metadata: r.metadata_json ? JSON.parse(r.metadata_json) : null,
+                target: r.target,
+                status: r.status,
+                retryCount: r.retry_count,
+                maxRetries: r.max_retries,
+                lastError: r.last_error,
+                createdAt: r.created_at,
+                updatedAt: r.updated_at
+            }));
 
             // Inspect at most 128 due rows to choose the concurrency tier. An
             // exact count across a huge backlog on every worker tick would
@@ -483,7 +484,7 @@ export class DurableOutboxService {
                       )
                   )
             `).run(Date.now());
-        } catch {}
+        } catch { }
     }
 
     public static estimateDatabaseBytes(payload: any, _operation?: string): number {
@@ -539,118 +540,73 @@ export class DurableOutboxService {
         const isSbTarget = target === 'supabase' || target === 'both';
         const isNasTarget = target === 'nas' || target === 'both';
 
-        let sbSuccess = status === 'synced_nas' || status === 'completed' || this.hasTargetRecord(id, 'supabase');
-        let nasSuccess = status === 'completed' || this.hasTargetRecord(id, 'nas');
+        let nasSuccess = status === 'synced_nas' || status === 'completed' || this.hasTargetRecord(id, 'nas');
+        let sbSuccess = status === 'buffered_supabase' || status === 'completed' || this.hasTargetRecord(id, 'supabase');
+        let lastNasError: string | undefined;
         let lastSbError: string | undefined;
 
-        // 1. Primary Attempt: Supabase Cloud PostgreSQL
-        if (isSbTarget && !sbSuccess && this.supabaseClient) {
-            // Resolve parent IDs specifically for Supabase Cloud destination
-            const sbPayload = record.dependencyOpId
-                ? this.resolveDependentPayload(record.dependencyOpId, record.payload, 'supabase')
-                : record.payload;
-
-            // Check quota before cloud buffer write using dynamic conservative bound
-            const quotaMgr = SupabaseQuotaManager.getInstance();
-            const estBytes = DurableOutboxService.estimateDatabaseBytes(sbPayload, operation);
-            const canBuffer = await quotaMgr.reserveDatabaseQuota(`db_${id}`, estBytes);
-
-            if (!canBuffer) {
-                lastSbError = 'Supabase quota buffer ceiling reached.';
+        // 1. Primary Attempt: TrueNAS PostgreSQL (for 'nas' and 'both' targets)
+        // Supabase outage or quota exhaustion must never block healthy TrueNAS writes.
+        if (isNasTarget && !nasSuccess) {
+            if (!this.nasClient) {
+                lastNasError = 'TrueNAS database client unavailable.';
             } else {
+                const nasPayload = record.dependencyOpId
+                    ? this.resolveDependentPayload(record.dependencyOpId, record.payload, 'nas')
+                    : record.payload;
+
                 try {
                     const result = await this.executeOnClient(
-                        this.supabaseClient,
+                        this.nasClient,
                         entityType,
                         operation,
-                        sbPayload,
+                        nasPayload,
                         record.primaryKeyCol,
                         record.filter,
-                        record.upsertConflict
+                        record.upsertConflict,
+                        id
                     );
                     if (result.success) {
-                        const committed = await quotaMgr.releaseDatabaseQuota(`db_${id}`, estBytes, 'committed');
-                        if (committed) {
-                            sbSuccess = true;
-                            if (result.resolvedId) {
-                                this.recordResolvedId(id, 'supabase', result.resolvedId);
-                            }
-                        } else {
-                            lastSbError = 'Supabase buffer quota commit rejected or ambiguous.';
-                            console.warn(`[Outbox] Supabase buffer quota commit rejected or ambiguous for op ${id}. Retaining in local outbox.`);
-                            sbSuccess = false;
+                        nasSuccess = true;
+                        if (result.resolvedId) {
+                            this.recordResolvedId(id, 'nas', result.resolvedId);
                         }
                     } else {
-                        await quotaMgr.releaseDatabaseQuota(`db_${id}`, 0, 'released');
                         const classified = this.classifyError(result.error);
-                        lastSbError = classified.message || 'Supabase write failed';
-                        if (classified.isPermanent) {
-                            // If it's a foreign key error on Supabase because parent hasn't committed yet,
-                            // mark as blocked_dependency rather than failing permanently
+                        lastNasError = classified.message || 'TrueNAS write failed';
+                        if (classified.code === '42703' || classified.code === 'PGRST204' || classified.message.includes('installation_charge') || classified.message.includes('installation_note')) {
+                            console.warn(`[Outbox] NAS schema warning (column missing on TrueNAS): ${classified.message}`);
+                        }
+                        if (classified.isPermanent && (!isSbTarget || sbSuccess)) {
                             if (classified.code === '23503' || classified.message.includes('foreign key')) {
-                                this.markStatus(id, 'blocked_dependency', `Waiting for parent entity to commit to Supabase: ${classified.message}`);
+                                this.markStatus(id, 'blocked_dependency', `Waiting for parent entity to commit to TrueNAS: ${classified.message}`);
                                 return;
                             }
-                            this.markDeadLetter(id, `Supabase permanent error: ${classified.message}`);
+                            this.markDeadLetter(id, `TrueNAS permanent error: ${classified.message}`);
                             return;
                         }
                     }
                 } catch (err: any) {
-                    lastSbError = err?.message || 'Supabase write exception';
-                    await quotaMgr.releaseDatabaseQuota(`db_${id}`, 0, 'released');
+                    lastNasError = err?.message || 'TrueNAS write exception';
                 }
             }
         }
 
-        // 2. Replication Attempt: TrueNAS PostgREST
-        // Consumes confirmed, committed changes in dependency order.
-        // NAS health failure must not cause healthy Supabase writes to fail or be discarded.
-        if (sbSuccess && isNasTarget && !nasSuccess && this.nasClient) {
-            const nasPayload = record.dependencyOpId
-                ? this.resolveDependentPayload(record.dependencyOpId, record.payload, 'nas')
-                : record.payload;
-
-            try {
-                const result = await this.executeOnClient(
-                    this.nasClient,
-                    entityType,
-                    operation,
-                    nasPayload,
-                    record.primaryKeyCol,
-                    record.filter,
-                    record.upsertConflict
-                );
-                if (result.success) {
-                    nasSuccess = true;
-                    if (result.resolvedId) {
-                        this.recordResolvedId(id, 'nas', result.resolvedId);
-                    }
-                } else {
-                    const classified = this.classifyError(result.error);
-                    if (classified.code === '42703' || classified.code === 'PGRST204' || classified.message.includes('installation_charge') || classified.message.includes('installation_note')) {
-                        console.warn(`[Outbox] NAS schema warning (column missing on TrueNAS replica): ${classified.message}`);
-                    }
-                }
-            } catch (err: any) {
-                console.warn(`[Outbox] TrueNAS replication exception for op ${id}:`, err.message);
-            }
+        // 2. Supabase Cloud runtime fallback is decommissioned; keep un-synced operations in local SQLite outbox.
+        if (isSbTarget && !nasSuccess) {
+            lastSbError = lastNasError || 'Supabase Cloud fallback is decommissioned; retrying against TrueNAS only.';
         }
 
-        // 3. Status Determination:
-        // Supabase is the primary source of truth; NAS is replication destination.
-        // We NEVER delete or prune confirmed Supabase business records when NAS syncs!
-        if (sbSuccess && (!isNasTarget || nasSuccess)) {
+        // 3. Status Determination (TrueNAS exclusive primary database):
+        if (isNasTarget && nasSuccess) {
             this.markCompleted(id);
             this.invokeCallbacks(id, true, { completed: true });
-        } else if (sbSuccess && isNasTarget && !nasSuccess) {
-            // Committed to Supabase primary; TrueNAS replication is pending/retryable
-            const replicationError = 'Committed to Supabase; TrueNAS replication pending.';
-            this.markStatus(id, 'buffered_supabase', replicationError);
-            this.scheduleBufferedRetry(id, record.retryCount, replicationError);
-            this.invokeCallbacks(id, true, { completed: true, replicationPending: true });
+        } else if (!isNasTarget && nasSuccess) {
+            this.markCompleted(id);
+            this.invokeCallbacks(id, true, { completed: true });
         } else {
-            // Supabase primary write failed or offline: retry with backoff
-            this.incrementRetry(id, record.retryCount, record.maxRetries, lastSbError);
+            // TrueNAS unavailable: retry cleanly in local SQLite outbox
+            this.incrementRetry(id, record.retryCount, record.maxRetries, lastNasError || lastSbError);
         }
     }
 
@@ -693,7 +649,7 @@ export class DurableOutboxService {
                         if (parsed && typeof parsed === 'object') {
                             if (parsed.id) resolvedId = String(parsed.id);
                         }
-                    } catch {}
+                    } catch { }
                 }
             }
 
@@ -729,7 +685,7 @@ export class DurableOutboxService {
                     return bindId(payload);
                 }
             }
-        } catch {}
+        } catch { }
         return payload;
     }
 
@@ -741,7 +697,7 @@ export class DurableOutboxService {
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(op_id, target) DO UPDATE SET resolved_id = excluded.resolved_id
             `).run(opId, target, String(resolvedId), Date.now());
-        } catch {}
+        } catch { }
     }
 
     public hasTargetRecord(opId: string, target: string): boolean {
@@ -838,18 +794,18 @@ export class DurableOutboxService {
                 }
                 const shippingStatus = d.status || 'pending_payment';
 
-                const { data: sh, error: shErr } = await client.from('bill_shipping').upsert({ 
-                    bill_id: realBillId, 
-                    ship_to_name: d.ship_to_name, 
-                    ship_to_address: d.ship_to_address, 
-                    ship_to_phone: d.ship_to_phone || '', 
-                    ship_from_name: d.ship_from_name || '', 
-                    ship_from_address: d.ship_from_address || '', 
-                    shipping_charge: d.shipping_charge || 0, 
-                    updated_by: d.updated_by, 
-                    status: shippingStatus 
+                const { data: sh, error: shErr } = await client.from('bill_shipping').upsert({
+                    bill_id: realBillId,
+                    ship_to_name: d.ship_to_name,
+                    ship_to_address: d.ship_to_address,
+                    ship_to_phone: d.ship_to_phone || '',
+                    ship_from_name: d.ship_from_name || '',
+                    ship_from_address: d.ship_from_address || '',
+                    shipping_charge: d.shipping_charge || 0,
+                    updated_by: d.updated_by,
+                    status: shippingStatus
                 }, { onConflict: 'bill_id' }).select('id').maybeSingle();
-                
+
                 if (shErr) return { success: false, error: shErr };
                 const resolvedId = sh?.id ? String(sh.id) : undefined;
                 return { success: true, resolvedId, affectedRows: 1 };
@@ -890,41 +846,152 @@ export class DurableOutboxService {
                 }
 
                 if (table === 'make_orders') {
-                    const d = encData as Record<string, any>;
-                    if (opId) {
-                        d.outbox_operation_id = opId;
+                    const plainPayload = (!Array.isArray(payload) && payload && typeof payload === 'object')
+                        ? (payload as Record<string, any>)
+                        : null;
+                    const stripOutboxOpId = (target: any) => {
+                        if (Array.isArray(target)) {
+                            target.forEach((row) => {
+                                if (row && typeof row === 'object') delete row.outbox_operation_id;
+                            });
+                        } else if (target && typeof target === 'object') {
+                            delete target.outbox_operation_id;
+                        }
+                    };
+                    const matchesPlaintextCandidate = (candidate: Record<string, any>, row: Record<string, any>, plainRow: Record<string, any> | null): boolean => {
+                        if (!candidate || !candidate.id) return false;
+                        const expectedDesc = typeof plainRow?.description === 'string' ? plainRow.description : undefined;
+                        if (expectedDesc !== undefined) {
+                            const decryptedCandidateDesc = decryptField(candidate.description ?? null);
+                            if (decryptedCandidateDesc !== expectedDesc) {
+                                return false;
+                            }
+                        }
+                        const expectedFurniture = typeof plainRow?.furniture_name === 'string' ? plainRow.furniture_name : undefined;
+                        if (expectedFurniture !== undefined && candidate.furniture_name !== undefined) {
+                            if (decryptField(candidate.furniture_name ?? null) !== expectedFurniture) {
+                                return false;
+                            }
+                        }
+                        const expectedCustomer = typeof plainRow?.customer_name === 'string' ? plainRow.customer_name : undefined;
+                        if (expectedCustomer !== undefined && candidate.customer_name !== undefined) {
+                            if (decryptField(candidate.customer_name ?? null) !== expectedCustomer) {
+                                return false;
+                            }
+                        }
+                        if (row.quantity !== undefined && candidate.quantity !== undefined && Number(candidate.quantity) !== Number(row.quantity)) {
+                            return false;
+                        }
+                        return true;
+                    };
+                    const lookupByNaturalKey = async (row: Record<string, any>, plainRow: Record<string, any> | null): Promise<string | null> => {
                         try {
                             const query = client.from('make_orders');
-                            if (query && typeof query.select === 'function') {
+                            if (!query || typeof query.select !== 'function') return null;
+                            if (row.order_number) {
                                 const sel = query.select('id');
-                                if (sel && typeof sel.eq === 'function') {
-                                    const { data: existing } = await sel.eq('outbox_operation_id', opId).maybeSingle();
-                                    if (existing?.id) {
-                                        return { success: true, resolvedId: String(existing.id), affectedRows: 0 };
-                                    }
+                                const eq1 = sel && typeof sel.eq === 'function' ? sel.eq('order_number', row.order_number) : null;
+                                if (eq1 && typeof eq1.maybeSingle === 'function') {
+                                    const { data: existing, error: qErr } = await eq1.maybeSingle();
+                                    if (!qErr && existing?.id) return String(existing.id);
+                                }
+                            } else if (row.bill_id && row.bill_item_id) {
+                                const sel = query.select('id');
+                                const eq1 = sel && typeof sel.eq === 'function' ? sel.eq('bill_id', row.bill_id) : null;
+                                const eq2 = eq1 && typeof eq1.eq === 'function' ? eq1.eq('bill_item_id', row.bill_item_id) : null;
+                                if (eq2 && typeof eq2.maybeSingle === 'function') {
+                                    const { data: existing, error: qErr } = await eq2.maybeSingle();
+                                    if (!qErr && existing?.id) return String(existing.id);
+                                } else if (eq2) {
+                                    const res = await eq2;
+                                    const rows = Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []);
+                                    if (!res?.error && rows.length > 0 && rows[0]?.id) return String(rows[0].id);
+                                }
+                            } else if (row.bill_id) {
+                                // Query ONLY plaintext indexed/foreign-key columns; compare encrypted fields
+                                // by decrypting candidate rows client-side rather than filtering on random-IV ciphertext.
+                                let q: any = query.select('id, bill_id, bill_item_id, customer_name, furniture_name, quantity, description');
+                                if (q && typeof q.eq === 'function') q = q.eq('bill_id', row.bill_id);
+                                if (q && typeof q.limit === 'function') q = q.limit(50);
+                                const res = q && typeof q.then === 'function'
+                                    ? await q
+                                    : (q && typeof q.maybeSingle === 'function' ? await q.maybeSingle() : null);
+                                if (!res?.error && res?.data) {
+                                    const candidates = Array.isArray(res.data) ? res.data : [res.data];
+                                    const matched = candidates.find((cand: Record<string, any>) => matchesPlaintextCandidate(cand, row, plainRow));
+                                    if (matched?.id) return String(matched.id);
+                                }
+                            } else if (row.customer_name && plainRow?.description) {
+                                // `customer_name` is plaintext (SKIP_KEYS); `furniture_name` and `description` are compared decrypted.
+                                let q: any = query.select('id, customer_name, furniture_name, quantity, description');
+                                if (q && typeof q.eq === 'function') q = q.eq('customer_name', row.customer_name);
+                                if (q && typeof q.limit === 'function') q = q.limit(50);
+                                const res = q && typeof q.then === 'function'
+                                    ? await q
+                                    : (q && typeof q.maybeSingle === 'function' ? await q.maybeSingle() : null);
+                                if (!res?.error && res?.data) {
+                                    const candidates = Array.isArray(res.data) ? res.data : [res.data];
+                                    const matched = candidates.find((cand: Record<string, any>) => matchesPlaintextCandidate(cand, row, plainRow));
+                                    if (matched?.id) return String(matched.id);
                                 }
                             }
-                        } catch {}
-                    } else if (d.bill_id && d.description) {
-                        try {
-                            const query = client.from('make_orders');
-                            if (query && typeof query.select === 'function') {
-                                const sel = query.select('id');
-                                if (sel && typeof sel.eq === 'function') {
-                                    const eq1 = sel.eq('bill_id', d.bill_id);
-                                    if (eq1 && typeof eq1.eq === 'function') {
-                                        const eq2 = eq1.eq('description', d.description);
-                                        if (eq2 && typeof eq2.maybeSingle === 'function') {
-                                            const { data: existing } = await eq2.maybeSingle();
-                                            if (existing?.id) {
-                                                return { success: true, resolvedId: String(existing.id), affectedRows: 1 };
-                                            }
+                        } catch { }
+                        return null;
+                    };
+
+                    if (!Array.isArray(encData) && encData && typeof encData === 'object') {
+                        const d = encData as Record<string, any>;
+                        let attachOutboxOpId = Boolean(opId);
+                        if (opId) {
+                            d.outbox_operation_id = opId;
+                            try {
+                                const query = client.from('make_orders');
+                                if (query && typeof query.select === 'function') {
+                                    const sel = query.select('id');
+                                    if (sel && typeof sel.eq === 'function') {
+                                        const { data: existing, error: lookupErr } = await sel.eq('outbox_operation_id', opId).maybeSingle();
+                                        if (lookupErr && DurableOutboxService.isMissingOutboxOpIdError(lookupErr)) {
+                                            attachOutboxOpId = false;
+                                            delete d.outbox_operation_id;
+                                        } else if (existing?.id) {
+                                            return { success: true, resolvedId: String(existing.id), affectedRows: 0 };
                                         }
                                     }
                                 }
+                            } catch { }
+                        }
+                        if (!attachOutboxOpId) {
+                            const existingId = await lookupByNaturalKey(d, plainPayload);
+                            if (existingId) {
+                                return { success: true, resolvedId: existingId, affectedRows: 0 };
                             }
-                        } catch {}
+                        }
                     }
+
+                    const insertRes = Array.isArray(encData)
+                        ? await client.from(table).insert(encData).select(primaryKeyCol)
+                        : await client.from(table).insert(encData).select(primaryKeyCol).maybeSingle();
+
+                    if (insertRes.error && DurableOutboxService.isMissingOutboxOpIdError(insertRes.error)) {
+                        stripOutboxOpId(encData);
+                        if (!Array.isArray(encData) && encData && typeof encData === 'object') {
+                            const existingId = await lookupByNaturalKey(encData as Record<string, any>, plainPayload);
+                            if (existingId) {
+                                return { success: true, resolvedId: existingId, affectedRows: 0 };
+                            }
+                        }
+                        const retryRes = Array.isArray(encData)
+                            ? await client.from(table).insert(encData).select(primaryKeyCol)
+                            : await client.from(table).insert(encData).select(primaryKeyCol).maybeSingle();
+                        if (retryRes.error) return { success: false, error: retryRes.error };
+                        const retryRows = Array.isArray(retryRes.data) ? (retryRes.data as any[]) : (retryRes.data ? [retryRes.data] : []);
+                        const resolvedId = retryRows.length > 0 ? String(retryRows[0][primaryKeyCol]) : undefined;
+                        return { success: true, resolvedId, affectedRows: retryRows.length };
+                    }
+                    if (insertRes.error) return { success: false, error: insertRes.error };
+                    const rows = Array.isArray(insertRes.data) ? (insertRes.data as any[]) : (insertRes.data ? [insertRes.data] : []);
+                    const resolvedId = rows.length > 0 ? String(rows[0][primaryKeyCol]) : undefined;
+                    return { success: true, resolvedId, affectedRows: rows.length };
                 }
 
                 if (Array.isArray(encData)) {
@@ -993,6 +1060,13 @@ export class DurableOutboxService {
 
     // ── Error Classification ────────────────────────────────────────────────────
 
+    private static isMissingOutboxOpIdError(err: any): boolean {
+        if (!err || !isMissingSchemaError(err)) return false;
+        const msg = String(err.message || err.details || err || '');
+        const code = String(err.code || '').toUpperCase();
+        return /outbox_operation_id/i.test(msg) || code === '42703' || code === 'PGRST204';
+    }
+
     public classifyError(err: any): { isPermanent: boolean; code?: string; message: string } {
         if (!err) return { isPermanent: false, message: 'Unknown error' };
         const msg = String(err.message || err.details || err || '');
@@ -1037,7 +1111,7 @@ export class DurableOutboxService {
                 this.broadcastDataUpdated(row.entity_type);
             }
             this.broadcastOutboxStatus();
-        } catch {}
+        } catch { }
     }
 
     private broadcastDataUpdated(entityType: string): void {
@@ -1047,7 +1121,7 @@ export class DurableOutboxService {
                     win.webContents.send('data-updated', entityType);
                 }
             });
-        } catch {}
+        } catch { }
     }
 
     private markStatus(id: string, status: OutboxStatus, errorMsg: string | null): void {
@@ -1059,7 +1133,7 @@ export class DurableOutboxService {
                 WHERE id = ?
             `).run(status, errorMsg, Date.now(), id);
             this.broadcastOutboxStatus();
-        } catch {}
+        } catch { }
     }
 
     public retryDelayMs(retryCount: number): number {
@@ -1083,7 +1157,7 @@ export class DurableOutboxService {
                 WHERE id = ? AND status = 'buffered_supabase'
             `).run(currentRetries + 1, errorMsg, now, now + this.retryDelayMs(currentRetries), id);
             this.broadcastOutboxStatus();
-        } catch {}
+        } catch { }
     }
 
     public markDeadLetter(id: string, errorMsg: string): void {
@@ -1103,7 +1177,7 @@ export class DurableOutboxService {
             console.error(`[DurableOutbox] Operation ${id} moved to DEAD_LETTER:`, errorMsg);
             this.invokeCallbacks(id, false, new Error(errorMsg));
             this.broadcastOutboxStatus();
-        } catch {}
+        } catch { }
     }
 
     private incrementRetry(id: string, currentRetries: number, maxRetries: number, errorMsg?: string): void {
@@ -1285,7 +1359,7 @@ export class DurableOutboxService {
                         win.webContents.send('outbox-status-changed', stats);
                     }
                 });
-            } catch {}
+            } catch { }
         }, DurableOutboxService.OUTBOX_BROADCAST_COOLDOWN_MS);
         this.outboxBroadcastTimer.unref?.();
     }

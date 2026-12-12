@@ -18,6 +18,7 @@
     "electron:dev": "node scripts/run-electron-environment.cjs development",
     "electron:staging": "node scripts/run-electron-environment.cjs staging",
     "test": "node scripts/run-tests.cjs",
+    "test:electron:jwt": "node scripts/verify-electron-jwt-safestorage-real.cjs",
     "test:pg": "node scripts/run-pg-tests.cjs",
     "test:live": "node scripts/run-live-tests.cjs all",
     "test:live:telemetry": "node scripts/run-live-tests.cjs telemetry",

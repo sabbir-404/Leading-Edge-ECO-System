@@ -162,15 +162,6 @@ export function enqueueGraph(entries: (Omit<QueueEntry, 'id' | 'retries' | 'enqu
 async function executeWriteOnClient(client: any, entry: QueueEntry, encData: any, clientName?: string): Promise<any> {
     const { table, operation, filter, upsertConflict, data } = entry;
 
-    // Quota guard: Check Supabase Quota before writing to Supabase Cloud
-    if (clientName === 'Supabase') {
-        const quotaMgr = SupabaseQuotaManager.getInstance();
-        if (!quotaMgr.canAcceptDatabaseWrite(500)) {
-            console.warn(`[WriteQueue] Supabase 1 GB buffer ceiling reached. Skipping cloud write for ${table} to protect quota.`);
-            return { code: 'QUOTA_EXCEEDED', message: 'Supabase quota buffer exceeded 1 GB ceiling' };
-        }
-    }
-
     if (operation === 'insert') {
         if (table === 'bills') {
             let res = await client.from(table).upsert(encData as any, { onConflict: 'invoice_number' });
@@ -281,34 +272,26 @@ async function processEntry(entry: QueueEntry): Promise<void> {
             ? await encryptRowsAsync(data, 100)
             : data ? encryptObject(data) : undefined;
 
-        // Get both DB clients
-        const { nas, supabase: sb, active } = getDbClients();
+        // Primary DB client only (TrueNAS PostgREST — Supabase runtime mirror decommissioned)
+        const { nas } = getDbClients();
 
         const targets = [];
         if (nas) targets.push({ name: 'NAS', client: nas });
-        if (sb) targets.push({ name: 'Supabase', client: sb });
 
         if (targets.length === 0) {
-            throw new Error('No database clients initialized');
+            throw new Error('TrueNAS PostgreSQL client is not initialized');
         }
 
         let primaryFailed = false;
         let primaryError: any = null;
 
-        // Write to all initialized clients in parallel
         await Promise.all(targets.map(async ({ name, client }) => {
             try {
                 const error = await executeWriteOnClient(client, entry, encData, name);
                 if (error) {
-                    if (error.code === 'QUOTA_EXCEEDED' && client !== active) {
-                        console.info(`[WriteQueue] Protected Supabase 1 GB quota; skipped non-primary mirror write for ${entry.table}`);
-                        return;
-                    }
                     console.error(`[WriteQueue] Write to ${name} failed:`, error.message);
-                    if (client === active) {
-                        primaryFailed = true;
-                        primaryError = error;
-                    }
+                    primaryFailed = true;
+                    primaryError = error;
                 }
             } catch (ex: any) {
                 console.error(`[WriteQueue] Exception during write to ${name}:`, ex.message);

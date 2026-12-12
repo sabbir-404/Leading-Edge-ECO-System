@@ -6,14 +6,13 @@
 ; ─────────────────────────────────────────────────────────────────────────────
 
 !macro customUnInstall
-  ; Remove the entire application AppData folder which contains:
-  ;   - Local Storage / LevelDB  (license key, service role key, user tokens)
-  ;   - IndexedDB                (offline DB cache)
-  ;   - app.log                  (debug logs)
-  ;   - Encrypted config blobs   (field-encryption key material)
-  RMDir /r "$APPDATA\le-soft"
+  ; Preserve workstation license, JWT credentials, PostgREST config, and offline DB during in-place upgrades.
+  ; Only wipe persistent AppData and registry entries on an explicit uninstallation.
+  ${ifNot} ${isUpdated}
+    RMDir /r "$APPDATA\le-soft"
 
-  ; Also clean up any registry entries left by the app
-  DeleteRegKey HKCU "Software\le-soft"
-  DeleteRegKey HKCU "Software\LESOFT"
+    ; Also clean up any registry entries left by the app
+    DeleteRegKey HKCU "Software\le-soft"
+    DeleteRegKey HKCU "Software\LESOFT"
+  ${endIf}
 !macroend

@@ -204,258 +204,33 @@ export class SupabaseQuotaManager {
      * Uses authenticated auth.uid() by default to satisfy CLIENT_IDENTITY_MISMATCH constraints.
      * Returns true if reservation is accepted, false if capacity would be exceeded or uncertain.
      */
-    public async reserveStorageQuota(reservationId: string, bytesNeeded: number, callerClientId?: string): Promise<boolean> {
-        if (bytesNeeded <= 0) return true;
-
-        // Shared server-side atomic reservation with PostgreSQL advisory locking
-        if (this.client) {
-            try {
-                const authoritativeClientId = await this.resolveAuthoritativeClientId(this.client, callerClientId);
-                // Call authoritative PostgreSQL RPC reserve_buffer_capacity
-                const { data, error } = await this.client.rpc('reserve_buffer_capacity', {
-                    p_reservation_id: reservationId,
-                    p_client_id: authoritativeClientId,
-                    p_resource_type: 'storage',
-                    p_bytes: bytesNeeded
-                });
-
-                if (!error && data) {
-                    if (data.success === true) {
-                        this.activeStorageReservations.set(reservationId, bytesNeeded);
-                        return true;
-                    } else {
-                        this.blockedOperationsCount++;
-                        console.warn(`[QUOTA] Shared storage reservation REJECTED for ${reservationId} (${bytesNeeded} B). Reason: ${data.reason}`);
-                        return false;
-                    }
-                }
-
-                // If RPC fails or network drops, fail closed to local SQLite outbox!
-                this.blockedOperationsCount++;
-                console.warn(`[QUOTA] Shared quota RPC error: ${error?.message || 'Unknown RPC failure'}. Failing closed to local storage.`);
-                return false;
-            } catch (ex: any) {
-                this.blockedOperationsCount++;
-                console.warn(`[QUOTA] Shared quota verification exception. Retaining work locally:`, ex.message);
-                return false;
-            }
-        }
-
-        // Standalone offline or test mode reservation check
-        const currentReserved = this.getTotalReservedStorageBytes();
-        const prospectiveStorageTotal = this.measuredStorageBytes + currentReserved + bytesNeeded;
-        const prospectiveGrandTotal = this.getCurrentTotalUsageBytes() + bytesNeeded;
-
-        if (prospectiveStorageTotal > SupabaseQuotaManager.STORAGE_CEILING_BYTES ||
-            prospectiveGrandTotal > SupabaseQuotaManager.CRITICAL_THRESHOLD_BYTES) {
-            this.blockedOperationsCount++;
-            return false;
-        }
-
+    public async reserveStorageQuota(reservationId: string, bytesNeeded: number, _callerClientId?: string): Promise<boolean> {
+        if (bytesNeeded < 0) return false;
         this.activeStorageReservations.set(reservationId, bytesNeeded);
         return true;
     }
 
-    public async releaseStorageQuota(reservationId: string, confirmedUploadedBytes = 0, statusOverride?: 'committed' | 'released' | 'pruned', callerClientId?: string): Promise<boolean> {
+    public async releaseStorageQuota(reservationId: string, _confirmedUploadedBytes = 0, _statusOverride?: 'committed' | 'released' | 'pruned', _callerClientId?: string): Promise<boolean> {
         this.activeStorageReservations.delete(reservationId);
-        if (this.client) {
-            try {
-                const finalStatus = statusOverride || (confirmedUploadedBytes > 0 ? 'committed' : 'released');
-                const authoritativeClientId = await this.resolveAuthoritativeClientId(this.client, callerClientId);
-                const { data, error } = await this.client.rpc('release_buffer_capacity', {
-                    p_reservation_id: reservationId,
-                    p_client_id: authoritativeClientId,
-                    p_status: finalStatus,
-                    p_actual_bytes: confirmedUploadedBytes
-                });
-
-                if (error || !data || data.success !== true) {
-                    console.warn(`[QUOTA] Failed to transition storage capacity via RPC for ${reservationId} (status=${finalStatus}): ${error?.message || data?.reason || 'Unknown error'}`);
-                    return false;
-                }
-
-                if (confirmedUploadedBytes > 0) {
-                    this.measuredStorageBytes += confirmedUploadedBytes;
-                    this.persistState();
-                }
-                return true;
-            } catch (err: any) {
-                console.warn('[QUOTA] Failed to release storage capacity via RPC:', err.message);
-                return false;
-            }
-        }
-
-        if (confirmedUploadedBytes > 0) {
-            this.measuredStorageBytes += confirmedUploadedBytes;
-            this.persistState();
-        }
         return true;
     }
 
-    public async pruneConfirmedStorage(reservationId: string, bytesPruned: number, callerClientId?: string): Promise<boolean> {
-        // A regular authenticated desktop client must not send a prune RPC:
-        // the database intentionally reserves that transition for the trusted
-        // reconciliation worker. Avoid noisy, guaranteed-denied requests and
-        // leave the committed reservation for that worker to reconcile.
-        if (this.client && !this.reconciliationClient) return false;
-        const activeClient = this.reconciliationClient;
-        if (activeClient) {
-            try {
-                const authoritativeClientId = await this.resolveAuthoritativeClientId(activeClient, callerClientId);
-                const { data, error } = await activeClient.rpc('release_buffer_capacity', {
-                    p_reservation_id: reservationId,
-                    p_client_id: authoritativeClientId,
-                    p_status: 'pruned',
-                    p_actual_bytes: 0
-                });
-
-                if (error || !data || data.success !== true) {
-                    console.warn(`[QUOTA] Failed to prune storage buffer capacity via RPC for ${reservationId}: ${error?.message || data?.reason || 'Unknown error'}`);
-                    return false;
-                }
-
-                if (bytesPruned > 0) {
-                    this.measuredStorageBytes = Math.max(0, this.measuredStorageBytes - bytesPruned);
-                    this.persistState();
-                }
-                return true;
-            } catch (err: any) {
-                console.warn('[QUOTA] Exception pruning storage capacity:', err.message);
-                return false;
-            }
-        }
-
-        if (bytesPruned > 0) {
-            this.measuredStorageBytes = Math.max(0, this.measuredStorageBytes - bytesPruned);
-            this.persistState();
-        }
+    public async pruneConfirmedStorage(_reservationId: string, _bytesPruned: number, _callerClientId?: string): Promise<boolean> {
         return true;
     }
 
-    /**
-     * Attempts to atomically reserve database quota for an offline fallback row batch.
-     */
-    public async reserveDatabaseQuota(reservationId: string, estimatedBytes: number, callerClientId?: string): Promise<boolean> {
-        if (estimatedBytes <= 0) return true;
-
-        if (this.client) {
-            try {
-                const authoritativeClientId = await this.resolveAuthoritativeClientId(this.client, callerClientId);
-                const { data, error } = await this.client.rpc('reserve_buffer_capacity', {
-                    p_reservation_id: reservationId,
-                    p_client_id: authoritativeClientId,
-                    p_resource_type: 'database',
-                    p_bytes: estimatedBytes
-                });
-
-                if (!error && data) {
-                    if (data.success === true) {
-                        this.activeDatabaseReservations.set(reservationId, estimatedBytes);
-                        return true;
-                    } else {
-                        this.blockedOperationsCount++;
-                        console.warn(`[QUOTA] Shared database reservation REJECTED for ${reservationId}. Reason: ${data.reason}`);
-                        return false;
-                    }
-                }
-
-                // If RPC fails, fail closed to local SQLite outbox!
-                this.blockedOperationsCount++;
-                console.warn(`[QUOTA] Shared DB quota RPC error: ${error?.message || 'Unknown'}. Failing closed.`);
-                return false;
-            } catch (ex: any) {
-                this.blockedOperationsCount++;
-                console.warn(`[QUOTA] Shared DB quota exception:`, ex.message);
-                return false;
-            }
-        }
-
-        const currentReserved = this.getTotalReservedDatabaseBytes();
-        const prospectiveDbTotal = this.measuredDatabaseBytes + currentReserved + estimatedBytes;
-        const prospectiveGrandTotal = this.getCurrentTotalUsageBytes() + estimatedBytes;
-
-        if (prospectiveDbTotal > SupabaseQuotaManager.DATABASE_CEILING_BYTES ||
-            prospectiveGrandTotal > SupabaseQuotaManager.CRITICAL_THRESHOLD_BYTES) {
-            this.blockedOperationsCount++;
-            return false;
-        }
-
+    public async reserveDatabaseQuota(reservationId: string, estimatedBytes: number, _callerClientId?: string): Promise<boolean> {
+        if (estimatedBytes < 0) return false;
         this.activeDatabaseReservations.set(reservationId, estimatedBytes);
         return true;
     }
 
-    public async releaseDatabaseQuota(reservationId: string, confirmedWrittenBytes = 0, statusOverride?: 'committed' | 'released' | 'pruned', callerClientId?: string): Promise<boolean> {
+    public async releaseDatabaseQuota(reservationId: string, _confirmedWrittenBytes = 0, _statusOverride?: 'committed' | 'released' | 'pruned', _callerClientId?: string): Promise<boolean> {
         this.activeDatabaseReservations.delete(reservationId);
-        if (this.client) {
-            try {
-                const finalStatus = statusOverride || (confirmedWrittenBytes > 0 ? 'committed' : 'released');
-                const authoritativeClientId = await this.resolveAuthoritativeClientId(this.client, callerClientId);
-                const { data, error } = await this.client.rpc('release_buffer_capacity', {
-                    p_reservation_id: reservationId,
-                    p_client_id: authoritativeClientId,
-                    p_status: finalStatus,
-                    p_actual_bytes: confirmedWrittenBytes
-                });
-
-                if (error || !data || data.success !== true) {
-                    console.warn(`[QUOTA] Failed to transition database capacity via RPC for ${reservationId} (status=${finalStatus}): ${error?.message || data?.reason || 'Unknown error'}`);
-                    return false;
-                }
-
-                if (confirmedWrittenBytes > 0) {
-                    this.measuredDatabaseBytes += confirmedWrittenBytes;
-                    this.persistState();
-                }
-                return true;
-            } catch (err: any) {
-                console.warn('[QUOTA] Failed to release database capacity via RPC:', err.message);
-                return false;
-            }
-        }
-
-        if (confirmedWrittenBytes > 0) {
-            this.measuredDatabaseBytes += confirmedWrittenBytes;
-            this.persistState();
-        }
         return true;
     }
 
-    public async pruneConfirmedDatabase(reservationId: string, bytesPruned: number, callerClientId?: string): Promise<boolean> {
-        // Keep server-owned quota transitions on the registered reconciliation
-        // identity. Falling back to the user's ordinary auth client only
-        // creates an expected UNAUTHORIZED_PRUNING_DENIED response.
-        if (this.client && !this.reconciliationClient) return false;
-        const activeClient = this.reconciliationClient;
-        if (activeClient) {
-            try {
-                const authoritativeClientId = await this.resolveAuthoritativeClientId(activeClient, callerClientId);
-                const { data, error } = await activeClient.rpc('release_buffer_capacity', {
-                    p_reservation_id: reservationId,
-                    p_client_id: authoritativeClientId,
-                    p_status: 'pruned',
-                    p_actual_bytes: 0
-                });
-
-                if (error || !data || data.success !== true) {
-                    console.warn(`[QUOTA] Failed to prune database buffer capacity via RPC for ${reservationId}: ${error?.message || data?.reason || 'Unknown error'}`);
-                    return false;
-                }
-
-                if (bytesPruned > 0) {
-                    this.measuredDatabaseBytes = Math.max(0, this.measuredDatabaseBytes - bytesPruned);
-                    this.persistState();
-                }
-                return true;
-            } catch (err: any) {
-                console.warn('[QUOTA] Exception pruning database capacity:', err.message);
-                return false;
-            }
-        }
-
-        if (bytesPruned > 0) {
-            this.measuredDatabaseBytes = Math.max(0, this.measuredDatabaseBytes - bytesPruned);
-            this.persistState();
-        }
+    public async pruneConfirmedDatabase(_reservationId: string, _bytesPruned: number, _callerClientId?: string): Promise<boolean> {
         return true;
     }
 
@@ -498,14 +273,11 @@ export class SupabaseQuotaManager {
     private auditTimer: ReturnType<typeof setInterval> | null = null;
 
     public async auditUsage(): Promise<QuotaBreakdown> {
-        return this.auditLiveCloudUsage();
+        return this.getQuotaStatus();
     }
 
-    public startBackgroundAudit(intervalMs = 60000): void {
-        if (this.auditTimer) return;
-        this.auditTimer = setInterval(() => {
-            this.auditLiveCloudUsage().catch(() => {});
-        }, intervalMs);
+    public startBackgroundAudit(_intervalMs = 60000): void {
+        // Retired: Supabase Cloud storage/database buffer quota auditing is decommissioned.
     }
 
     public stopBackgroundAudit(): void {
@@ -631,86 +403,6 @@ export class SupabaseQuotaManager {
      * and Supabase Storage bucket volume.
      */
     public async auditLiveCloudUsage(): Promise<QuotaBreakdown> {
-        if (!this.client || this.isAuditing) {
-            return this.getQuotaStatus();
-        }
-
-        this.isAuditing = true;
-        try {
-            console.log('[QUOTA] Performing live measurement of Supabase fallback buffer...');
-
-            // 1. Recursive storage bucket audit across make-order-files
-            let totalStorageBytes = 0;
-            try {
-                const rootCrawl = await this.crawlStorageBucketRecursive('make-order-files', '');
-                totalStorageBytes = rootCrawl.totalBytes;
-
-                // Explicit check on known nested subfolders
-                const knownSubfolders = ['product-images', 'cad-models', 'technical-drawings', 'order-drawings', 'order-photos', 'bill-attachments', 'temp'];
-                for (const sub of knownSubfolders) {
-                    const subCrawl = await this.crawlStorageBucketRecursive('make-order-files', sub);
-                    if (rootCrawl.fileCount === 0) {
-                        totalStorageBytes += subCrawl.totalBytes;
-                    }
-                }
-            } catch (storageErr: any) {
-                console.warn('[QUOTA] Storage crawl exception:', storageErr.message);
-                this.isMeasurementStale = true;
-            }
-
-            // 2. Comprehensive Database table footprint audit with index/WAL overhead
-            let totalDatabaseBytes = 0;
-            let hadTableFailure = false;
-
-            const tablesToInspect = [
-                { name: 'bills', avgBytesPerRow: 600 },
-                { name: 'bill_items', avgBytesPerRow: 400 },
-                { name: 'billing_customers', avgBytesPerRow: 500 },
-                { name: 'customer_payments', avgBytesPerRow: 300 },
-                { name: 'customer_addresses', avgBytesPerRow: 350 },
-                { name: 'exchange_orders', avgBytesPerRow: 500 },
-                { name: 'exchange_items', avgBytesPerRow: 350 },
-                { name: 'make_orders', avgBytesPerRow: 1500 },
-                { name: 'make_order_items', avgBytesPerRow: 800 },
-                { name: 'make_products', avgBytesPerRow: 1000 },
-                { name: 'company_settings', avgBytesPerRow: 1200 },
-                { name: 'system_audit_log', avgBytesPerRow: 500 },
-                { name: 'shipping_status_log', avgBytesPerRow: 400 },
-                { name: 'nas_client_registry', avgBytesPerRow: 300 },
-                { name: 'supabase_buffer_reservations', avgBytesPerRow: 250 }
-            ];
-
-            await Promise.allSettled(tablesToInspect.map(async t => {
-                try {
-                    const { count, error } = await this.client!
-                        .from(t.name)
-                        .select('id', { count: 'exact', head: true });
-                    if (!error && typeof count === 'number') {
-                        // Data bytes + conservative 40% Postgres index/WAL multiplier
-                        totalDatabaseBytes += Math.round(count * t.avgBytesPerRow * 1.4);
-                    } else if (error) {
-                        hadTableFailure = true;
-                    }
-                } catch {
-                    hadTableFailure = true;
-                }
-            }));
-
-            this.isMeasurementStale = hadTableFailure;
-            this.measuredStorageBytes = totalStorageBytes;
-            this.measuredDatabaseBytes = totalDatabaseBytes;
-            this.lastMeasuredAt = Date.now();
-            this.persistState();
-
-            const status = this.getQuotaStatus();
-            console.log(`[QUOTA] Live audit complete: DB: ${(status.databaseBytes / (1024 * 1024)).toFixed(2)} MB, Storage: ${(status.storageBytes / (1024 * 1024)).toFixed(2)} MB, Total: ${(status.totalUsedBytes / (1024 * 1024)).toFixed(2)} MB / 1000 MB. Status: ${status.status.toUpperCase()}`);
-            return status;
-        } catch (err: any) {
-            console.error('[QUOTA] Live quota audit error:', err.message);
-            this.isMeasurementStale = true;
-            return this.getQuotaStatus();
-        } finally {
-            this.isAuditing = false;
-        }
+        return this.getQuotaStatus();
     }
 }

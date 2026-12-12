@@ -1,5 +1,6 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { app } from 'electron';
+import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -13,38 +14,357 @@ import {
     encryptStandardSecret,
     decryptStandardSecret,
     isSafeStorageAvailable,
+    getUserDataPath,
 } from './secure-storage';
 import { isLicensed } from './license-manager';
 import { assertNonProductionEndpoints, getRuntimeEnvironment, isAllowedNonProductionEndpoint, isNonProductionEnvironment } from './runtime-environment';
+import { refreshEncryptionKeyIfInitialized } from './field-encryption';
+import { isApprovedCloudflareDbTunnelUrl, isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
 
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config path — stored in the OS user-data directory (never in Git)
-// macOS:   ~/Library/Application Support/le-soft/supabase-config.json
-// Windows: %APPDATA%\le-soft\supabase-config.json
+// macOS:   ~/Library/Application Support/<productName>/supabase-config.json
+// Windows: %APPDATA%\LESOFT\supabase-config.json (canonical write target)
 // ─────────────────────────────────────────────────────────────────────────────
-function getConfigPath(): string {
-    const defaultPath = path.join(app?.getPath ? app.getPath('userData') : path.join(process.env.APPDATA || process.cwd(), 'le-soft'), 'supabase-config.json');
-    // Dev, test and staging must never inherit the installed production config.
-    if (isNonProductionEnvironment()) return defaultPath;
-    if (fs.existsSync(defaultPath)) return defaultPath;
+export type ConfigMigrationStatus = 'canonical' | 'none' | 'legacy_ready' | 'migrated' | 'conflict';
 
-    const candidates = [
-        path.join(process.env.APPDATA || '', 'le-soft', 'supabase-config.json'),
-        path.join(process.env.APPDATA || '', 'LE-SOFT', 'supabase-config.json'),
-        path.join(process.env.APPDATA || '', 'supabase-config.json')
+export interface ConfigMigrationDiagnostics {
+    status: ConfigMigrationStatus;
+    source: 'canonical' | 'legacy' | 'none';
+    conflictingCandidateCount: number;
+    detail: string;
+}
+
+let lastConfigMigrationDiagnostics: ConfigMigrationDiagnostics = {
+    status: 'none',
+    source: 'none',
+    conflictingCandidateCount: 0,
+    detail: 'Configuration has not been loaded yet.'
+};
+
+let legacyMigrationTestOverride: boolean | null = null;
+let lastLegacyConflictLogKey: string | null = null;
+
+/**
+ * For testing R1 legacy migration deterministically inside isolated temp dirs.
+ * Disabled in packaged production builds.
+ */
+export function _setLegacyConfigMigrationForTesting(enabled: boolean | null): void {
+    if (app?.isPackaged) {
+        legacyMigrationTestOverride = null;
+        throw new Error('_setLegacyConfigMigrationForTesting is disabled in packaged production builds.');
+    }
+    legacyMigrationTestOverride = enabled;
+}
+
+export function getConfigMigrationDiagnostics(): ConfigMigrationDiagnostics {
+    return { ...lastConfigMigrationDiagnostics };
+}
+
+function normalizeFsPath(filePath: string): string {
+    const resolved = path.resolve(filePath);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInsideRealUserRoaming(targetPath: string): boolean {
+    if (!targetPath) return false;
+    try {
+        const homeRoaming = path.join(os.homedir(), 'AppData', 'Roaming');
+        const targetNorm = normalizeFsPath(targetPath);
+        const roamingNorm = normalizeFsPath(homeRoaming);
+        return targetNorm === roamingNorm || targetNorm.startsWith(`${roamingNorm}${path.sep}`);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Always returns the canonical per-application userData config path.
+ * All writes target ONLY this path.
+ */
+export function getCanonicalConfigPath(): string {
+    return path.join(getUserDataPath(), 'supabase-config.json');
+}
+
+function getLegacyConfigCandidates(canonicalPath: string): string[] {
+    const appData = process.env.APPDATA || '';
+    if (!appData) return [];
+    // Tests running inside non-production mode must never touch the user's real OS Roaming folder.
+    if (isNonProductionEnvironment() && isPathInsideRealUserRoaming(appData)) {
+        return [];
+    }
+    const canonicalNorm = normalizeFsPath(canonicalPath);
+    const rawCandidates = [
+        path.join(appData, 'le-soft', 'supabase-config.json'),
+        path.join(appData, 'LE-SOFT', 'supabase-config.json'),
+        path.join(appData, 'supabase-config.json'),
     ];
-    for (const c of candidates) {
-        if (c && fs.existsSync(c)) {
-            return c;
+    const seen = new Set<string>([canonicalNorm]);
+    const unique: string[] = [];
+    for (const candidate of rawCandidates) {
+        const resolved = path.resolve(candidate);
+        const norm = normalizeFsPath(resolved);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        unique.push(resolved);
+    }
+    return unique;
+}
+
+function canInspectLegacyConfigs(): boolean {
+    if (!isNonProductionEnvironment()) return true;
+    return !app?.isPackaged && legacyMigrationTestOverride === true;
+}
+
+interface ConfigPathResolution {
+    canonicalPath: string;
+    readPath: string | null;
+    conflict: boolean;
+}
+
+function resolveConfigReadSource(): ConfigPathResolution {
+    const canonicalPath = getCanonicalConfigPath();
+    if (fs.existsSync(canonicalPath)) {
+        lastConfigMigrationDiagnostics = {
+            status: 'canonical',
+            source: 'canonical',
+            conflictingCandidateCount: 0,
+            detail: 'Using canonical userData configuration.'
+        };
+        return { canonicalPath, readPath: canonicalPath, conflict: false };
+    }
+
+    if (!canInspectLegacyConfigs()) {
+        lastConfigMigrationDiagnostics = {
+            status: 'none',
+            source: 'none',
+            conflictingCandidateCount: 0,
+            detail: 'No canonical userData configuration present.'
+        };
+        return { canonicalPath, readPath: null, conflict: false };
+    }
+
+    const existingLegacy = getLegacyConfigCandidates(canonicalPath).filter(p => fs.existsSync(p));
+    if (existingLegacy.length === 0) {
+        lastConfigMigrationDiagnostics = {
+            status: 'none',
+            source: 'none',
+            conflictingCandidateCount: 0,
+            detail: 'No canonical or legacy configuration present.'
+        };
+        return { canonicalPath, readPath: null, conflict: false };
+    }
+
+    if (existingLegacy.length === 1) {
+        lastConfigMigrationDiagnostics = {
+            status: 'legacy_ready',
+            source: 'legacy',
+            conflictingCandidateCount: 0,
+            detail: 'Reading unambiguous legacy configuration (canonical file absent; legacy file preserved read-only).'
+        };
+        return { canonicalPath, readPath: existingLegacy[0], conflict: false };
+    }
+
+    const hashes = new Set<string>();
+    for (const candidate of existingLegacy) {
+        try {
+            const bytes = fs.readFileSync(candidate);
+            hashes.add(crypto.createHash('sha256').update(bytes).digest('hex'));
+        } catch {
+            hashes.add(`unreadable:${normalizeFsPath(candidate)}`);
         }
     }
-    return defaultPath;
+
+    if (hashes.size === 1) {
+        lastConfigMigrationDiagnostics = {
+            status: 'legacy_ready',
+            source: 'legacy',
+            conflictingCandidateCount: 0,
+            detail: 'Reading byte-identical legacy configuration (canonical file absent; legacy files preserved read-only).'
+        };
+        return { canonicalPath, readPath: existingLegacy[0], conflict: false };
+    }
+
+    lastConfigMigrationDiagnostics = {
+        status: 'conflict',
+        source: 'none',
+        conflictingCandidateCount: existingLegacy.length,
+        detail: `Detected ${existingLegacy.length} conflicting legacy supabase-config.json candidates; refusing ambiguous fallback.`
+    };
+    const conflictKey = `conflict:${existingLegacy.length}`;
+    if (lastLegacyConflictLogKey !== conflictKey) {
+        console.warn(`[SUPABASE] ${lastConfigMigrationDiagnostics.detail}`);
+        lastLegacyConflictLogKey = conflictKey;
+    }
+    return { canonicalPath, readPath: null, conflict: true };
+}
+
+/**
+ * Explicitly migrates an unambiguous legacy configuration byte-for-byte into the
+ * canonical userData path without altering or deleting the source legacy file.
+ */
+export function migrateLegacyConfigToCanonical(): { migrated: boolean; status: ConfigMigrationStatus; detail: string } {
+    const resolution = resolveConfigReadSource();
+    if (resolution.conflict) {
+        return { migrated: false, status: 'conflict', detail: lastConfigMigrationDiagnostics.detail };
+    }
+    if (fs.existsSync(resolution.canonicalPath)) {
+        return { migrated: false, status: 'canonical', detail: 'Canonical configuration already exists.' };
+    }
+    if (!resolution.readPath) {
+        return { migrated: false, status: 'none', detail: 'No legacy configuration found to migrate.' };
+    }
+    const rawBytes = fs.readFileSync(resolution.readPath);
+    const srcHash = crypto.createHash('sha256').update(rawBytes).digest('hex');
+    fs.mkdirSync(path.dirname(resolution.canonicalPath), { recursive: true });
+    fs.writeFileSync(resolution.canonicalPath, rawBytes, { mode: 0o600 });
+    try { fs.chmodSync(resolution.canonicalPath, 0o600); } catch {}
+    const dstHash = crypto.createHash('sha256').update(fs.readFileSync(resolution.canonicalPath)).digest('hex');
+    if (srcHash !== dstHash) {
+        throw new Error('Legacy configuration byte-for-byte migration verification failed.');
+    }
+    lastConfigMigrationDiagnostics = {
+        status: 'migrated',
+        source: 'canonical',
+        conflictingCandidateCount: 0,
+        detail: 'Migrated unambiguous legacy configuration to canonical userData path byte-for-byte.'
+    };
+    return { migrated: true, status: 'migrated', detail: lastConfigMigrationDiagnostics.detail };
 }
 
 // Secret must be provided at runtime via environment variable or secure config — never hardcoded
 const CREDENTIAL_SALT   = 'LE-SOFT-CREDENTIAL-ENCRYPT-SALT-v1-2026';
 let nasJwtDecryptWarningLogged = false;
+let lastJwtLoadWarnKey: string | null = null;
+let lastStorageAuthDiagnosticKey: string | null = null;
+
+function emitJwtLoadWarningOnce(key: string, message: string): void {
+    if (lastJwtLoadWarnKey === key) return;
+    lastJwtLoadWarnKey = key;
+    console.error(message);
+}
+const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
+
+export type NasJwtStatus =
+    | 'valid'
+    | 'missing'
+    | 'decrypt_failed'
+    | 'invalid_format'
+    | 'invalid_role'
+    | 'expired'
+    | 'not_yet_valid';
+
+export interface NasJwtDiagnostics {
+    status: NasJwtStatus;
+    role: string | null;
+    expiresAtIso: string | null;
+    detail: string;
+}
+
+let lastNasJwtDiagnostics: NasJwtDiagnostics = {
+    status: 'missing',
+    role: null,
+    expiresAtIso: null,
+    detail: 'NAS database JWT is not configured.'
+};
+
+let lastStorageAuthDiagnostics: NasJwtDiagnostics = { ...lastNasJwtDiagnostics };
+
+export function getNasJwtDiagnostics(): NasJwtDiagnostics {
+    return { ...lastNasJwtDiagnostics };
+}
+
+export function getNasStorageAuthDiagnostics(): NasJwtDiagnostics {
+    return { ...lastStorageAuthDiagnostics };
+}
+
+function decodeJwtJsonObjectSegment(segment: string): Record<string, any> | null {
+    if (!segment || segment.length % 4 === 1 || !JWT_SEGMENT_RE.test(segment)) {
+        return null;
+    }
+    try {
+        const bytes = Buffer.from(segment, 'base64url');
+        if (bytes.length === 0) return null;
+        const jsonText = utf8FatalDecoder.decode(bytes);
+        const parsed = JSON.parse(jsonText);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return null;
+        }
+        return parsed as Record<string, any>;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Validates NAS JWT structure, signing algorithm declaration, role, and time bounds.
+ * Cryptographic HS256 signature verification is performed server-side by TrueNAS
+ * PostgREST and the NAS Storage Server using their signing secret.
+ */
+export function validateNasJwtClaims(token: string): NasJwtDiagnostics {
+    const clean = String(token || '').trim();
+    if (!clean) {
+        return { status: 'missing', role: null, expiresAtIso: null, detail: 'NAS database JWT is not configured.' };
+    }
+    const parts = clean.split('.');
+    if (parts.length !== 3 || parts.some(p => !p)) {
+        return { status: 'invalid_format', role: null, expiresAtIso: null, detail: 'NAS database credential is not a valid 3-part JWT with a non-empty signature.' };
+    }
+    if (!JWT_SEGMENT_RE.test(parts[2])) {
+        return { status: 'invalid_format', role: null, expiresAtIso: null, detail: 'NAS JWT signature segment contains invalid Base64URL characters.' };
+    }
+    const hdr = decodeJwtJsonObjectSegment(parts[0]);
+    if (!hdr) {
+        return { status: 'invalid_format', role: null, expiresAtIso: null, detail: 'Unable to parse NAS JWT header as Base64URL JSON.' };
+    }
+    if (hdr.alg !== 'HS256') {
+        const algLabel = typeof hdr.alg === 'string' && hdr.alg.trim() ? hdr.alg : 'missing';
+        return { status: 'invalid_format', role: null, expiresAtIso: null, detail: `NAS JWT signing algorithm must be HS256 (got: ${algLabel}).` };
+    }
+    const payload = decodeJwtJsonObjectSegment(parts[1]);
+    if (!payload) {
+        return { status: 'invalid_format', role: null, expiresAtIso: null, detail: 'Unable to parse NAS JWT claims as Base64URL JSON.' };
+    }
+
+    const role = typeof payload.role === 'string' ? payload.role : null;
+    const rawExp = payload.exp;
+    const expMs = typeof rawExp === 'number' && Number.isFinite(rawExp) && rawExp > 0 ? rawExp * 1000 : null;
+    const expiresAtIso = expMs !== null && Number.isFinite(new Date(expMs).getTime()) ? new Date(expMs).toISOString() : null;
+
+    if (role !== 'nas_authenticated') {
+        return { status: 'invalid_role', role, expiresAtIso, detail: `NAS JWT role must be nas_authenticated (got: ${role || 'none'}).` };
+    }
+    if (expMs === null || expiresAtIso === null) {
+        return { status: 'invalid_format', role, expiresAtIso: null, detail: 'NAS JWT must contain a finite numeric exp claim.' };
+    }
+
+    const nowMs = Date.now();
+    if (payload.nbf !== undefined) {
+        if (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf) || payload.nbf < 0) {
+            return { status: 'invalid_format', role, expiresAtIso, detail: 'NAS JWT nbf claim must be a finite numeric Unix timestamp.' };
+        }
+        const nbfMs = payload.nbf * 1000;
+        const nbfIso = Number.isFinite(new Date(nbfMs).getTime()) ? new Date(nbfMs).toISOString() : null;
+        if (!nbfIso) {
+            return { status: 'invalid_format', role, expiresAtIso, detail: 'NAS JWT nbf timestamp is out of range.' };
+        }
+        if (nbfMs > nowMs) {
+            return { status: 'not_yet_valid', role, expiresAtIso, detail: `NAS JWT is not yet valid until ${nbfIso}.` };
+        }
+    }
+
+    if (expMs <= nowMs) {
+        return { status: 'expired', role, expiresAtIso, detail: `NAS JWT expired at ${expiresAtIso}.` };
+    }
+    return {
+        status: 'valid',
+        role,
+        expiresAtIso,
+        detail: 'NAS JWT structure and claims validated locally (role: nas_authenticated; signature verified by NAS servers).'
+    };
+}
 
 /**
  * Development-only repair source for a NAS JWT whose Electron safeStorage
@@ -105,7 +425,9 @@ function decryptBlob(encryptedBase64: string, key: Buffer): string {
 interface SupabaseConfig {
     url: string;
     anonKey: string;
-    serviceRoleKey?: string;
+    serviceRoleKey?: string; // Strictly deprecated & rejected on desktop workstations
+    fieldEncryptionKey?: string; // Shared multi-workstation AES-256-GCM master secret (DPAPI protected on disk)
+    geminiKey?: string;
     nasUrl?: string;             // legacy Tailscale IP — kept for back-compat
     nasAnonKey?: string;
     nasJwtToken?: string;        // short-lived NAS-authenticated JWT; never shipped in release artifacts
@@ -118,53 +440,54 @@ interface SupabaseConfig {
     cfAccessClientSecret?: string; // Cloudflare Access Service Token — Client Secret
 }
 
-// SECURITY: No credentials are hardcoded here.
-// All keys must come from the on-disk config file written during first-time setup or environment variables.
-// If the config file is absent, the app redirects to /setup via hasSupabaseConfig().
+// SECURITY: No credentials are hardcoded here and Supabase service_role keys are
+// strictly prohibited on desktop workstations.
 const NON_PRODUCTION = isNonProductionEnvironment();
-const localSupabaseUrl = 'http://127.0.0.1:54321';
 const localNasUrl = 'http://127.0.0.1:3001';
-// Development uses only the ephemeral key generated by its isolated local
-// Supabase stack. Production continues to load its service key from the
-// encrypted app config or the explicitly configured production environment.
-const runtimeServiceRoleKey = getRuntimeEnvironment() === 'development'
-    ? process.env.LE_LOCAL_SUPABASE_SERVICE_ROLE_KEY || ''
-    : process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-const configuredSupabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '';
-const configuredSupabaseKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '';
 const endpointFromEnvironment = (value: string | undefined, fallback: string): string => {
     if (!value) return fallback;
     return !NON_PRODUCTION || isAllowedNonProductionEndpoint(value) ? value : fallback;
 };
-const safeConfiguredSupabaseUrl = configuredSupabaseUrl && isAllowedNonProductionEndpoint(configuredSupabaseUrl)
-    ? configuredSupabaseUrl
-    : '';
 const safeConfiguredNasUrl = process.env.NAS_URL && isAllowedNonProductionEndpoint(process.env.NAS_URL)
     ? process.env.NAS_URL
     : '';
 
 const EMPTY_DEFAULTS: SupabaseConfig = {
-    url: NON_PRODUCTION ? (safeConfiguredSupabaseUrl || localSupabaseUrl) : (configuredSupabaseUrl || PUBLIC_SUPABASE_URL || ''),
-    anonKey: NON_PRODUCTION ? configuredSupabaseKey : (configuredSupabaseKey || PUBLIC_SUPABASE_ANON_KEY || ''),
-    serviceRoleKey: runtimeServiceRoleKey,
+    url: '',
+    anonKey: '',
     nasUrl: NON_PRODUCTION ? (safeConfiguredNasUrl || localNasUrl) : (process.env.NAS_URL || 'http://100.88.85.6:3001'),
-    nasAnonKey: process.env.NAS_ANON_KEY || (NON_PRODUCTION ? configuredSupabaseKey : PUBLIC_SUPABASE_ANON_KEY) || '',
+    nasAnonKey: process.env.NAS_ANON_KEY || 'lesoft-nas',
     nasJwtToken: NON_PRODUCTION && getRuntimeEnvironment() !== 'staging' ? '' : (process.env.NAS_JWT_TOKEN || ''),
     nasStorageUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_STORAGE_URL, 'http://127.0.0.1:8081') : (process.env.NAS_STORAGE_URL || 'http://100.88.85.6:8081'),
     nasLocalUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_LOCAL_URL, localNasUrl) : (process.env.NAS_LOCAL_URL || 'http://192.168.1.14:3001'),
     nasLocalStorageUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_LOCAL_STORAGE_URL, 'http://127.0.0.1:8081') : (process.env.NAS_LOCAL_STORAGE_URL || 'http://192.168.1.14:8081'),
     nasTunnelUrl: NON_PRODUCTION ? (getRuntimeEnvironment() === 'staging' ? endpointFromEnvironment(process.env.NAS_TUNNEL_URL, '') : '') : (process.env.NAS_TUNNEL_URL || 'https://db.lenas.me'),
     nasTunnelStorageUrl: NON_PRODUCTION ? (getRuntimeEnvironment() === 'staging' ? endpointFromEnvironment(process.env.NAS_TUNNEL_STORAGE_URL, '') : '') : (process.env.NAS_TUNNEL_STORAGE_URL || 'https://storage.lenas.me'),
+    fieldEncryptionKey: process.env.LE_FIELD_ENCRYPTION_KEY || '',
     cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID || '',
     cfAccessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET || ''
 };
-const clientPlaceholderKey = NON_PRODUCTION ? 'local-development-key' : 'placeholder';
+const clientPlaceholderKey = NON_PRODUCTION ? 'local-development-key' : 'lesoft-nas';
 
 export function loadConfig(): SupabaseConfig {
-    const configPath = getConfigPath();
+    const resolution = resolveConfigReadSource();
+    const canonicalPath = resolution.canonicalPath;
+    let activeReadPath = resolution.readPath;
     try {
-        if (!fs.existsSync(configPath)) {
-            if (isNonProductionEnvironment()) return EMPTY_DEFAULTS;
+        if (resolution.conflict) {
+            lastNasJwtDiagnostics = {
+                status: 'missing',
+                role: null,
+                expiresAtIso: null,
+                detail: 'Conflicting legacy configuration files detected; refusing ambiguous fallback.'
+            };
+            return { ...EMPTY_DEFAULTS, nasJwtToken: '' };
+        }
+        if (!activeReadPath) {
+            if (isNonProductionEnvironment()) {
+                lastNasJwtDiagnostics = validateNasJwtClaims(EMPTY_DEFAULTS.nasJwtToken || '');
+                return EMPTY_DEFAULTS;
+            }
             // Option B: If machine already has an active license, auto-bootstrap public client configuration
             try {
                 const lic = isLicensed();
@@ -176,7 +499,7 @@ export function loadConfig(): SupabaseConfig {
             }
 
             // Legacy backward-compatibility path: if LE_GENERATION_SECRET is provided in dev environment
-            if (!fs.existsSync(configPath)) {
+            if (!fs.existsSync(canonicalPath)) {
                 try {
                     const key = deriveCredentialKey();
                     if (key) {
@@ -184,8 +507,8 @@ export function loadConfig(): SupabaseConfig {
                         const anonKey = decryptBlob(ENCRYPTED_ANON_KEY, key);
                         if (url.startsWith('https://') && anonKey.startsWith('eyJ')) {
                             const autoCfg: SupabaseConfig = { ...EMPTY_DEFAULTS, url, anonKey };
-                            fs.mkdirSync(path.dirname(configPath), { recursive: true });
-                            fs.writeFileSync(configPath, JSON.stringify(autoCfg, null, 2), { encoding: 'utf-8', mode: 0o600 });
+                            fs.mkdirSync(path.dirname(canonicalPath), { recursive: true });
+                            fs.writeFileSync(canonicalPath, JSON.stringify(autoCfg, null, 2), { encoding: 'utf-8', mode: 0o600 });
                             console.log('[SUPABASE] Auto-configured credentials from embedded encrypted store.');
                             return autoCfg;
                         }
@@ -194,9 +517,12 @@ export function loadConfig(): SupabaseConfig {
                     console.warn('[SUPABASE] Could not auto-decrypt embedded credentials:', err);
                 }
             }
+            if (fs.existsSync(canonicalPath)) {
+                activeReadPath = canonicalPath;
+            }
         }
-        if (fs.existsSync(configPath)) {
-            const raw = fs.readFileSync(configPath, 'utf-8');
+        if (activeReadPath && fs.existsSync(activeReadPath)) {
+            const raw = fs.readFileSync(activeReadPath, 'utf-8');
             const parsed = JSON.parse(raw);
             const cfg: SupabaseConfig = { ...EMPTY_DEFAULTS, ...parsed };
 
@@ -218,31 +544,10 @@ export function loadConfig(): SupabaseConfig {
 
             let needsMigration = false;
 
-            // Decrypt or migrate serviceRoleKey (Privileged — fails closed if fallback or unencrypted without safeStorage)
-            if (cfg.serviceRoleKey) {
-                if (cfg.serviceRoleKey.startsWith('enc:v1:safeStorage:')) {
-                    try {
-                        cfg.serviceRoleKey = decryptPrivilegedSecret(cfg.serviceRoleKey);
-                    } catch (err) {
-                        console.error('[SUPABASE] Failed to decrypt serviceRoleKey:', err);
-                        cfg.serviceRoleKey = '';
-                    }
-                } else if (cfg.serviceRoleKey.startsWith('enc:v1:fallback:')) {
-                    console.error('[SUPABASE] Security policy violation: serviceRoleKey cannot use fallback storage. Refusing to load.');
-                    cfg.serviceRoleKey = '';
-                } else {
-                    // Plaintext in existing file: migrate to safeStorage if available
-                    if (isSafeStorageAvailable()) {
-                        try {
-                            const enc = encryptPrivilegedSecret(cfg.serviceRoleKey);
-                            parsed.serviceRoleKey = enc;
-                            needsMigration = true;
-                        } catch {}
-                    } else {
-                        console.warn('[SUPABASE] safeStorage is unavailable; refusing to load plaintext serviceRoleKey');
-                        cfg.serviceRoleKey = '';
-                    }
-                }
+            // Never decrypt or return desktop service_role keys (strip legacy entries cleanly)
+            if ('serviceRoleKey' in cfg) {
+                console.warn('[SUPABASE] Ignoring legacy desktop serviceRoleKey entry (prohibited on workstation clients).');
+                delete (cfg as any).serviceRoleKey;
             }
 
             // Decrypt or migrate cfAccessClientSecret (Privileged)
@@ -275,38 +580,98 @@ export function loadConfig(): SupabaseConfig {
             if (cfg.nasJwtToken) {
                 if (cfg.nasJwtToken.startsWith('enc:v1:safeStorage:')) {
                     try {
-                        cfg.nasJwtToken = decryptPrivilegedSecret(cfg.nasJwtToken);
+                        const decryptedToken = decryptPrivilegedSecret(cfg.nasJwtToken);
+                        const diag = validateNasJwtClaims(decryptedToken);
+                        lastNasJwtDiagnostics = diag;
+                        if (diag.status === 'valid') {
+                            cfg.nasJwtToken = decryptedToken;
+                            lastJwtLoadWarnKey = null;
+                        } else {
+                            emitJwtLoadWarningOnce(`${diag.status}|${diag.detail}`, `[SUPABASE] NAS JWT rejected (${diag.status}): ${diag.detail}`);
+                            cfg.nasJwtToken = '';
+                        }
                     } catch (err) {
+                        lastNasJwtDiagnostics = {
+                            status: 'decrypt_failed',
+                            role: null,
+                            expiresAtIso: null,
+                            detail: 'Electron safeStorage failed to decrypt the stored NAS JWT.'
+                        };
                         const recoveredToken = getDevelopmentNasJwtToken();
                         if (recoveredToken && isSafeStorageAvailable()) {
-                            try {
-                                cfg.nasJwtToken = recoveredToken;
-                                parsed.nasJwtToken = encryptPrivilegedSecret(recoveredToken);
-                                needsMigration = true;
-                                if (!nasJwtDecryptWarningLogged) console.warn('[SUPABASE] Recovered and re-encrypted the NAS database credential for this development install.');
-                            } catch {
-                                cfg.nasJwtToken = recoveredToken;
+                            const recDiag = validateNasJwtClaims(recoveredToken);
+                            if (recDiag.status === 'valid') {
+                                try {
+                                    const encrypted = encryptPrivilegedSecret(recoveredToken);
+                                    if (decryptPrivilegedSecret(encrypted) === recoveredToken) {
+                                        cfg.nasJwtToken = recoveredToken;
+                                        parsed.nasJwtToken = encrypted;
+                                        needsMigration = true;
+                                        lastNasJwtDiagnostics = recDiag;
+                                        if (!nasJwtDecryptWarningLogged) console.warn('[SUPABASE] Recovered and re-encrypted the NAS database credential for this development install.');
+                                    } else {
+                                        cfg.nasJwtToken = '';
+                                    }
+                                } catch {
+                                    cfg.nasJwtToken = recoveredToken;
+                                    lastNasJwtDiagnostics = recDiag;
+                                }
+                            } else {
+                                cfg.nasJwtToken = '';
+                                lastNasJwtDiagnostics = recDiag;
                             }
                         } else {
                             cfg.nasJwtToken = '';
-                            if (!nasJwtDecryptWarningLogged) console.error('[SUPABASE] NAS database credential cannot be decrypted; re-enter it in Database & API settings.');
+                            emitJwtLoadWarningOnce('decrypt_failed', '[SUPABASE] NAS database credential cannot be decrypted; re-enter it in Database & API settings.');
                         }
                         nasJwtDecryptWarningLogged = true;
                     }
                 } else if (cfg.nasJwtToken.startsWith('enc:v1:fallback:')) {
-                    console.error('[SUPABASE] Refusing NAS JWT token stored without OS-backed encryption.');
+                    lastNasJwtDiagnostics = {
+                        status: 'decrypt_failed',
+                        role: null,
+                        expiresAtIso: null,
+                        detail: 'Refused NAS JWT stored with fallback encryption rather than OS safeStorage.'
+                    };
+                    emitJwtLoadWarningOnce('fallback_refused', '[SUPABASE] Refusing NAS JWT token stored without OS-backed encryption.');
                     cfg.nasJwtToken = '';
                 } else if (isSafeStorageAvailable()) {
-                    try {
-                        parsed.nasJwtToken = encryptPrivilegedSecret(cfg.nasJwtToken);
-                        needsMigration = true;
-                    } catch {
+                    const plainDiag = validateNasJwtClaims(cfg.nasJwtToken);
+                    lastNasJwtDiagnostics = plainDiag;
+                    if (plainDiag.status === 'valid') {
+                        try {
+                            const encrypted = encryptPrivilegedSecret(cfg.nasJwtToken);
+                            if (decryptPrivilegedSecret(encrypted) === cfg.nasJwtToken) {
+                                parsed.nasJwtToken = encrypted;
+                                needsMigration = true;
+                            } else {
+                                cfg.nasJwtToken = '';
+                                lastNasJwtDiagnostics = { status: 'decrypt_failed', role: null, expiresAtIso: null, detail: 'OS safeStorage round-trip check failed.' };
+                            }
+                        } catch {
+                            cfg.nasJwtToken = '';
+                            lastNasJwtDiagnostics = { status: 'decrypt_failed', role: null, expiresAtIso: null, detail: 'OS safeStorage encryption failed.' };
+                        }
+                    } else {
                         cfg.nasJwtToken = '';
                     }
                 } else {
+                    lastNasJwtDiagnostics = {
+                        status: 'decrypt_failed',
+                        role: null,
+                        expiresAtIso: null,
+                        detail: 'OS safeStorage unavailable; refused plaintext NAS JWT.'
+                    };
                     console.warn('[SUPABASE] Refusing to load a plaintext NAS JWT token without OS-backed encryption.');
                     cfg.nasJwtToken = '';
                 }
+            } else {
+                lastNasJwtDiagnostics = {
+                    status: 'missing',
+                    role: null,
+                    expiresAtIso: null,
+                    detail: 'NAS database JWT is not configured.'
+                };
             }
 
             // Decrypt or migrate cfAccessClientId
@@ -321,6 +686,47 @@ export function loadConfig(): SupabaseConfig {
                     try {
                         const enc = encryptStandardSecret(cfg.cfAccessClientId);
                         parsed.cfAccessClientId = enc;
+                        needsMigration = true;
+                    } catch {}
+                }
+            }
+
+            // Decrypt or migrate fieldEncryptionKey (DPAPI-protected in Electron; migrated to safeStorage when available)
+            if (cfg.fieldEncryptionKey) {
+                if (cfg.fieldEncryptionKey.startsWith('enc:v1:safeStorage:')) {
+                    try {
+                        cfg.fieldEncryptionKey = decryptStandardSecret(cfg.fieldEncryptionKey);
+                    } catch (err) {
+                        console.error('[SUPABASE] Failed to decrypt fieldEncryptionKey:', err);
+                        cfg.fieldEncryptionKey = '';
+                    }
+                } else if (cfg.fieldEncryptionKey.startsWith('enc:v1:')) {
+                    try {
+                        const decryptedFieldKey = decryptStandardSecret(cfg.fieldEncryptionKey);
+                        cfg.fieldEncryptionKey = decryptedFieldKey;
+                        if (isSafeStorageAvailable()) {
+                            parsed.fieldEncryptionKey = encryptStandardSecret(decryptedFieldKey);
+                            needsMigration = true;
+                        }
+                    } catch (err) {
+                        console.error('[SUPABASE] Failed to decrypt fallback fieldEncryptionKey:', err);
+                        cfg.fieldEncryptionKey = '';
+                    }
+                } else if (isSafeStorageAvailable()) {
+                    try {
+                        const enc = encryptStandardSecret(cfg.fieldEncryptionKey);
+                        parsed.fieldEncryptionKey = enc;
+                        needsMigration = true;
+                    } catch {
+                        cfg.fieldEncryptionKey = '';
+                    }
+                } else if (!isNonProductionEnvironment()) {
+                    console.warn('[SUPABASE] safeStorage unavailable; refusing to load plaintext fieldEncryptionKey in production.');
+                    cfg.fieldEncryptionKey = '';
+                } else {
+                    try {
+                        const enc = encryptStandardSecret(cfg.fieldEncryptionKey);
+                        parsed.fieldEncryptionKey = enc;
                         needsMigration = true;
                     } catch {}
                 }
@@ -343,31 +749,52 @@ export function loadConfig(): SupabaseConfig {
                 }
             }
 
-            // If we migrated any plaintext secrets, write back to disk immediately
+            // Always write migrated credentials strictly to canonicalPath; never overwrite legacy sibling files.
             if (needsMigration) {
                 try {
-                    fs.writeFileSync(configPath, JSON.stringify(parsed, null, 2), { encoding: 'utf-8', mode: 0o600 });
-                    try { fs.chmodSync(configPath, 0o600); } catch {}
+                    fs.mkdirSync(path.dirname(canonicalPath), { recursive: true });
+                    fs.writeFileSync(canonicalPath, JSON.stringify(parsed, null, 2), { encoding: 'utf-8', mode: 0o600 });
+                    try { fs.chmodSync(canonicalPath, 0o600); } catch {}
+                    if (activeReadPath !== canonicalPath) {
+                        lastConfigMigrationDiagnostics = {
+                            status: 'migrated',
+                            source: 'canonical',
+                            conflictingCandidateCount: 0,
+                            detail: 'Migrated legacy configuration and upgraded plaintext credentials to canonical userData path.'
+                        };
+                    }
                     console.log('[SUPABASE] Migrated plaintext privileged credentials to encrypted safeStorage.');
                 } catch (e) {
                     console.warn('[SUPABASE] Failed to write back migrated credentials:', e);
                 }
             }
 
-            // Fill from environment defaults if missing
-            if (!cfg.serviceRoleKey && EMPTY_DEFAULTS.serviceRoleKey) cfg.serviceRoleKey = EMPTY_DEFAULTS.serviceRoleKey;
+            // Never load or fall back to any desktop service_role key
+            delete (cfg as any).serviceRoleKey;
             if (!cfg.cfAccessClientId && EMPTY_DEFAULTS.cfAccessClientId) cfg.cfAccessClientId = EMPTY_DEFAULTS.cfAccessClientId;
             if (!cfg.cfAccessClientSecret && EMPTY_DEFAULTS.cfAccessClientSecret) cfg.cfAccessClientSecret = EMPTY_DEFAULTS.cfAccessClientSecret;
-            if (!cfg.nasJwtToken && EMPTY_DEFAULTS.nasJwtToken) cfg.nasJwtToken = EMPTY_DEFAULTS.nasJwtToken;
+            if (!cfg.nasJwtToken && EMPTY_DEFAULTS.nasJwtToken) {
+                const envDiag = validateNasJwtClaims(EMPTY_DEFAULTS.nasJwtToken);
+                if (envDiag.status === 'valid') {
+                    cfg.nasJwtToken = EMPTY_DEFAULTS.nasJwtToken;
+                    lastNasJwtDiagnostics = envDiag;
+                }
+            }
             if (!cfg.nasTunnelUrl) cfg.nasTunnelUrl = EMPTY_DEFAULTS.nasTunnelUrl;
             if (!cfg.nasTunnelStorageUrl) cfg.nasTunnelStorageUrl = EMPTY_DEFAULTS.nasTunnelStorageUrl;
             if (cfg.nasLocalUrl === 'http://100.88.85.6:3001') cfg.nasLocalUrl = 'http://192.168.1.14:3001';
+            // Sanitize legacy Supabase Cloud project URLs out of loaded runtime config
+            if (cfg.url && cfg.url.toLowerCase().includes('.supabase.co')) {
+                cfg.url = '';
+                cfg.anonKey = '';
+            }
             return cfg;
         }
     } catch (e) {
         console.warn('[SUPABASE] Could not load config file:', e);
     }
     // No config found — caller should redirect to /setup
+    lastNasJwtDiagnostics = validateNasJwtClaims(EMPTY_DEFAULTS.nasJwtToken || '');
     return EMPTY_DEFAULTS;
 }
 
@@ -377,24 +804,86 @@ export function loadConfig(): SupabaseConfig {
  */
 export function hasSupabaseConfig(): boolean {
     try {
+        const resolution = resolveConfigReadSource();
+        if (!resolution.readPath) {
+            return false;
+        }
         const cfg = loadConfig();
-        if (cfg.url && cfg.anonKey) return true;
-        if (isNonProductionEnvironment()) return false;
-        // If config file is missing but machine has a verified license, auto-bootstrap
-        try {
-            const lic = isLicensed();
-            if (lic.valid) {
-                return bootstrapPublicClientConfig();
-            }
-        } catch {}
-        return false;
+        return Boolean(cfg.nasJwtToken || cfg.nasUrl || cfg.nasTunnelUrl || cfg.nasLocalUrl);
     } catch {
         return false;
     }
 }
 
+function resolveSecretFieldForDisk(options: {
+    fieldName: string;
+    incomingValue: string | undefined;
+    existingRawValue: unknown;
+    decryptedFallback: string | undefined;
+    mode: 'privileged' | 'standard';
+    rejectPreWrappedError: string;
+    validatePlaintext?: (plain: string) => void;
+    verifyRoundTrip?: boolean;
+}): string | undefined {
+    const {
+        fieldName,
+        incomingValue,
+        existingRawValue,
+        decryptedFallback,
+        mode,
+        rejectPreWrappedError,
+        validatePlaintext,
+        verifyRoundTrip,
+    } = options;
+
+    const encryptFn = mode === 'privileged' ? encryptPrivilegedSecret : encryptStandardSecret;
+    const decryptFn = mode === 'privileged' ? decryptPrivilegedSecret : decryptStandardSecret;
+
+    if (incomingValue === undefined) {
+        if (typeof existingRawValue === 'string' && existingRawValue.length > 0 && existingRawValue.startsWith('enc:v1:')) {
+            return existingRawValue;
+        }
+        if (decryptedFallback && decryptedFallback.trim()) {
+            const plainFallback = decryptedFallback.trim();
+            if (!plainFallback.startsWith('enc:v1:')) {
+                return encryptFn(plainFallback);
+            }
+            return plainFallback;
+        }
+        return typeof existingRawValue === 'string' ? existingRawValue : undefined;
+    }
+
+    const trimmed = incomingValue.trim();
+    if (!trimmed) {
+        return '';
+    }
+    if (trimmed.startsWith('enc:v1:')) {
+        throw new Error(rejectPreWrappedError);
+    }
+    if (validatePlaintext) {
+        validatePlaintext(trimmed);
+    }
+    const encrypted = encryptFn(trimmed);
+    if (verifyRoundTrip && decryptFn(encrypted) !== trimmed) {
+        throw new Error(`OS safeStorage round-trip decryption verification failed for ${fieldName}.`);
+    }
+    return encrypted;
+}
+
 export function saveSupabaseConfig(config: Partial<SupabaseConfig>): void {
-    // Merge with any existing config so partial saves don't wipe other keys
+    const resolution = resolveConfigReadSource();
+    const canonicalPath = resolution.canonicalPath;
+    let existingRaw: Record<string, any> = {};
+    const existingRawSource = fs.existsSync(canonicalPath)
+        ? canonicalPath
+        : (!resolution.conflict && resolution.readPath && fs.existsSync(resolution.readPath) ? resolution.readPath : null);
+    try {
+        if (existingRawSource) {
+            existingRaw = JSON.parse(fs.readFileSync(existingRawSource, 'utf-8')) || {};
+        }
+    } catch {}
+
+    // Merge with existing decrypted config so partial saves never wipe other keys
     const existing = loadConfig();
     const merged = { ...existing, ...config };
     assertNonProductionEndpoints({
@@ -407,44 +896,82 @@ export function saveSupabaseConfig(config: Partial<SupabaseConfig>): void {
         nasTunnelStorageUrl: merged.nasTunnelStorageUrl,
     });
 
-    // Prepare disk payload with encrypted privileged credentials
+    if (config.serviceRoleKey !== undefined && String(config.serviceRoleKey).trim().length > 0) {
+        throw new Error('Supabase service_role keys are prohibited in desktop configuration.');
+    }
+
+    // Prepare disk payload writing strictly to canonicalPath and preserving untouched encrypted secrets byte-for-byte
     const diskPayload: Record<string, any> = { ...merged };
+    delete diskPayload.serviceRoleKey;
 
-    // Encrypt serviceRoleKey (Privileged — fails closed if safeStorage unavailable)
-    if (merged.serviceRoleKey && merged.serviceRoleKey.trim()) {
-        if (!merged.serviceRoleKey.startsWith('enc:v1:')) {
-            diskPayload.serviceRoleKey = encryptPrivilegedSecret(merged.serviceRoleKey);
-        }
-    }
+    const nextCfSecret = resolveSecretFieldForDisk({
+        fieldName: 'cfAccessClientSecret',
+        incomingValue: config.cfAccessClientSecret,
+        existingRawValue: existingRaw.cfAccessClientSecret,
+        decryptedFallback: existing.cfAccessClientSecret,
+        mode: 'privileged',
+        rejectPreWrappedError: 'cfAccessClientSecret must be provided as plaintext for OS safeStorage encryption.',
+    });
+    if (nextCfSecret !== undefined) diskPayload.cfAccessClientSecret = nextCfSecret;
 
-    // Encrypt cfAccessClientSecret (Privileged — fails closed if safeStorage unavailable)
-    if (merged.cfAccessClientSecret && merged.cfAccessClientSecret.trim()) {
-        if (!merged.cfAccessClientSecret.startsWith('enc:v1:')) {
-            diskPayload.cfAccessClientSecret = encryptPrivilegedSecret(merged.cfAccessClientSecret);
-        }
-    }
+    const nextNasJwt = resolveSecretFieldForDisk({
+        fieldName: 'nasJwtToken',
+        incomingValue: config.nasJwtToken,
+        existingRawValue: existingRaw.nasJwtToken,
+        decryptedFallback: existing.nasJwtToken,
+        mode: 'privileged',
+        rejectPreWrappedError: 'Refusing pre-wrapped enc:v1 token payload; provide raw JWT for native safeStorage encryption.',
+        validatePlaintext: (plainJwt) => {
+            const diag = validateNasJwtClaims(plainJwt);
+            if (diag.status !== 'valid') {
+                throw new Error(`Invalid NAS JWT: ${diag.detail}`);
+            }
+        },
+        verifyRoundTrip: true,
+    });
+    if (nextNasJwt !== undefined) diskPayload.nasJwtToken = nextNasJwt;
 
-    // Encrypt NAS bearer token using OS-backed secure storage; never persist it as plaintext.
-    if (merged.nasJwtToken && merged.nasJwtToken.trim()) {
-        if (!merged.nasJwtToken.startsWith('enc:v1:')) {
-            diskPayload.nasJwtToken = encryptPrivilegedSecret(merged.nasJwtToken);
-        }
-    }
+    const nextCfClientId = resolveSecretFieldForDisk({
+        fieldName: 'cfAccessClientId',
+        incomingValue: config.cfAccessClientId,
+        existingRawValue: existingRaw.cfAccessClientId,
+        decryptedFallback: existing.cfAccessClientId,
+        mode: 'standard',
+        rejectPreWrappedError: 'cfAccessClientId must be provided as plaintext for OS safeStorage encryption.',
+    });
+    if (nextCfClientId !== undefined) diskPayload.cfAccessClientId = nextCfClientId;
 
-    // Encrypt cfAccessClientId (Standard)
-    if (merged.cfAccessClientId && merged.cfAccessClientId.trim()) {
-        if (!merged.cfAccessClientId.startsWith('enc:v1:')) {
-            diskPayload.cfAccessClientId = encryptStandardSecret(merged.cfAccessClientId);
-        }
-    }
+    const nextGeminiKey = resolveSecretFieldForDisk({
+        fieldName: 'geminiKey',
+        incomingValue: config.geminiKey,
+        existingRawValue: existingRaw.geminiKey,
+        decryptedFallback: existing.geminiKey,
+        mode: 'standard',
+        rejectPreWrappedError: 'geminiKey must be provided as plaintext for encryption.',
+    });
+    if (nextGeminiKey !== undefined) diskPayload.geminiKey = nextGeminiKey;
 
-    const configPath = getConfigPath();
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.writeFileSync(configPath, JSON.stringify(diskPayload, null, 2), { encoding: 'utf-8', mode: 0o600 });
-    try { fs.chmodSync(configPath, 0o600); } catch {}
-    console.log('[SUPABASE] Config saved securely to', configPath);
+    const nextFieldEncryptionKey = resolveSecretFieldForDisk({
+        fieldName: 'fieldEncryptionKey',
+        incomingValue: config.fieldEncryptionKey,
+        existingRawValue: existingRaw.fieldEncryptionKey,
+        decryptedFallback: existing.fieldEncryptionKey,
+        mode: !isNonProductionEnvironment() || isSafeStorageAvailable() ? 'privileged' : 'standard',
+        rejectPreWrappedError: 'fieldEncryptionKey must be provided as plaintext for secure storage encryption.',
+        verifyRoundTrip: true,
+    });
+    if (nextFieldEncryptionKey !== undefined) diskPayload.fieldEncryptionKey = nextFieldEncryptionKey;
+
+    fs.mkdirSync(path.dirname(canonicalPath), { recursive: true });
+    fs.writeFileSync(canonicalPath, JSON.stringify(diskPayload, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    try { fs.chmodSync(canonicalPath, 0o600); } catch {}
+    lastStorageAuthDiagnosticKey = null;
+    lastJwtLoadWarnKey = null;
+    nasJwtDecryptWarningLogged = false;
+    console.log('[SUPABASE] Config saved securely to', canonicalPath);
     
-    // Automatically refresh in-memory clients
+    // Automatically refresh in-memory clients and shared field encryption keys
+    refreshEncryptionKeyIfInitialized();
     reinitSupabaseClients();
 }
 
@@ -459,53 +986,9 @@ export function saveSupabaseConfig(config: Partial<SupabaseConfig>): void {
  * - Preserves any existing valid configuration.
  */
 export function bootstrapPublicClientConfig(): boolean {
-    try {
-        const configPath = getConfigPath();
-        const url = NON_PRODUCTION ? EMPTY_DEFAULTS.url : PUBLIC_SUPABASE_URL;
-        const anonKey = NON_PRODUCTION ? EMPTY_DEFAULTS.anonKey : PUBLIC_SUPABASE_ANON_KEY;
-
-        if (NON_PRODUCTION && (!url || !anonKey || !isAllowedNonProductionEndpoint(url))) {
-            console.warn(`[CONFIG] ${getRuntimeEnvironment()} setup requires an explicitly configured local/staging Supabase URL and anon key.`);
-            return false;
-        }
-
-        if (!url || !anonKey || (!NON_PRODUCTION && (!url.startsWith('https://') || !anonKey.startsWith('eyJ')))) {
-            console.error('[CONFIG] Public Supabase client configuration is invalid or missing.');
-            return false;
-        }
-
-        // If a valid config already exists on disk, do not overwrite it unnecessarily
-        if (fs.existsSync(configPath)) {
-            try {
-                const existing = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-                if (existing.url && existing.anonKey) {
-                    console.log('[CONFIG] Existing valid Supabase configuration preserved.');
-                    reinitSupabaseClients();
-                    return true;
-                }
-            } catch {
-                // If existing file is invalid JSON, repair below
-            }
-        }
-
-        // Initialize supabase-config.json with non-secret public client configuration
-        const newConfig: SupabaseConfig = {
-            ...EMPTY_DEFAULTS,
-            url,
-            anonKey,
-        };
-
-        fs.mkdirSync(path.dirname(configPath), { recursive: true });
-        fs.writeFileSync(configPath, JSON.stringify(newConfig, null, 2), { encoding: 'utf-8', mode: 0o600 });
-        try { fs.chmodSync(configPath, 0o600); } catch {}
-        console.log('[CONFIG] Public Supabase client configuration bootstrapped to', configPath);
-
-        reinitSupabaseClients();
-        return true;
-    } catch (e: any) {
-        console.error('[CONFIG] Failed to bootstrap public client configuration:', e.message);
-        return false;
-    }
+    // Supabase Cloud public client bootstrap is decommissioned.
+    // Workstations must never auto-provision remote Supabase credentials.
+    return false;
 }
 
 /**
@@ -520,35 +1003,7 @@ export function bootstrapPublicClientConfig(): boolean {
  */
 export function decryptEmbeddedCredentials(): boolean {
     if (isNonProductionEnvironment()) return false;
-    // 1. Try public configuration bootstrap first (no secret required)
-    if (PUBLIC_SUPABASE_URL && PUBLIC_SUPABASE_ANON_KEY) {
-        return bootstrapPublicClientConfig();
-    }
-
-    // 2. Legacy fallback: derive key if LE_GENERATION_SECRET is present
-    try {
-        const key = deriveCredentialKey();
-        if (!key) {
-            console.warn('[CREDENTIALS] Decryption secret not configured in environment.');
-            return false;
-        }
-        const url     = decryptBlob(ENCRYPTED_URL, key);
-        const anonKey = decryptBlob(ENCRYPTED_ANON_KEY, key);
-
-        // Sanity check: decrypted values must look like real credentials
-        if (!url.startsWith('https://') || !anonKey.startsWith('eyJ')) {
-            console.error('[CREDENTIALS] Decryption produced invalid output. Blob may be corrupted or key is invalid.');
-            return false;
-        }
-
-        // Save to userData config — this is what supabase.ts reads on next launch
-        saveSupabaseConfig({ url, anonKey });
-        console.log('[CREDENTIALS] Supabase credentials auto-configured from embedded encrypted store.');
-        return true;
-    } catch (e: any) {
-        console.error('[CREDENTIALS] Failed to decrypt embedded credentials:', e.message);
-        return false;
-    }
+    return bootstrapPublicClientConfig();
 }
 
 
@@ -594,19 +1049,30 @@ export function inspectJwtIssuerSafely(authHeader: string | null | undefined): {
  * strictly with Supabase Cloud GoTrue, never NAS PostgREST.
  */
 export function getAuthClient(): SupabaseClient {
-    if (!supabaseClient) {
-        throw new Error('[AUTH] Supabase Auth client is not initialized.');
-    }
-    return supabaseClient;
+    throw new Error('[AUTH] Supabase Auth is decommissioned; authenticate via TrueNAS PostgREST erp_authenticate_operator.');
 }
 
 // Proxy wrapper for the default export/standard client so external modules
-// always reference the authoritative active client determined by failoverEngine.
+// always reference the authoritative active NAS client determined by failoverEngine.
 export const supabase = new Proxy({} as SupabaseClient, {
-    get(target, prop, receiver) {
+    get(_target, prop) {
         if (prop === 'auth') {
-            if (supabaseClient) return supabaseClient.auth;
-            throw new Error('[AUTH] Supabase Auth client is not initialized.');
+            return {
+                getSession: async () => ({ data: { session: null }, error: new Error('Supabase Auth is decommissioned.') }),
+                signInWithPassword: async () => ({ data: { user: null, session: null }, error: new Error('Supabase Auth is decommissioned.') }),
+                signOut: async () => ({ error: null }),
+            };
+        }
+        if (prop === 'channel') {
+            return () => ({
+                on() { return this; },
+                subscribe() { return this; },
+                send: async () => 'error',
+                unsubscribe: async () => 'ok',
+            });
+        }
+        if (prop === 'removeChannel') {
+            return async () => 'ok';
         }
         if (prop === 'from') {
             return (table: string, ...args: any[]) => {
@@ -629,12 +1095,17 @@ export function getDbClients() {
     activeNasUrl = status.activeNasUrl;
     return {
         nas: nasClient,
-        supabase: supabaseClient,
+        supabase: null,
         active: failoverEngine.getActiveClient()
     };
 }
 
-export function getCfAccessHeaders(): Record<string, string> {
+export { isApprovedCloudflareTunnelUrl, isApprovedCloudflareDbTunnelUrl };
+
+export function getCfAccessHeaders(targetUrl?: string, kind: 'storage' | 'db' | 'any' = 'storage'): Record<string, string> {
+    if (targetUrl !== undefined && !isApprovedCloudflareTunnelUrl(targetUrl, kind)) {
+        return {};
+    }
     try {
         const config = loadConfig();
         const headers: Record<string, string> = {};
@@ -648,12 +1119,50 @@ export function getCfAccessHeaders(): Record<string, string> {
     }
 }
 
+export function getApprovedCfAccessHeaders(
+    targetUrl: string,
+    kind: 'storage' | 'db' | 'any' = 'storage'
+): Record<string, string> {
+    return getCfAccessHeaders(targetUrl, kind);
+}
+
+function emitStorageAuthDiagnosticOnce(diag: NasJwtDiagnostics): void {
+    const key = `${diag.status}|${diag.expiresAtIso || ''}|${diag.detail}`;
+    if (lastStorageAuthDiagnosticKey === key) {
+        return;
+    }
+    lastStorageAuthDiagnosticKey = key;
+    if (diag.status === 'valid') {
+        console.info(
+            `[NAS:STORAGE:AUTH] Storage authentication ready (status: valid, role: nas_authenticated${diag.expiresAtIso ? `, expires: ${diag.expiresAtIso}` : ''}).`
+        );
+    } else {
+        console.warn(`[NAS:STORAGE:AUTH] Refusing NAS storage Authorization header (status: ${diag.status}): ${diag.detail}`);
+    }
+}
+
 /** Returns the server-side NAS storage bearer header without exposing it to renderer code. */
 export function getNasStorageAuthHeaders(): Record<string, string> {
     try {
-        const token = loadConfig().nasJwtToken;
-        return token ? { Authorization: `Bearer ${token}` } : {};
+        const cfg = loadConfig();
+        const diag = cfg.nasJwtToken ? validateNasJwtClaims(cfg.nasJwtToken) : getNasJwtDiagnostics();
+        lastStorageAuthDiagnostics = { ...diag };
+        lastNasJwtDiagnostics = { ...diag };
+        emitStorageAuthDiagnosticOnce(diag);
+        if (diag.status === 'valid' && cfg.nasJwtToken) {
+            return { Authorization: `Bearer ${cfg.nasJwtToken}` };
+        }
+        return {};
     } catch {
+        const errDiag: NasJwtDiagnostics = {
+            status: 'decrypt_failed',
+            role: null,
+            expiresAtIso: null,
+            detail: 'Unable to load or decrypt NAS storage authentication credential.'
+        };
+        lastStorageAuthDiagnostics = errDiag;
+        lastNasJwtDiagnostics = errDiag;
+        emitStorageAuthDiagnosticOnce(errDiag);
         return {};
     }
 }
@@ -684,13 +1193,7 @@ export function getNasStorageUrl(): string | null {
 function recreateNasClient(url: string) {
     try {
         const config = loadConfig();
-        const isTunnel = url.startsWith('https://');
-
-        const cfHeaders: Record<string, string> = {};
-        if (isTunnel && config.cfAccessClientId && config.cfAccessClientSecret) {
-            cfHeaders['CF-Access-Client-Id']     = config.cfAccessClientId;
-            cfHeaders['CF-Access-Client-Secret'] = config.cfAccessClientSecret;
-        }
+        const cfHeaders = isApprovedCloudflareDbTunnelUrl(url) ? getApprovedCfAccessHeaders(url, 'db') : {};
 
         const nasFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
             let reqUrl = typeof input === 'string' ? input : input.toString();
@@ -702,24 +1205,14 @@ function recreateNasClient(url: string) {
                 relativePath = reqUrl;
             }
 
-            // ARCHITECTURAL HARD SEPARATION:
-            // nasFetch is exclusively a DATABASE transport for NAS PostgREST.
-            // Under no circumstances may Auth traffic (/auth/v1/*) be routed to NAS PostgREST or
-            // recorded as a database failure in DatabaseFailoverEngine.
-            // If an auth request ever reaches nasFetch, bypass NAS completely and forward directly
-            // to the authoritative Supabase Cloud Auth service endpoint without modifying headers or recording NAS failure.
+            // nasFetch is exclusively a DATABASE transport for TrueNAS PostgREST.
+            // Reject any legacy Supabase Auth (/auth/v1/*) request without contacting the cloud.
             if (relativePath.includes('/auth/v1/')) {
-                const authTargetBase = config.url || EMPTY_DEFAULTS.url;
-                const cleanAuthPath = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
-                const targetAuthUrl = new URL(cleanAuthPath, authTargetBase).toString();
-
-                const authHeader = (init?.headers instanceof Headers)
-                    ? init.headers.get('Authorization')
-                    : (init?.headers as any)?.Authorization || (init?.headers as any)?.authorization;
-                const jwtInfo = inspectJwtIssuerSafely(authHeader);
-
-                console.warn(`[NAS:FETCH:AUTH_ISOLATION] Intercepted Auth service request to '${relativePath}'. Routing cleanly to Supabase Auth endpoint (${authTargetBase}). TokenPresent: ${jwtInfo.present}, Issuer: ${jwtInfo.issuer}`);
-                return fetch(targetAuthUrl, init);
+                console.warn(`[NAS:FETCH:AUTH_BLOCKED] Rejected legacy /auth/v1/ call to '${relativePath}' because Supabase Auth is decommissioned.`);
+                return new Response(
+                    JSON.stringify({ code: 'SUPABASE_AUTH_DECOMMISSIONED', message: 'Supabase Auth is decommissioned; authenticate via TrueNAS PostgREST RPC erp_authenticate_operator.' }),
+                    { status: 410, statusText: 'Gone', headers: { 'Content-Type': 'application/json' } }
+                );
             }
 
             // PostgREST URL path normalization for NAS database queries
@@ -738,11 +1231,22 @@ function recreateNasClient(url: string) {
                 headers.set('Content-Type', 'application/json');
             }
 
-            // The public anon key identifies this PostgREST project; NAS JWT authorizes the database role.
-            // Never use a Supabase service-role key as the NAS bearer token.
+            // FAIL CLOSED: Never substitute anonymous nasDbKey when NAS JWT is missing, undecryptable, invalid-role, or expired.
+            // Return an immediate local 401 JSON Response so postgrest-js returns { error } in 0ms without retrying or hitting the network.
             const nasDbKey = config.nasAnonKey || config.anonKey || (NON_PRODUCTION ? clientPlaceholderKey : PUBLIC_SUPABASE_ANON_KEY);
             headers.set('apikey', nasDbKey);
-            headers.set('Authorization', `Bearer ${config.nasJwtToken || nasDbKey}`);
+            const liveDiag = config.nasJwtToken ? validateNasJwtClaims(config.nasJwtToken) : getNasJwtDiagnostics();
+            if (!config.nasJwtToken || liveDiag.status !== 'valid') {
+                lastNasJwtDiagnostics = liveDiag;
+                const authMsg = `Database authorization rejected: NAS database credential ${liveDiag.status} (${liveDiag.detail})`;
+                const authErr = new Error(authMsg);
+                failoverEngine.recordNasAuthorizationFailure(authErr);
+                return new Response(
+                    JSON.stringify({ code: 'PGRST301', message: authMsg, details: null, hint: 'Configure a valid nas_authenticated JWT in Settings > Database & API.' }),
+                    { status: 401, statusText: 'Unauthorized', headers: { 'Content-Type': 'application/json' } }
+                );
+            }
+            headers.set('Authorization', `Bearer ${config.nasJwtToken}`);
 
             // Bounded 6000ms timeout for NAS requests to accommodate Tailscale WAN latency
             const controller = new AbortController();
@@ -773,11 +1277,21 @@ function recreateNasClient(url: string) {
                     return resp;
                 }
 
+                const isOperatorCredentialRpc =
+                    relativePath.includes('/rpc/erp_authenticate_operator') ||
+                    relativePath.includes('/rpc/erp_verify_admin_password');
+                if (isAuthBlocked && !isHtmlBlock) {
+                    if (!isOperatorCredentialRpc) {
+                        failoverEngine.recordNasAuthorizationFailure(
+                            new Error(`Database authorization rejected: ${resp.status} ${resp.statusText} (PostgREST authentication error)`)
+                        );
+                    }
+                    return resp;
+                }
+
                 let classifiedError: string;
                 if (isHtmlBlock && isAuthBlocked) {
                     classifiedError = `Database proxy/access blocked: ${resp.status} ${resp.statusText} (HTML response from proxy/gateway)`;
-                } else if (isAuthBlocked) {
-                    classifiedError = `Database authorization rejected: ${resp.status} ${resp.statusText} (PostgREST authentication error)`;
                 } else if (isServerError) {
                     classifiedError = `Database server error: ${resp.status} ${resp.statusText}`;
                 } else if (isHtmlBlock) {
@@ -796,8 +1310,13 @@ function recreateNasClient(url: string) {
                     : isConnRefused
                     ? 'Database connection refused'
                     : (err?.message || 'Database connection failed');
-                
-                failoverEngine.recordNasFailure(new Error(errMsg));
+
+                const classifiedErr = new Error(errMsg);
+                if (DatabaseFailoverEngine.isAuthorizationError(classifiedErr)) {
+                    failoverEngine.recordNasAuthorizationFailure(classifiedErr);
+                } else {
+                    failoverEngine.recordNasFailure(classifiedErr);
+                }
 
                 // ARCHITECTURAL MANDATE:
                 // Low-level transport MUST NOT blindly replay mutation requests (POST, PUT, PATCH, DELETE).
@@ -807,9 +1326,22 @@ function recreateNasClient(url: string) {
                     throw new Error(`[NAS:FETCH] Mutation operation (${method}) failed or timed out on NAS: ${errMsg}. Low-level replay rejected to protect database integrity.`);
                 }
 
-                // Do not forward reads here. The caller must use DatabaseFailoverEngine so
-                // the response source is recorded correctly and health state stays truthful.
-                throw err;
+                // Return an immediate HTTP 502/504 JSON response for failed reads instead of throwing
+                // raw transport errors into @supabase/postgrest-js's 1s+2s+4s retry loop (7s UI stall).
+                // HTTP 502/504 are outside postgrest-js's retryable statuses (503/520) while returning { error }.
+                return new Response(
+                    JSON.stringify({
+                        code: isTimeout ? 'NAS_TIMEOUT' : isConnRefused ? 'ECONNREFUSED' : 'NAS_UNAVAILABLE',
+                        message: errMsg,
+                        details: err?.message || null,
+                        hint: 'nasFetch:recorded',
+                    }),
+                    {
+                        status: isTimeout ? 504 : 502,
+                        statusText: isTimeout ? 'Gateway Timeout' : 'Bad Gateway',
+                        headers: { 'Content-Type': 'application/json' },
+                    }
+                );
             }
         };
 
@@ -820,7 +1352,10 @@ function recreateNasClient(url: string) {
                 autoRefreshToken: false,
                 detectSessionInUrl: false
             },
-            accessToken: async () => config.nasJwtToken || nasKey,
+            accessToken: async () => {
+                const diag = config.nasJwtToken ? validateNasJwtClaims(config.nasJwtToken) : getNasJwtDiagnostics();
+                return config.nasJwtToken && diag.status === 'valid' ? config.nasJwtToken : '';
+            },
             global: {
                 fetch: nasFetch,
                 headers: {
@@ -830,12 +1365,12 @@ function recreateNasClient(url: string) {
             }
         });
 
-        // Register updated client with failover engine
+        // Register updated client with failover engine (TrueNAS primary only; Supabase Cloud decommissioned)
         failoverEngine.registerClients({
             nas: nasClient,
-            supabase: supabaseClient,
-            supabaseAdmin: supabaseAdmin,
-            makeGateway: (NON_PRODUCTION && supabaseAdmin ? supabaseAdmin : makeCloudGateway) as unknown as SupabaseClient | null
+            supabase: null,
+            supabaseAdmin: null,
+            makeGateway: null
         });
 
         setImmediate(async () => {
@@ -843,9 +1378,9 @@ function recreateNasClient(url: string) {
                 const { DurableOutboxService } = await import('./services/outbox/DurableOutboxService');
                 const { DurableUploadService } = await import('./services/media/DurableUploadService');
                 const { ConsolidatedHealthEngine } = await import('./services/health/ConsolidatedHealthEngine');
-                DurableOutboxService.getInstance().registerClients({ nas: nasClient, supabase: supabaseClient });
-                DurableUploadService.getInstance().registerClients({ nas: nasClient, supabase: supabaseClient });
-                ConsolidatedHealthEngine.getInstance().registerClients({ nas: nasClient, supabase: supabaseClient });
+                DurableOutboxService.getInstance().registerClients({ nas: nasClient, supabase: null });
+                DurableUploadService.getInstance().registerClients({ nas: nasClient, supabase: null });
+                ConsolidatedHealthEngine.getInstance().registerClients({ nas: nasClient, supabase: null });
             } catch {}
         });
     } catch (e: any) {
@@ -856,45 +1391,15 @@ function recreateNasClient(url: string) {
 export function reinitSupabaseClients(): void {
     try {
         const config = loadConfig();
-        
+
         // Stop any existing monitoring timer
         failoverEngine.stopBackgroundMonitoring();
-        
-        // Initialize Supabase Client
-        supabaseClient = createClient(config.url || EMPTY_DEFAULTS.url || 'http://127.0.0.1:54321', config.anonKey || (NON_PRODUCTION ? clientPlaceholderKey : PUBLIC_SUPABASE_ANON_KEY || 'placeholder'), {
-            auth: {
-                persistSession: false,
-                autoRefreshToken: true,
-            },
-            global: {
-                headers: {
-                    'x-app-name': 'LE-SOFT',
-                },
-            },
-        });
-        authClient = supabaseClient;
-        
-        supabaseAdmin = config.serviceRoleKey ? createClient(config.url, config.serviceRoleKey, {
-            auth: {
-                autoRefreshToken: false,
-                persistSession: false
-            }
-        }) : null;
 
-        makeCloudGateway = new MakeCloudGatewayClient(
-            config.url || EMPTY_DEFAULTS.url || 'http://127.0.0.1:54321',
-            config.anonKey || (NON_PRODUCTION ? clientPlaceholderKey : PUBLIC_SUPABASE_ANON_KEY || 'placeholder'),
-            async () => {
-                try {
-                    const client = supabaseClient;
-                    if (!client) return null;
-                    const { data } = await client.auth.getSession();
-                    return data.session?.access_token || null;
-                } catch {
-                    return null;
-                }
-            }
-        );
+        // Supabase Cloud runtime clients are decommissioned.
+        supabaseClient = null;
+        authClient = null;
+        supabaseAdmin = null;
+        makeCloudGateway = null;
 
         // Candidate NAS endpoint priority
         // Prioritize last working URL (if not an unauthenticated tunnel), then direct Tailscale IP (port 3001), then LAN
@@ -920,37 +1425,43 @@ export function reinitSupabaseClients(): void {
 
         failoverEngine.registerClients({
             nas: nasClient,
-            supabase: supabaseClient,
-            supabaseAdmin: supabaseAdmin,
-            makeGateway: (NON_PRODUCTION && supabaseAdmin ? supabaseAdmin : makeCloudGateway) as unknown as SupabaseClient | null,
+            supabase: null,
+            supabaseAdmin: null,
+            makeGateway: null,
             onRecreateNasClient: recreateNasClient
         });
 
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
             TelemetryEngine.getInstance().registerClients({
-                supabase: supabaseClient,
-                supabaseAdmin: supabaseAdmin
+                supabase: nasClient,
+                supabaseAdmin: nasClient
             });
         } catch {}
 
         const getCandidates = () => {
             const hasCfAccess = Boolean(config.cfAccessClientId && config.cfAccessClientSecret);
+            const rawTunnel = config.nasTunnelUrl || 'https://db.lenas.me';
+            const approvedTunnelUrl = !NON_PRODUCTION && hasCfAccess && isApprovedCloudflareDbTunnelUrl(rawTunnel)
+                ? rawTunnel
+                : undefined;
             return {
                 localUrl: config.nasLocalUrl || (NON_PRODUCTION ? localNasUrl : 'http://192.168.1.14:3001'),
                 publicUrl: config.nasUrl || (NON_PRODUCTION ? localNasUrl : 'http://100.88.85.6:3001'),
-                tunnelUrl: !NON_PRODUCTION && hasCfAccess ? (config.nasTunnelUrl || 'https://db.lenas.me') : undefined,
-                cfHeaders: getCfAccessHeaders()
+                tunnelUrl: approvedTunnelUrl,
+                cfHeaders: approvedTunnelUrl ? getApprovedCfAccessHeaders(approvedTunnelUrl, 'db') : {}
             };
         };
 
         // Bounded startup check (resolves in ~300ms against Tailscale)
-        dbReadyPromise = failoverEngine.checkNasConnectivity(getCandidates()).then(online => {
+        const activeCandidates = getCandidates();
+        const configuredUrls = new Set([activeCandidates.localUrl, activeCandidates.publicUrl, activeCandidates.tunnelUrl].filter(Boolean));
+        dbReadyPromise = failoverEngine.checkNasConnectivity(activeCandidates).then(online => {
             const status = failoverEngine.getStatus();
             isNasOnline = status.isNasReachable;
             connectionState = status.connectionTier;
             activeNasUrl = status.activeNasUrl;
-            if (activeNasUrl && activeNasUrl !== defaultNasCandidate) {
+            if (activeNasUrl && configuredUrls.has(activeNasUrl) && activeNasUrl !== defaultNasCandidate) {
                 recreateNasClient(activeNasUrl);
             }
             return online;
@@ -964,31 +1475,24 @@ export function reinitSupabaseClients(): void {
             try {
                 const { DurableOutboxService } = await import('./services/outbox/DurableOutboxService');
                 const { DurableUploadService } = await import('./services/media/DurableUploadService');
-                const { SupabaseQuotaManager } = await import('./services/quota/SupabaseQuotaManager');
                 const { ConsolidatedHealthEngine } = await import('./services/health/ConsolidatedHealthEngine');
 
-                DurableOutboxService.getInstance().registerClients({ nas: nasClient, supabase: supabaseClient });
-                DurableUploadService.getInstance().registerClients({ nas: nasClient, supabase: supabaseClient });
-                SupabaseQuotaManager.getInstance().registerClients({ supabase: supabaseAdmin || supabaseClient, reconciliation: supabaseAdmin });
-                ConsolidatedHealthEngine.getInstance().registerClients({ nas: nasClient, supabase: supabaseClient });
+                DurableOutboxService.getInstance().registerClients({ nas: nasClient, supabase: null });
+                DurableUploadService.getInstance().registerClients({ nas: nasClient, supabase: null });
+                ConsolidatedHealthEngine.getInstance().registerClients({ nas: nasClient, supabase: null });
 
                 // Start background workers (only in non-test runtime)
                 if (process.env.NODE_ENV !== 'test') {
                     DurableOutboxService.getInstance().startWorker(1000);
                     DurableUploadService.getInstance().startWorker(3000);
                     ConsolidatedHealthEngine.getInstance().startMonitoring(10000);
-                    SupabaseQuotaManager.getInstance().startBackgroundAudit(60000);
                 }
             } catch (err: any) {
-                console.warn('[SUPABASE] Resilience engine deferred registration warning:', err.message);
+                console.warn('[NAS] Resilience engine deferred registration warning:', err.message);
             }
         });
 
-        if (config.url && config.anonKey) {
-            console.log('[SUPABASE] Clients successfully re-initialized with FailoverEngine →', config.url);
-        } else {
-            console.warn('[SUPABASE] Clients re-initialized with placeholders (redirecting to setup).');
-        }
+        console.log('[NAS] TrueNAS PostgREST client initialized via FailoverEngine.');
     } catch (e: any) {
         console.error('[SUPABASE] Failed to initialize clients:', e.message);
     }

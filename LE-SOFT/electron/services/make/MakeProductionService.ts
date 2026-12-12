@@ -264,7 +264,7 @@ export class MakeProductionService {
                     operation: 'insert',
                     payload: deferredUpdateRow,
                     dependencyOpId: pendingParent.id,
-                    target: 'supabase'
+                    target: 'both'
                 });
 
                 outbox.enqueueSingle({
@@ -273,7 +273,7 @@ export class MakeProductionService {
                     payload: deferredOrderUpdates,
                     filter: [{ column: 'id', value: orderId }],
                     dependencyOpId: childUpdateOpId,
-                    target: 'supabase'
+                    target: 'both'
                 });
 
                 console.warn(`[MakeProductionService] Parent order ${orderId} is pending in durable outbox. Deferred stage update "${targetStage}" with dependency op ${pendingParent.id}.`);

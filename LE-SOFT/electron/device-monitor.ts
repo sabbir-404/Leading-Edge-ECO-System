@@ -4,7 +4,8 @@ import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import { createHash } from 'crypto';
-import { supabaseClient } from './supabase';
+import { nasClient } from './supabase';
+import { SessionManager } from './session-manager';
 
 // ─── Machine ID (stable hardware fingerprint) ─────────────────────────────────
 function getMachineId(): string {
@@ -12,7 +13,6 @@ function getMachineId(): string {
     if (fs.existsSync(idFile)) {
         return fs.readFileSync(idFile, 'utf-8').trim();
     }
-    // Generate a stable ID from hostname + platform + username
     const raw = `${os.hostname()}-${os.platform()}-${os.userInfo().username}`;
     const id = createHash('sha256').update(raw).digest('hex').substring(0, 32);
     fs.mkdirSync(path.dirname(idFile), { recursive: true });
@@ -23,10 +23,9 @@ function getMachineId(): string {
 export const DEVICE_ID = getMachineId();
 export const DEVICE_NAME = os.hostname();
 
-async function hasAuthenticatedSupabaseSession(): Promise<boolean> {
+function hasActiveOperatorSession(): boolean {
     try {
-        const { data, error } = await supabaseClient?.auth.getSession() || { data: null, error: new Error('Supabase client unavailable') };
-        return !error && !!data.session?.access_token;
+        return !!SessionManager.getSession() && !!nasClient;
     } catch {
         return false;
     }
@@ -46,9 +45,9 @@ function getLocalIP(): string {
     return '127.0.0.1';
 }
 
-// ─── Register/update device session in Supabase ───────────────────────────────
+// ─── Register/update device session in TrueNAS PostgREST ──────────────────────
 export async function registerDevice(username?: string): Promise<void> {
-    if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return;
+    if (!nasClient || !hasActiveOperatorSession()) return;
     const { version } = JSON.parse(
         fs.readFileSync(path.join(app.getAppPath(), 'package.json'), 'utf-8')
     );
@@ -63,7 +62,7 @@ export async function registerDevice(username?: string): Promise<void> {
         ...(username ? { username } : {}),
     };
 
-    const { error } = await supabaseClient
+    const { error } = await nasClient
         .from('device_sessions')
         .upsert(payload, { onConflict: 'device_id' });
 
@@ -76,8 +75,8 @@ export async function registerDevice(username?: string): Promise<void> {
 
 // ─── Set/unset this device as backup node ────────────────────────────────────
 export async function setBackupNode(isBackup: boolean): Promise<void> {
-    if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return;
-    const { error } = await supabaseClient
+    if (!nasClient || !hasActiveOperatorSession()) return;
+    const { error } = await nasClient
         .from('device_sessions')
         .update({ is_backup_node: isBackup })
         .eq('device_id', DEVICE_ID);
@@ -88,8 +87,8 @@ export async function setBackupNode(isBackup: boolean): Promise<void> {
 
 // ─── Get all connected devices ───────────────────────────────────────────────
 export async function getConnectedDevices(): Promise<any[]> {
-    if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return [];
-    const { data, error } = await supabaseClient
+    if (!nasClient || !hasActiveOperatorSession()) return [];
+    const { data, error } = await nasClient
         .from('device_sessions')
         .select('*')
         .order('last_seen', { ascending: false });
@@ -101,35 +100,73 @@ export async function getConnectedDevices(): Promise<any[]> {
     return data || [];
 }
 
+let heartbeatTimer: NodeJS.Timeout | null = null;
+let broadcastTimer: NodeJS.Timeout | null = null;
+let lastBroadcastId = 0;
+
 // ─── Heartbeat — keep session alive ──────────────────────────────────────────
 export function startHeartbeat(intervalMs = 60_000): NodeJS.Timeout {
-    return setInterval(async () => {
-        if (!supabaseClient || !(await hasAuthenticatedSupabaseSession())) return;
-        await supabaseClient
+    stopHeartbeat();
+    heartbeatTimer = setInterval(async () => {
+        if (!nasClient || !hasActiveOperatorSession()) return;
+        await nasClient
             .from('device_sessions')
             .update({ last_seen: new Date().toISOString() })
             .eq('device_id', DEVICE_ID);
     }, intervalMs);
+    if (typeof (heartbeatTimer as any)?.unref === 'function') {
+        (heartbeatTimer as any).unref();
+    }
+    return heartbeatTimer;
 }
 
-// ─── Listen for Global System Broadcasts ─────────────────────────────────────
-export function startBroadcastListener(): void {
-    if (!supabaseClient) return;
-    supabaseClient.channel('system_broadcasts')
-        .on('broadcast', { event: 'force-update' }, () => {
-            console.log('[DEVICE] Received Global Force Update Signal');
-            try {
-                autoUpdater.checkForUpdates();
-                // We don't downloadUpdate() immediately because Mac unsigned logic 
-                // requires the renderer to manually process the info.
-                // autoUpdater's update-available event will automatically notify the UI.
-            } catch (e) {
-                console.warn('[DEVICE] autoUpdater trigger failed', e);
+export function stopHeartbeat(): void {
+    if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+    }
+    if (broadcastTimer) {
+        clearInterval(broadcastTimer);
+        broadcastTimer = null;
+    }
+}
+
+// ─── Poll TrueNAS system_broadcasts table (replaces Supabase Realtime) ───────
+export function startBroadcastListener(pollIntervalMs = 60_000): void {
+    if (broadcastTimer) {
+        clearInterval(broadcastTimer);
+        broadcastTimer = null;
+    }
+    const startedAtIso = new Date().toISOString();
+    broadcastTimer = setInterval(async () => {
+        if (!nasClient || !hasActiveOperatorSession()) return;
+        try {
+            const { data, error } = await nasClient
+                .from('system_broadcasts')
+                .select('id, event, created_at')
+                .gt('created_at', startedAtIso)
+                .gt('id', lastBroadcastId)
+                .order('id', { ascending: false })
+                .limit(5);
+            if (error || !Array.isArray(data) || data.length === 0) return;
+
+            for (const row of data) {
+                if (Number(row.id) > lastBroadcastId) {
+                    lastBroadcastId = Number(row.id);
+                }
+                if (row.event === 'force-update') {
+                    console.log('[DEVICE] Received Global Force Update Signal from TrueNAS broadcast #' + row.id);
+                    try {
+                        autoUpdater.checkForUpdates();
+                    } catch (e) {
+                        console.warn('[DEVICE] autoUpdater trigger failed', e);
+                    }
+                    break;
+                }
             }
-        })
-        .subscribe((status) => {
-            if (status === 'SUBSCRIBED') {
-                console.log('[DEVICE] Listening to global system broadcasts');
-            }
-        });
+        } catch {}
+    }, pollIntervalMs);
+    if (typeof (broadcastTimer as any)?.unref === 'function') {
+        (broadcastTimer as any).unref();
+    }
 }

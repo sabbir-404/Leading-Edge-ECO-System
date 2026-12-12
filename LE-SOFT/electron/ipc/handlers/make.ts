@@ -15,7 +15,8 @@
 import { ipcMain, BrowserWindow } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
-import { supabase, supabaseAdmin, failoverEngine, getNasStorageCandidates, getCfAccessHeaders } from '../../supabase';
+import { supabase, failoverEngine, getNasStorageCandidates, getCfAccessHeaders, getNasStorageAuthHeaders } from '../../supabase';
+import { isApprovedCloudflareTunnelUrl } from '../../utils/cloudflareTunnel';
 import { SessionManager, UserSession } from '../../session-manager';
 import { MakeOrderService } from '../../services/make/MakeOrderService';
 import { MakePricingService } from '../../services/make/MakePricingService';
@@ -211,25 +212,9 @@ export function hasPathTraversal(str: string): boolean {
 }
 
 /**
- * Determines whether a URL matches the exact approved Cloudflare tunnel HTTPS endpoint (storage.lenas.me).
- * Parses the URL to strictly validate that:
- *  - Protocol is 'https:'
- *  - Hostname is exactly 'storage.lenas.me' (no lookalike domains or suffixes)
- *  - Port is default or explicit '443'
+ * Parses URL via centralized strict allowlist helper (`electron/utils/cloudflareTunnel.ts`).
  */
-export function isApprovedCloudflareTunnelUrl(urlStr: string): boolean {
-    if (!urlStr || typeof urlStr !== 'string') return false;
-    try {
-        const u = new URL(urlStr);
-        if (u.protocol.toLowerCase() !== 'https:') return false;
-        if (u.hostname.toLowerCase() !== 'storage.lenas.me') return false;
-        const effectivePort = u.port || '443';
-        if (effectivePort !== '443') return false;
-        return true;
-    } catch {
-        return false;
-    }
-}
+export { isApprovedCloudflareTunnelUrl };
 
 /**
  * Strictly validates download URLs against approved hosts/protocols and normalizes candidates.
@@ -529,39 +514,18 @@ export async function downloadPdfFromNas(
         return { success: false, error: err.message || 'Invalid filename' };
     }
 
-    // Check if this is a Supabase private bucket object or signed URL
+    // Reject unmigrated direct .supabase.co URLs while resolving object keys (make-order-files/...) via TrueNAS storage
     const canonicalSupabase = extractCanonicalSupabaseKey(url);
-    const isSupabaseUrl = url.includes('.supabase.co/') || url.startsWith('make-order-files/') || url.startsWith('supabase://') || !!canonicalSupabase;
-    if (isSupabaseUrl) {
-        try {
-            let fetchUrl = url;
-            if (!url.startsWith('http://') && !url.startsWith('https://')) {
-                const resolved = await resolveAttachmentUrl(canonicalSupabase ? canonicalSupabase.objectPath : url);
-                if (!resolved.url) {
-                    return { success: false, error: 'Could not resolve attachment for download' };
-                }
-                fetchUrl = resolved.url;
-            }
-
-            const electron = await import('electron').catch(() => null);
-            const fetchFn: typeof fetch = (electron as any)?.net?.fetch || globalThis.fetch;
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(new Error(`Download timed out after ${timeoutMs}ms`)), timeoutMs);
-
-            try {
-                const resp = await fetchFn(fetchUrl, { signal: controller.signal });
-                if (!resp.ok) {
-                    return { success: false, error: `Supabase download failed: HTTP ${resp.status}` };
-                }
-                const arrayBuf = await resp.arrayBuffer();
-                await fs.promises.writeFile(targetPath, Buffer.from(arrayBuf));
-                return { success: true, path: targetPath };
-            } finally {
-                clearTimeout(timeoutId);
-            }
-        } catch (err: any) {
-            return { success: false, error: err.message || 'Failed to download attachment from cloud buffer' };
+    const isObjectKeyRef = url.startsWith('make-order-files/') || url.startsWith('supabase://') || !!canonicalSupabase;
+    if (url.includes('.supabase.co/')) {
+        return { success: false, error: 'Legacy Supabase cloud URL is no longer accessible; use the migrated TrueNAS attachment.' };
+    }
+    if (isObjectKeyRef && canonicalSupabase) {
+        const resolved = await resolveAttachmentUrl(canonicalSupabase.objectPath);
+        if (!resolved.url) {
+            return { success: false, error: 'Could not resolve attachment path on TrueNAS storage.' };
         }
+        url = resolved.url;
     }
 
     const validation = validateAndNormalizeDownloadUrl(url);
@@ -571,6 +535,7 @@ export async function downloadPdfFromNas(
 
     const { candidates } = validation;
     const cfHeaders = typeof getCfAccessHeaders === 'function' ? getCfAccessHeaders() : {};
+    const nasAuthHeaders = typeof getNasStorageAuthHeaders === 'function' ? getNasStorageAuthHeaders() : {};
 
     let lastError = 'No candidates available';
 
@@ -598,10 +563,14 @@ export async function downloadPdfFromNas(
             let res: Response | null = null;
 
             while (redirectCount <= maxRedirects) {
-                // Attach Cloudflare Access headers strictly to the exact approved storage.lenas.me HTTPS endpoint.
-                // Never attached to lookalike hostnames, unapproved ports, or unencrypted HTTP URLs.
+                // Attach Cloudflare Access headers strictly to the exact approved storage.lenas.me HTTPS endpoint,
+                // and attach workstation NAS bearer auth for approved NAS storage endpoints.
+                // Never attached to lookalike hostnames, unapproved ports, or unapproved external endpoints.
                 const isExactTunnel = isApprovedCloudflareTunnelUrl(currentUrl);
-                const headers: Record<string, string> = isExactTunnel ? { ...cfHeaders } : {};
+                const headers: Record<string, string> = {
+                    ...nasAuthHeaders,
+                    ...(isExactTunnel ? cfHeaders : {})
+                };
 
                 res = await fetchFn(currentUrl, {
                     headers,
@@ -768,18 +737,16 @@ export async function resolveAttachmentUrl(p: string): Promise<{ path: string; n
         return { path: p, name, url: p, isPending: false };
     }
 
-    // 3. Supabase Storage Object Key in private bucket 'make-order-files'
+    // 3. Migrated attachment object key in TrueNAS encrypted storage ('make-order-files/...' or subfolder path)
     const canonical = extractCanonicalSupabaseKey(p);
-    if (canonical) {
-        const storagePath = canonical.objectPath;
-        try {
-            const { data, error } = await supabase.storage.from('make-order-files').createSignedUrl(storagePath, 900);
-            if (!error && data?.signedUrl) {
-                return { path: p, name, url: data.signedUrl, isPending: true };
-            }
-        } catch (sErr: any) {
-            console.warn('[resolveAttachmentUrl] Signed URL creation failed:', sErr.message);
-        }
+    const hasExplicitStorageScope =
+        p.includes('make-order-files/') ||
+        p.includes('/storage/v1/object/') ||
+        p.startsWith('supabase://') ||
+        (canonical !== null && canonical.objectPath.includes('/'));
+    if (canonical && hasExplicitStorageScope) {
+        const storagePath = canonical.objectPath.replace(/^\/+/, '');
+        return { path: p, name, url: `app-media://nas/make-order-files/${storagePath}`, isPending: false };
     }
 
     // 4. Other approved HTTP/HTTPS URLs (external or candidate hosts)
@@ -1687,10 +1654,12 @@ export function registerMakeHandlers(): void {
 
     // ── 6. Order Versions & Diff ──────────────────────────────────────────────
     ipcMain.handle('make-get-order-versions', async (_e, orderId: number) => {
+        requireSession();
         return MakeVersionService.getOrderVersions(orderId);
     });
 
     ipcMain.handle('make-get-version-diff', async (_e, rawPayload: any, maybeFrom?: number, maybeTo?: number) => {
+        requireSession();
         const orderId = typeof rawPayload === 'object' && rawPayload !== null ? rawPayload.orderId : rawPayload;
         const fromVersion = typeof rawPayload === 'object' && rawPayload !== null ? rawPayload.fromVersion : maybeFrom;
         const toVersion = typeof rawPayload === 'object' && rawPayload !== null ? rawPayload.toVersion : maybeTo;
@@ -2177,6 +2146,7 @@ export function registerMakeHandlers(): void {
 
     // ── 11. Parts & Dimensions CRUD ──────────────────────────────────────────
     ipcMain.handle('make-get-order-parts', async (_e, orderId: number) => {
+        requireSession();
         const { data, error } = await supabase.from('make_order_parts').select('*').eq('order_id', orderId).order('sort_order', { ascending: true });
         if (error) throw error;
         return decryptRows(data || []);
@@ -2206,6 +2176,7 @@ export function registerMakeHandlers(): void {
     });
 
     ipcMain.handle('make-get-alteration-log', async (_e, orderId: number) => {
+        requireSession();
         const { data } = await supabase.from('make_order_alteration_log')
             .select('*').eq('order_id', orderId).order('altered_at', { ascending: false });
         return decryptRows(data || []);
@@ -2213,6 +2184,7 @@ export function registerMakeHandlers(): void {
 
     // ── 12. Secured Product Catalog Operations ────────────────────────────────
     ipcMain.handle('make-get-catalog-products', async (_e, { search, activeOnly }: any = {}) => {
+        requireSession();
         const queryFn = async (client: any) => {
             let q = client.from('make_products')
                 .select('*, specifications:make_product_specifications(*), sizes:make_product_sizes!make_product_sizes_product_id_fkey(*), colors:make_product_colors(*), images:make_product_images(*)')
@@ -2645,9 +2617,6 @@ export function registerMakeHandlers(): void {
 
         const data = result.data;
         MakeSearchService.invalidateCache();
-        if (supabaseAdmin && data) {
-            (supabaseAdmin as any).from('make_product_specifications').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud spec sync:', e.message));
-        }
         return data;
     });
 
@@ -2695,17 +2664,11 @@ export function registerMakeHandlers(): void {
             const { data, error } = await supabase.from('make_product_sizes').update(payload).eq('id', size.id).select().single();
             if (error) throw error;
             MakeSearchService.invalidateCache();
-            if (supabaseAdmin && data) {
-                (supabaseAdmin as any).from('make_product_sizes').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud size sync:', e.message));
-            }
             return data;
         } else {
             const { data, error } = await supabase.from('make_product_sizes').insert(payload).select().single();
             if (error) throw error;
             MakeSearchService.invalidateCache();
-            if (supabaseAdmin && data) {
-                (supabaseAdmin as any).from('make_product_sizes').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud size sync:', e.message));
-            }
             return data;
         }
     });
@@ -2751,17 +2714,11 @@ export function registerMakeHandlers(): void {
             const { data, error } = await supabase.from('make_product_colors').update(payload).eq('id', color.id).select().single();
             if (error) throw error;
             MakeSearchService.invalidateCache();
-            if (supabaseAdmin && data) {
-                (supabaseAdmin as any).from('make_product_colors').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud color sync:', e.message));
-            }
             return data;
         } else {
             const { data, error } = await supabase.from('make_product_colors').insert(payload).select().single();
             if (error) throw error;
             MakeSearchService.invalidateCache();
-            if (supabaseAdmin && data) {
-                (supabaseAdmin as any).from('make_product_colors').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud color sync:', e.message));
-            }
             return data;
         }
     });
@@ -2787,10 +2744,16 @@ export function registerMakeHandlers(): void {
     });
 
     ipcMain.handle('make-get-product-purchase-history', async (_e, productId: number) => {
+        requireSession();
+        const safeProdId = Number(productId);
+        if (!Number.isFinite(safeProdId) || safeProdId <= 0) {
+            return { totalQuantity: 0, orderCount: 0, totalRevenue: 0, history: [] };
+        }
         try {
-            const { data: prod } = await supabase.from('make_products').select('id, product_name, product_code').eq('id', productId).single();
+            const { data: prod } = await supabase.from('make_products').select('id, product_name, product_code').eq('id', safeProdId).single();
             if (!prod) return { totalQuantity: 0, orderCount: 0, totalRevenue: 0, history: [] };
 
+            const quotedProductName = `"${String(prod.product_name || '').replace(/[\0\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
             const { data: items, error } = await supabase
                 .from('make_order_items')
                 .select(`
@@ -2802,7 +2765,7 @@ export function registerMakeHandlers(): void {
                         created_at, delivery_date, cost_price, sale_price
                     )
                 `)
-                .or(`product_id.eq.${productId},product_name.eq.${prod.product_name}`)
+                .or(`product_id.eq.${safeProdId},product_name.eq.${quotedProductName}`)
                 .order('created_at', { ascending: false });
 
             if (error) {
@@ -2977,7 +2940,7 @@ export function registerMakeHandlers(): void {
 
     // ── 14. Dashboard Stats ───────────────────────────────────────────────────
     ipcMain.handle('make-get-dashboard-stats', async () => {
-        const session = SessionManager.getSession();
+        const session = requireSession();
         const role = (session?.role || '').toLowerCase();
         const isSales = ['salesperson', 'salesman', 'sales'].includes(role);
         if (isSales && !session?.userId) return { total: 0, totalOrders: 0, pending: 0, inProgress: 0, readyForDispatch: 0, delivered: 0, completed: 0, byStatus: {}, pendingDelivery: [], recent: [], recentOrders: [] };
@@ -3046,6 +3009,7 @@ export function registerMakeHandlers(): void {
 
     // ── 16. Intelligent Whole-Catalog Product Search ──────────────────────────
     ipcMain.handle('make-search-products', async (_e, rawPayload: any) => {
+        requireSession();
         try {
             const parsed = SearchCatalogProductsSchema.parse(rawPayload || {});
             return await MakeSearchService.searchProducts(parsed);
@@ -3057,6 +3021,10 @@ export function registerMakeHandlers(): void {
 
     // ── 16B. Global Order Search ──────────────────────────────────────────────
     ipcMain.handle('make-search-orders', async (_e, rawPayload: any) => {
+        const session = requireSession();
+        if (!canViewMakeOrders(session)) {
+            throw new Error('Forbidden: Session lacks MAKE order viewing permissions');
+        }
         try {
             const parsed = rawPayload || {};
             const orders = await MakeSearchService.searchOrders({
@@ -3065,8 +3033,7 @@ export function registerMakeHandlers(): void {
                 limit: parsed.limit
             });
 
-            const session = SessionManager.getSession();
-            const role = (session?.role || '').toLowerCase();
+            const role = (session.role || '').toLowerCase();
             if (['salesperson', 'salesman', 'sales'].includes(role)) {
                 if (!session?.userId) return [];
                 return (orders || []).filter((o: any) => Number(o.salesman_id) === Number(session.userId)).map((o: any) => {
@@ -3098,6 +3065,7 @@ export function registerMakeHandlers(): void {
 
     // ── 16C. Automatic Order Number Generation ─────────────────────────────────
     ipcMain.handle('make-get-next-order-number', async () => {
+        requireSession();
         try {
             return await MakeOrderService.generateUniqueOrderNumber();
         } catch (err: any) {
@@ -3108,6 +3076,7 @@ export function registerMakeHandlers(): void {
 
     // ── 17. Global Product Attributes (Categories, Specs, Sizes, Colors) ─────
     ipcMain.handle('make-get-global-attributes', async () => {
+        requireSession();
         try {
             const res = await executeMakeRead(async (client) => {
                 const [categoriesRes, specsRes, sizesRes, colorsRes] = await Promise.all([
@@ -3163,17 +3132,11 @@ export function registerMakeHandlers(): void {
                     // Auto-sync products that point to this category ID to ensure single source of truth
                     await db.from('make_products').update({ category: categoryName }).eq('category_id', parsed.id);
                     MakeSearchService.invalidateCache();
-                    if (supabaseAdmin && data) {
-                        (supabaseAdmin as any).from('make_product_categories').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud category sync:', e.message));
-                    }
                     return { success: true, attribute: data };
                 } else {
                     const { data, error } = await db.from('make_product_categories').insert(payload).select().single();
                     if (error) throw error;
                     MakeSearchService.invalidateCache();
-                    if (supabaseAdmin && data) {
-                        (supabaseAdmin as any).from('make_product_categories').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud category sync:', e.message));
-                    }
                     return { success: true, attribute: data };
                 }
             } else if (parsed.type === 'spec') {
@@ -3212,9 +3175,6 @@ export function registerMakeHandlers(): void {
                 }
                 const data = result.data;
                 MakeSearchService.invalidateCache();
-                if (supabaseAdmin && data) {
-                    (supabaseAdmin as any).from('make_product_specifications').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud spec sync:', e.message));
-                }
                 return { success: true, attribute: data };
             } else if (parsed.type === 'size') {
                 const rawLabel = (parsed.size_label || parsed.name || '').trim();
@@ -3233,17 +3193,11 @@ export function registerMakeHandlers(): void {
                     const { data, error } = await db.from('make_product_sizes').update(payload).eq('id', parsed.id).select().single();
                     if (error) throw error;
                     MakeSearchService.invalidateCache();
-                    if (supabaseAdmin && data) {
-                        (supabaseAdmin as any).from('make_product_sizes').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud size sync:', e.message));
-                    }
                     return { success: true, attribute: data };
                 } else {
                     const { data, error } = await db.from('make_product_sizes').insert(payload).select().single();
                     if (error) throw error;
                     MakeSearchService.invalidateCache();
-                    if (supabaseAdmin && data) {
-                        (supabaseAdmin as any).from('make_product_sizes').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud size sync:', e.message));
-                    }
                     return { success: true, attribute: data };
                 }
             } else if (parsed.type === 'color') {
@@ -3262,17 +3216,11 @@ export function registerMakeHandlers(): void {
                     const { data, error } = await db.from('make_product_colors').update(payload).eq('id', parsed.id).select().single();
                     if (error) throw error;
                     MakeSearchService.invalidateCache();
-                    if (supabaseAdmin && data) {
-                        (supabaseAdmin as any).from('make_product_colors').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud color sync:', e.message));
-                    }
                     return { success: true, attribute: data };
                 } else {
                     const { data, error } = await db.from('make_product_colors').insert(payload).select().single();
                     if (error) throw error;
                     MakeSearchService.invalidateCache();
-                    if (supabaseAdmin && data) {
-                        (supabaseAdmin as any).from('make_product_colors').upsert(data).catch((e: any) => console.warn('[SYNC] Cloud color sync:', e.message));
-                    }
                     return { success: true, attribute: data };
                 }
             }

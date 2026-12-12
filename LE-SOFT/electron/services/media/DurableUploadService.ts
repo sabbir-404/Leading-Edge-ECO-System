@@ -24,6 +24,7 @@ import { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseQuotaManager } from '../quota/SupabaseQuotaManager';
 import { getCfAccessHeaders, getNasStorageAuthHeaders, getNasStorageCandidates } from '../../supabase';
 import { isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
+import { isApprovedCloudflareTunnelUrl } from '../../utils/cloudflareTunnel';
 
 export type UploadStatus = 
     | 'staged_local'
@@ -298,6 +299,9 @@ export class DurableUploadService {
     public startWorker(intervalMs = 3000): void {
         if (this.workerTimer) return;
         this.workerTimer = setInterval(() => this.processNextBatch().catch(() => {}), intervalMs);
+        if (typeof (this.workerTimer as any)?.unref === 'function') {
+            (this.workerTimer as any).unref();
+        }
         console.log(`[DurableUpload] Background upload worker started (interval: ${intervalMs}ms).`);
     }
 
@@ -412,7 +416,7 @@ export class DurableUploadService {
             return { success: false, status: 'failed', error: 'Upload record or local file not found' };
         }
 
-        if (row.status === 'synced_nas' || (row.remote_url_nas && !row.remote_url_supabase)) {
+        if (row.status === 'synced_nas') {
             return {
                 success: true,
                 url: row.remote_url_nas,
@@ -465,139 +469,32 @@ export class DurableUploadService {
         let cloudUrl: string | null = row.remote_url_supabase || null;
         let lastError: string | null = null;
         let activeSignedUrl: string | undefined = undefined;
-
-        // 1. Primary Write Target: Supabase Storage
-        // Subject to quota reservation, validation, and confirmed durable object key persistence.
-        if (cloudUrl) {
-            // Already uploaded to Supabase Storage in prior attempt; generate active signed URL
-            if (this.supabaseClient) {
-                try {
-                    const { data: signedData } = await this.supabaseClient.storage
-                        .from(cloudBucket)
-                        .createSignedUrl(cloudUrl, 900);
-                    activeSignedUrl = signedData?.signedUrl || undefined;
-                } catch {}
-            }
-        } else if (this.supabaseClient) {
-            const quotaMgr = SupabaseQuotaManager.getInstance();
-            const canBuffer = await quotaMgr.reserveStorageQuota(uploadId, row.size_bytes);
-
-            if (!canBuffer) {
-                lastError = 'Supabase Storage quota limit reached or reservation failed (2.2 GB storage / 3 GB ceiling). File held safely in local staging.';
-                const nextRetry = (row.retry_count || 0) + 1;
-                this.db.prepare(`
-                    UPDATE durable_uploads
-                    SET retry_count = ?, last_error = ?, updated_at = ?
-                    WHERE id = ?
-                `).run(nextRetry, lastError, Date.now(), uploadId);
-                this.broadcastUploadStatus();
-                return {
-                    success: false,
-                    status: 'staged_local',
-                    durableKey: cloudPath,
-                    error: lastError
-                };
-            }
-
-            try {
-                const { error: sbErr } = await this.supabaseClient.storage
-                    .from(cloudBucket)
-                    .upload(cloudPath, buffer, { contentType: row.mime_type, upsert: true });
-
-                if (!sbErr) {
-                    try {
-                        const { data: signedData } = await this.supabaseClient.storage
-                            .from(cloudBucket)
-                            .createSignedUrl(cloudPath, 900);
-                        activeSignedUrl = signedData?.signedUrl || undefined;
-                    } catch {}
-
-                    cloudUrl = cloudPath;
-                    const committed = await quotaMgr.releaseStorageQuota(uploadId, row.size_bytes, 'committed');
-                    if (!committed) {
-                        console.warn(`[DurableUpload] Storage quota commit rejected or ambiguous for upload ${uploadId}. Retaining local staging.`);
-                        lastError = 'Supabase quota commit transition failed or ambiguous; retained in local staging';
-                        try {
-                            await this.supabaseClient.storage.from(cloudBucket).remove([cloudPath]);
-                        } catch {}
-                        cloudUrl = null;
-                    } else {
-                        // Update entity record with durable object key if owner metadata exists
-                        if (row.entity_type && row.entity_id && row.field_name) {
-                            await this.updateEntityRecord(
-                                row.entity_type,
-                                row.entity_id,
-                                row.field_name,
-                                cloudUrl,
-                                undefined,
-                                uploadId
-                            );
-                        }
-
-                        this.db.prepare(`
-                            UPDATE durable_uploads
-                            SET status = 'buffered_supabase', remote_url_supabase = ?, last_error = NULL, updated_at = ?
-                            WHERE id = ?
-                        `).run(cloudUrl, Date.now(), uploadId);
-
-                        console.log(`[DurableUpload] Upload ${uploadId} confirmed in primary Supabase Storage (${(row.size_bytes / 1024).toFixed(1)} KB). Key: ${cloudUrl}`);
-                    }
-                } else {
-                    await quotaMgr.releaseStorageQuota(uploadId, 0, 'released');
-                    lastError = `Supabase storage error: ${sbErr.message}`;
-                }
-            } catch (sbEx: any) {
-                await quotaMgr.releaseStorageQuota(uploadId, 0, 'released');
-                lastError = `Supabase storage exception: ${sbEx.message}`;
-            }
-        } else {
-            lastError = 'Supabase Storage client is not configured or offline. File retained in local staging.';
-        }
-
-        // If primary Supabase upload failed or is not committed, check if NAS replica is already established
-        if (!cloudUrl && !row.remote_url_nas) {
-            const nextRetry = (row.retry_count || 0) + 1;
-            this.db.prepare(`
-                UPDATE durable_uploads
-                SET retry_count = ?, last_error = ?, updated_at = ?
-                WHERE id = ?
-            `).run(nextRetry, lastError, Date.now(), uploadId);
-            this.broadcastUploadStatus();
-            return {
-                success: false,
-                status: 'staged_local',
-                durableKey: cloudPath,
-                error: lastError || 'Primary Supabase upload unconfirmed'
-            };
-        }
-
-        // 2. Replication Target: TrueNAS Storage (Pull / Mirror Destination)
-        // Consumes confirmed Supabase objects. A NAS health failure must not cause healthy
-        // Supabase writes to fail, and NAS replication failure leaves Supabase copy intact!
         let nasSuccess = !!row.remote_url_nas;
         let nasUrl: string | null = row.remote_url_nas || null;
 
+        // 1. Primary Target: TrueNAS Encrypted Storage (with SHA-256 verification)
+        // Healthy NAS uploads succeed directly without requiring Supabase Storage or quota.
         if (!nasSuccess) {
             const nasRes = await this.uploadToNasStorage(buffer, finalStorageName, row.mime_type, row.subfolder, row.sha256);
             if (nasRes.success && nasRes.url) {
                 if (nasRes.sha256 && nasRes.sha256.toUpperCase() !== row.sha256.toUpperCase()) {
                     lastError = `Checksum mismatch: expected ${row.sha256}, got ${nasRes.sha256}`;
-                    console.warn(`[DurableUpload] NAS replica checksum mismatch for ${uploadId}: ${lastError}`);
+                    console.warn(`[DurableUpload] NAS storage checksum mismatch for ${uploadId}: ${lastError}`);
                 } else {
                     nasSuccess = true;
                     nasUrl = nasRes.url;
                 }
             } else {
-                lastError = nasRes.error || 'NAS replica storage failed';
+                lastError = nasRes.error || 'NAS storage failed';
             }
         }
 
         if (nasSuccess && nasUrl) {
             // Check if upload has confirmed owner metadata
             const hasOwner = !!(row.entity_type && row.entity_id && row.field_name);
-            if (row.remote_url_supabase && !hasOwner) {
-                // Upload has reached NAS, but owning order/item has not been associated yet.
-                // DEFER destructive cleanup and defer transition to synced_nas!
+            if (cloudUrl && !hasOwner) {
+                // Buffered Supabase copy exists, but owning order/item has not been associated yet.
+                // Defer pruning Supabase copy until owner association is confirmed.
                 const deferMsg = `Upload persisted to NAS (${nasUrl}) but awaiting owner association (${row.entity_type || 'unlinked'}). Preserving cloud copy and quota until confirmed.`;
                 console.log(`[DurableUpload] ${deferMsg}`);
                 this.db.prepare(`
@@ -617,23 +514,23 @@ export class DurableUploadService {
             }
 
             if (hasOwner) {
-                // Update entity record with authoritative URL
+                // Update entity record with authoritative NAS URL
                 const entityUpdated = await this.updateEntityRecord(
                     row.entity_type,
                     row.entity_id,
                     row.field_name,
                     nasUrl,
-                    row.remote_url_supabase || undefined,
+                    cloudUrl || undefined,
                     uploadId
                 );
 
                 if (!entityUpdated) {
-                    lastError = `Entity record update failed for ${row.entity_type} ${row.entity_id}. Staged copy preserved for retry.`;
+                    const ownerErr = `Entity record update failed for ${row.entity_type} ${row.entity_id}. Staged copy preserved for retry.`;
                     this.db.prepare(`
                         UPDATE durable_uploads
                         SET remote_url_nas = ?, last_error = ?, updated_at = ?
                         WHERE id = ?
-                    `).run(nasUrl, lastError, Date.now(), uploadId);
+                    `).run(nasUrl, ownerErr, Date.now(), uploadId);
                     this.broadcastUploadStatus();
                     return {
                         success: false,
@@ -641,21 +538,21 @@ export class DurableUploadService {
                         activeUrl: nasUrl,
                         durableKey: nasUrl,
                         status: row.status,
-                        error: lastError
+                        error: ownerErr
                     };
                 }
             }
 
-            // Safely prune cloud copy now that NAS is confirmed and entity updated
-            if (row.remote_url_supabase) {
-                const pruned = await this.pruneCloudCopy(row.subfolder, row.remote_url_supabase, row.size_bytes, uploadId);
+            // Safely prune temporary Supabase copy ONLY if one had been buffered earlier
+            if (cloudUrl) {
+                const pruned = await this.pruneCloudCopy(row.subfolder, cloudUrl, row.size_bytes, uploadId);
                 if (!pruned) {
-                    lastError = 'Authoritative NAS persistence confirmed, but Supabase cloud copy cleanup or quota prune failed. Retaining for cleanup retry.';
+                    const cleanupErr = 'Authoritative NAS persistence confirmed, but Supabase cloud copy cleanup or quota prune failed. Retaining for cleanup retry.';
                     this.db.prepare(`
                         UPDATE durable_uploads
                         SET remote_url_nas = ?, last_error = ?, updated_at = ?
                         WHERE id = ?
-                    `).run(nasUrl, lastError, Date.now(), uploadId);
+                    `).run(nasUrl, cleanupErr, Date.now(), uploadId);
                     this.broadcastUploadStatus();
                     return {
                         success: false,
@@ -663,7 +560,7 @@ export class DurableUploadService {
                         activeUrl: nasUrl,
                         durableKey: nasUrl,
                         status: row.status,
-                        error: lastError
+                        error: cleanupErr
                     };
                 }
             }
@@ -685,23 +582,21 @@ export class DurableUploadService {
             };
         }
 
-        // TrueNAS replication is pending/unavailable, but Supabase primary is confirmed!
-        // Invariant 1: NAS health failure must NOT cause healthy Supabase writes to fail.
-        if (lastError) {
-            this.db.prepare(`
-                UPDATE durable_uploads
-                SET last_error = ?, updated_at = ?
-                WHERE id = ?
-            `).run(lastError, Date.now(), uploadId);
-        }
+        // 2. Local SQLite Staging Retry: Supabase Cloud storage fallback is decommissioned.
+        const nasError = lastError;
+        const nextRetry = (row.retry_count || 0) + 1;
+        const errMsg = nasError || 'TrueNAS storage unavailable; file retained in local staging.';
+        this.db.prepare(`
+            UPDATE durable_uploads
+            SET status = 'staged_local', retry_count = ?, last_error = ?, updated_at = ?
+            WHERE id = ?
+        `).run(nextRetry, errMsg, Date.now(), uploadId);
         this.broadcastUploadStatus();
         return {
-            success: true,
-            url: cloudUrl || nasUrl || undefined,
-            activeUrl: activeSignedUrl || cloudUrl || nasUrl || undefined,
-            durableKey: cloudUrl || `${row.subfolder}/${finalStorageName}`,
-            status: 'buffered_supabase',
-            error: lastError || 'Primary Supabase write confirmed; TrueNAS replication pending.'
+            success: false,
+            durableKey: cloudPath,
+            status: 'staged_local',
+            error: errMsg
         };
     }
 
@@ -1028,7 +923,7 @@ export class DurableUploadService {
             return { verified: false, error: 'Remote verification refused a non-isolated storage endpoint.' };
         }
         const cfHeaders = getCfAccessHeaders();
-        const isTunnel = url.startsWith('https://');
+        const isTunnel = isApprovedCloudflareTunnelUrl(url);
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 45000);
 
@@ -1117,7 +1012,7 @@ export class DurableUploadService {
                 const formData = new FormData();
                 formData.append('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), fileName);
 
-                const isTunnel = candidateBase.startsWith('https://');
+                const isTunnel = isApprovedCloudflareTunnelUrl(candidateBase);
                 const reqHeaders: Record<string, string> = {
                     'x-subfolder': subfolder,
                     ...getNasStorageAuthHeaders(),

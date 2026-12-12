@@ -1101,6 +1101,107 @@ export class MakeOrderService {
     }
 
     /**
+     * Best-effort compensating rollback for multi-table MAKE mutations (items, version snapshot, audit log)
+     * so failed header updates never leave partially mutated child rows.
+     */
+    private static async rollbackOrderMutation(params: {
+        orderId: number | string;
+        originalItems?: any[];
+        createdVersionNumber?: number | null;
+        auditTimestamp?: string | null;
+    }): Promise<void> {
+        const { orderId, originalItems, createdVersionNumber, auditTimestamp } = params;
+        if (Array.isArray(originalItems) && originalItems.length > 0) {
+            for (const orig of originalItems) {
+                if (!orig?.id) continue;
+                try {
+                    const restorePayload: Record<string, any> = {};
+                    for (const key of [
+                        'product_id', 'product_name', 'is_customized', 'quantity',
+                        'spec_name', 'spec_id', 'size_label', 'size_id',
+                        'color_name', 'color_id', 'item_cost_price', 'item_sale_price',
+                        'salesperson_note', 'designer_notes', 'technical_drawing_url'
+                    ]) {
+                        if (key in orig) restorePayload[key] = orig[key];
+                    }
+                    if (Object.keys(restorePayload).length > 0) {
+                        await supabase
+                            .from('make_order_items')
+                            .update(restorePayload)
+                            .eq('id', orig.id)
+                            .eq('order_id', orderId);
+                    }
+                } catch (rbErr) {
+                    console.error('[MakeOrderService] Failed to rollback make_order_items row:', orig.id, rbErr);
+                }
+            }
+        }
+        if (createdVersionNumber && createdVersionNumber > 0) {
+            try {
+                await supabase
+                    .from('make_order_versions')
+                    .delete()
+                    .eq('order_id', orderId)
+                    .eq('version_number', createdVersionNumber);
+            } catch (rbErr) {
+                console.error('[MakeOrderService] Failed to rollback make_order_versions:', createdVersionNumber, rbErr);
+            }
+        }
+        if (auditTimestamp) {
+            try {
+                await supabase
+                    .from('make_order_alteration_log')
+                    .delete()
+                    .eq('order_id', orderId)
+                    .eq('altered_at', auditTimestamp);
+            } catch (rbErr) {
+                console.error('[MakeOrderService] Failed to rollback alteration audit log:', rbErr);
+            }
+        }
+    }
+
+    /**
+     * Recomputes authoritative order payment totals when pricing or item quantities change.
+     */
+    private static computeUpdatedPaymentFields(current: any, finalSalePrice: number | null) {
+        const discountType = current?.discount_type;
+        const discountValue = Number(current?.discount_value || 0);
+        const existingDiscountAmount = Math.max(0, Number(current?.discount_amount || 0));
+        const moneyReceived = round2(Math.max(0, Number(current?.money_received || 0)));
+
+        if (finalSalePrice === null) {
+            return {
+                discount_amount: existingDiscountAmount,
+                final_price: null as number | null,
+                amount_due: 0,
+                payment_status: current?.payment_status || 'unpaid',
+                production_hold: !!current?.production_hold && current?.admin_approval_status !== 'approved',
+                hold_reason: current?.hold_reason ?? null
+            };
+        }
+
+        const safeSale = round2(Math.max(0, finalSalePrice));
+        const discountAmount = (discountType === 'percent' && discountValue > 0)
+            ? round2(safeSale * (discountValue / 100))
+            : Math.min(safeSale, existingDiscountAmount);
+        const finalPrice = Math.max(0, round2(safeSale - discountAmount));
+        const amountDue = Math.max(0, round2(finalPrice - moneyReceived));
+        const paymentStatus = amountDue <= 0 ? 'paid' : (moneyReceived > 0 ? 'partial' : 'unpaid');
+        const hasAdminApproval = current?.admin_approval_status === 'approved';
+        const productionHold = amountDue > 0 && !hasAdminApproval;
+        const holdReason = productionHold ? `Outstanding balance of ৳${amountDue.toLocaleString()} due` : null;
+
+        return {
+            discount_amount: discountAmount,
+            final_price: finalPrice,
+            amount_due: amountDue,
+            payment_status: paymentStatus,
+            production_hold: productionHold,
+            hold_reason: holdReason
+        };
+    }
+
+    /**
      * Saves designer specifications, cost prices, and sale prices.
      * Re-snapshots order if previously approved.
      */
@@ -1187,11 +1288,12 @@ export class MakeOrderService {
         }
 
         // Do not accept an item id from another order (or stale UI state).
+        let currentById = new Map<string, any>();
         if (itemUpdates.length > 0) {
             const itemIds = itemUpdates.map(({ item }) => String(item.id));
             const { data: ownedItems, error: ownedItemsErr } = await supabase
                 .from('make_order_items')
-                .select('id,item_cost_price,item_sale_price,quantity')
+                .select('*')
                 .eq('order_id', orderId)
                 .in('id', itemIds);
             if (ownedItemsErr) {
@@ -1202,7 +1304,7 @@ export class MakeOrderService {
             if (missingId) {
                 return { success: false, error: `Order item ${missingId} is no longer part of this order. Refresh Track Orders and try again.` };
             }
-            const currentById = new Map((ownedItems || []).map((row: any) => [String(row.id), row]));
+            currentById = new Map((ownedItems || []).map((row: any) => [String(row.id), row]));
             for (const { item } of itemUpdates) {
                 const existing = currentById.get(String(item.id)) as any;
                 if (!canEditCost && comparablePrice(item.item_cost_price) !== comparablePrice(existing.item_cost_price)) {
@@ -1220,26 +1322,32 @@ export class MakeOrderService {
         const isReModification = Number(current.approved_version || 0) > 0 ||
             current.approval_status === 'sales_approved' || String(current.status || '').trim().toLowerCase() === 'placed';
         const nextVersion = isReModification ? (current.current_version || 1) + 1 : (current.current_version || 1);
+        const paymentFields = this.computeUpdatedPaymentFields(current, finalSalePrice);
 
         const actorName = actorSession.fullName || actorSession.username;
         const actorRole = actorSession.role;
+        const mutatedOriginalItems: any[] = [];
+        let createdVersionNumber: number | null = null;
+        let auditTimestamp: string | null = null;
 
         // 3. Audit approved-order modifications. The immutable vN+1 snapshot is
         // written after item updates so the version reflects the designer's new data.
         if (isReModification) {
-            const { error: auditErr } = await supabase.from('make_order_alteration_log').insert({
+            auditTimestamp = new Date().toISOString();
+            const auditRes = await supabase.from('make_order_alteration_log').insert({
                 order_id: orderId,
                 altered_by: actorName,
                 user_role: actorRole,
                 field_name: 'pricing_and_specs',
                 old_value: `v${current.current_version}: Cost ৳${current.cost_price || 0}, Sale ৳${current.sale_price || 0}`,
                 new_value: `v${nextVersion}: Cost ৳${finalCostPrice}, Sale ৳${finalSalePrice || 0}`,
-                reason: modificationReason || 'Designer adjusted individual product specifications/pricing'
+                reason: modificationReason || 'Designer adjusted individual product specifications/pricing',
+                altered_at: auditTimestamp
             });
-            if (auditErr) return { success: false, error: `Could not record order modification audit: ${auditErr.message}` };
+            if (auditRes?.error) return { success: false, error: `Could not record order modification audit: ${auditRes.error.message}` };
         }
 
-        // Save item-level details only after validation/snapshot has succeeded.
+        // Save item-level details cleanly and roll back if any subsequent step fails.
         for (const { item, itemQty, itemCost, hasSale } of itemUpdates) {
             const { data: updatedItem, error: itemUpdateErr } = await supabase
                 .from('make_order_items')
@@ -1259,20 +1367,28 @@ export class MakeOrderService {
                 .select('id')
                 .maybeSingle();
             if (itemUpdateErr) {
+                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
                 return { success: false, error: `Failed to save order item ${item.id}: ${itemUpdateErr.message}` };
             }
             if (!updatedItem) {
+                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
                 return { success: false, error: `Order item ${item.id} was not updated. Refresh Track Orders and try again.` };
             }
+            const origRow = currentById.get(String(item.id));
+            if (origRow) mutatedOriginalItems.push(origRow);
         }
 
         if (isReModification) {
             const { data: latestItems, error: latestItemsError } = await supabase.from('make_order_items').select('*').eq('order_id', orderId).order('id', { ascending: true });
-            if (latestItemsError) return { success: false, error: `Could not read the revised order items: ${latestItemsError.message}` };
+            if (latestItemsError) {
+                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
+                return { success: false, error: `Could not read the revised order items: ${latestItemsError.message}` };
+            }
             const snapshotOrder = {
                 ...current,
                 cost_price: finalCostPrice,
                 sale_price: finalSalePrice,
+                ...paymentFields,
                 current_version: nextVersion,
                 approved_version: null,
                 approval_status: 'modification_pending_approval',
@@ -1289,22 +1405,36 @@ export class MakeOrderService {
                 actorRole,
                 snapshotOverride: { order: snapshotOrder, items: latestItems || [], timestamp: new Date().toISOString() }
             });
-            if (!snapshotResult.success) return { success: false, error: `Could not save revised order v${nextVersion}: ${snapshotResult.error || 'snapshot failed'}` };
+            if (!snapshotResult.success) {
+                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
+                return { success: false, error: `Could not save revised order v${nextVersion}: ${snapshotResult.error || 'snapshot failed'}` };
+            }
+            createdVersionNumber = nextVersion;
         }
 
-        // 4. Update make_orders table
-        const { error: updErr } = await supabase.from('make_orders').update({
+        // 4. Update make_orders table including recomputed payment & hold totals
+        const headerUpdatePayload: Record<string, any> = {
             cost_price: finalCostPrice,
             sale_price: finalSalePrice,
+            ...paymentFields,
             current_version: nextVersion,
             approved_version: isReModification ? null : current.approved_version,
             approval_status: isReModification ? 'modification_pending_approval' : 'awaiting_sales_approval',
             status: isReModification ? 'Modification Pending Approval' : 'Awaiting Salesperson Approval',
             rejection_reason: null,
             updated_at: new Date().toISOString()
-        }).eq('id', orderId);
+        };
+        const { error: updErr } = await supabase.from('make_orders').update(headerUpdatePayload).eq('id', orderId);
 
-        if (updErr) return { success: false, error: updErr.message };
+        if (updErr) {
+            await this.rollbackOrderMutation({
+                orderId,
+                originalItems: mutatedOriginalItems,
+                createdVersionNumber,
+                auditTimestamp
+            });
+            return { success: false, error: updErr.message };
+        }
 
         // 5. Timeline update
         const { error: timelineErr } = await supabase.from('make_order_updates').insert({
@@ -1480,6 +1610,9 @@ export class MakeOrderService {
 
         const itemsList = existingItems || [];
         let itemsModified = false;
+        const mutatedItemSnapshots = new Map<string, any>();
+        let createdVersionNumber: number | null = null;
+        let persistedAuditTimestamp: string | null = null;
 
         // If itemChanges array is provided:
         if (itemChanges.length > 0) {
@@ -1569,6 +1702,7 @@ export class MakeOrderService {
                     } else {
                         const parsedCost = Number(itUpd.item_cost_price);
                         if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+                            await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
                             return { success: false, error: 'Item cost price must be a non-negative number.' };
                         }
                         itemPayload.item_cost_price = round2(parsedCost);
@@ -1581,10 +1715,17 @@ export class MakeOrderService {
                 }
 
                 if (Object.keys(itemPayload).length > 0) {
-                    await supabase
+                    const itemUpdRes = await supabase
                         .from('make_order_items')
                         .update(itemPayload)
                         .eq('id', currentItem.id);
+                    if (itemUpdRes?.error) {
+                        await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
+                        return { success: false, error: itemUpdRes.error.message || 'Failed to update order item.' };
+                    }
+                    if (!mutatedItemSnapshots.has(String(currentItem.id))) {
+                        mutatedItemSnapshots.set(String(currentItem.id), { ...currentItem });
+                    }
                 }
             }
         }
@@ -1600,10 +1741,17 @@ export class MakeOrderService {
                     .maybeSingle();
 
                 if (prodData) {
-                    await supabase
+                    const prodUpdRes = await supabase
                         .from('make_order_items')
                         .update({ product_id: prodData.id, product_name: prodData.product_name, is_customized: false })
                         .eq('id', firstItem.id);
+                    if (prodUpdRes?.error) {
+                        await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
+                        return { success: false, error: prodUpdRes.error.message || 'Failed to replace order product.' };
+                    }
+                    if (!mutatedItemSnapshots.has(String(firstItem.id))) {
+                        mutatedItemSnapshots.set(String(firstItem.id), { ...firstItem });
+                    }
 
                     auditRows.push({
                         order_id: orderId,
@@ -1627,10 +1775,17 @@ export class MakeOrderService {
             const firstItem = itemsList[0];
             const newQty = Math.max(1, Number(changes.quantity) || 1);
             if (Number(firstItem.quantity) !== newQty) {
-                await supabase
+                const qtyUpdRes = await supabase
                     .from('make_order_items')
                     .update({ quantity: newQty })
                     .eq('id', firstItem.id);
+                if (qtyUpdRes?.error) {
+                    await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
+                    return { success: false, error: qtyUpdRes.error.message || 'Failed to update item quantity.' };
+                }
+                if (!mutatedItemSnapshots.has(String(firstItem.id))) {
+                    mutatedItemSnapshots.set(String(firstItem.id), { ...firstItem });
+                }
 
                 auditRows.push({
                     order_id: orderId,
@@ -1649,30 +1804,39 @@ export class MakeOrderService {
             }
         }
 
-        // 4. Recalculate totals if items were modified
+        // 4. Recalculate totals if items were modified (strictly using valid make_orders columns)
         const filteredOrderChanges: Record<string, any> = {};
 
         if (itemsModified) {
-            const { data: updatedItems } = await supabase
+            const { data: updatedItems, error: reloadItemsErr } = await supabase
                 .from('make_order_items')
                 .select('*')
                 .eq('order_id', orderId);
+            if (reloadItemsErr) {
+                await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
+                return { success: false, error: reloadItemsErr.message };
+            }
 
             const allItems = updatedItems || [];
             const totalQty = allItems.reduce((acc, it) => acc + (Number(it.quantity) || 1), 0);
-            const totalCost = allItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.item_cost_price) || 0)), 0);
-            const totalSale = allItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.item_sale_price) || 0)), 0);
+            const totalCost = round2(allItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.item_cost_price) || 0)), 0));
+            const anyPricedSale = allItems.some((it) => it.item_sale_price !== null && it.item_sale_price !== undefined);
+            const totalSale = anyPricedSale
+                ? round2(allItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.item_sale_price) || 0)), 0))
+                : (current.sale_price !== null && current.sale_price !== undefined ? round2(Number(current.sale_price)) : null);
 
             filteredOrderChanges.quantity = totalQty;
-            filteredOrderChanges.total_cost_price = totalCost;
             filteredOrderChanges.cost_price = totalCost;
-            filteredOrderChanges.total_sale_price = totalSale;
             filteredOrderChanges.sale_price = totalSale;
-            filteredOrderChanges.remaining_balance = Math.max(0, totalSale - Number(current.advance_amount || 0));
-            const historicalMoneyReceived = Number(current.money_received || 0);
-            filteredOrderChanges.money_received = historicalMoneyReceived;
-            filteredOrderChanges.amount_due = Math.max(0, Math.round((totalSale - historicalMoneyReceived + Number.EPSILON) * 100) / 100);
-            filteredOrderChanges.payment_status = filteredOrderChanges.amount_due <= 0 ? 'paid' : (historicalMoneyReceived > 0 ? 'partial' : 'unpaid');
+
+            const paymentFields = this.computeUpdatedPaymentFields(current, totalSale);
+            filteredOrderChanges.discount_amount = paymentFields.discount_amount;
+            filteredOrderChanges.final_price = paymentFields.final_price;
+            filteredOrderChanges.money_received = round2(Math.max(0, Number(current.money_received || 0)));
+            filteredOrderChanges.amount_due = paymentFields.amount_due;
+            filteredOrderChanges.payment_status = paymentFields.payment_status;
+            filteredOrderChanges.production_hold = paymentFields.production_hold;
+            filteredOrderChanges.hold_reason = paymentFields.hold_reason;
 
             // If there is a primary item product name, keep furniture_name consistent
             if (allItems.length === 1 && allItems[0].product_name) {
@@ -1742,7 +1906,10 @@ export class MakeOrderService {
             filteredOrderChanges.is_approved = false;
             filteredOrderChanges.rejection_reason = null;
             const { data: latestItems, error: latestItemsError } = await supabase.from('make_order_items').select('*').eq('order_id', orderId).order('id', { ascending: true });
-            if (latestItemsError) return { success: false, error: `Could not read the revised order items: ${latestItemsError.message}` };
+            if (latestItemsError) {
+                await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
+                return { success: false, error: `Could not read the revised order items: ${latestItemsError.message}` };
+            }
             const projectedOrder = { ...current, ...filteredOrderChanges, updated_at: new Date().toISOString() };
             const snapshot = await MakeVersionService.createSnapshot({
                 orderId,
@@ -1752,7 +1919,11 @@ export class MakeOrderService {
                 actorRole,
                 snapshotOverride: { order: projectedOrder, items: latestItems || [], timestamp: new Date().toISOString() }
             });
-            if (!snapshot.success) return { success: false, error: `Could not save revised order v${nextVersion}: ${snapshot.error || 'snapshot failed'}` };
+            if (!snapshot.success) {
+                await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
+                return { success: false, error: `Could not save revised order v${nextVersion}: ${snapshot.error || 'snapshot failed'}` };
+            }
+            createdVersionNumber = nextVersion;
             auditRows.push({
                 order_id: orderId,
                 altered_by: actorName,
@@ -1765,12 +1936,22 @@ export class MakeOrderService {
             });
         }
 
-        // 6. Save audit rows
+        // 6. Save audit rows cleanly (shared timestamp enables exact rollback if header update fails)
         if (auditRows.length > 0) {
-            await supabase.from('make_order_alteration_log').insert(auditRows);
+            persistedAuditTimestamp = new Date().toISOString();
+            const stampedAuditRows = auditRows.map((row) => ({ ...row, altered_at: persistedAuditTimestamp }));
+            const auditRes = await supabase.from('make_order_alteration_log').insert(stampedAuditRows);
+            if (auditRes?.error) {
+                await this.rollbackOrderMutation({
+                    orderId,
+                    originalItems: Array.from(mutatedItemSnapshots.values()),
+                    createdVersionNumber
+                });
+                return { success: false, error: auditRes.error.message || 'Failed to save alteration audit log.' };
+            }
         }
 
-        // 7. Update order header
+        // 7. Update order header atomically (compensating rollback on failure)
         if (Object.keys(filteredOrderChanges).length > 0) {
             filteredOrderChanges.updated_at = new Date().toISOString();
             const { error: updateErr } = await supabase
@@ -1778,7 +1959,15 @@ export class MakeOrderService {
                 .update(filteredOrderChanges)
                 .eq('id', orderId);
 
-            if (updateErr) return { success: false, error: updateErr.message };
+            if (updateErr) {
+                await this.rollbackOrderMutation({
+                    orderId,
+                    originalItems: Array.from(mutatedItemSnapshots.values()),
+                    createdVersionNumber,
+                    auditTimestamp: persistedAuditTimestamp
+                });
+                return { success: false, error: updateErr.message };
+            }
         }
 
         if (designerRevisingApprovedOrder) {

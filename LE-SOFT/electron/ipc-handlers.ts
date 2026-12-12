@@ -18,7 +18,7 @@ try {
     console.warn('[IPC] sharp native module not loaded:', err);
 }
 
-import supabase, { supabaseAdmin, supabaseClient, nasClient, isNasOnline, decryptEmbeddedCredentials, bootstrapPublicClientConfig, reinitSupabaseClients, getNasStorageUrl, getNasStorageCandidates, getCfAccessHeaders, getNasStorageAuthHeaders, loadConfig, saveSupabaseConfig, getDbClients } from './supabase';
+import supabase, { supabaseClient, nasClient, isNasOnline, decryptEmbeddedCredentials, bootstrapPublicClientConfig, reinitSupabaseClients, getNasStorageUrl, getNasStorageCandidates, getCfAccessHeaders, getNasStorageAuthHeaders, loadConfig, saveSupabaseConfig, getDbClients, getNasJwtDiagnostics } from './supabase';
 import { DurableOutboxService } from './services/outbox/DurableOutboxService';
 import { DurableUploadService } from './services/media/DurableUploadService';
 import { SupabaseQuotaManager } from './services/quota/SupabaseQuotaManager';
@@ -41,6 +41,9 @@ import { resolveAuthenticatedProfile } from './services/auth/authenticated-profi
 import { isAuthenticationConnectivityError, isAuthenticationServiceUnavailable } from './services/auth/auth-error-classification';
 import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { MakeCadService } from './services/make/MakeCadService';
+import { MakeOrderService } from './services/make/MakeOrderService';
+import { MakeProductionService } from './services/make/MakeProductionService';
+import { isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
 import { WatchdogService } from './services/WatchdogService';
 import { generateLicenseForMachine } from './services/license-generation';
@@ -48,7 +51,6 @@ import { getRuntimeEnvironment, isLoopbackEndpoint, isNonProductionEnvironment }
 import { toError, isMissingSchemaError } from './utils/postgrestError';
 import { enrichMakeOrders, fetchUserFullNamesById } from './services/make/orderRelations';
 import { buildLedgerNotesWithMetadata, parseLedgerMetadataFromNotes } from './utils/ledgerMetadata';
-import { syncUserCloudProfile } from './utils/userCloudSync';
 import { generateNextProductCode, safeOptionalListQuery } from './utils/productSchema';
 import { buildSchemaSafeBillFields } from './utils/billingSchema';
 
@@ -56,6 +58,26 @@ const BCRYPT_ROUNDS = 12;
 const HOSTINGER_UPLOAD_URL = process.env.HOSTINGER_UPLOAD_URL || 'https://leadingedge.com.bd/api/upload_image.php';
 const HOSTINGER_UPLOAD_SECRET = process.env.HOSTINGER_UPLOAD_SECRET || '';
 const MAX_IMAGE_UPLOAD_BYTES = 500 * 1024;
+
+function quotePostgrestValue(value: unknown): string {
+    const cleaned = String(value ?? '').replace(/[\0\r\n]/g, '');
+    return `"${cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function isUserDataRestrictedPath(filePath: string, approvedRoots: string[]): boolean {
+    try {
+        const resolved = path.resolve(filePath);
+        const userDataRoot = path.resolve(app.getPath('userData'));
+        const isInside = (parent: string, child: string) => {
+            const rel = path.relative(parent, child);
+            return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+        };
+        if (isInside(userDataRoot, resolved)) {
+            return !approvedRoots.some((root) => isInside(path.resolve(root), resolved));
+        }
+    } catch {}
+    return false;
+}
 
 function isAuthenticationDatabaseAccessError(error: any): boolean {
     if (!error || typeof error !== 'object') return false;
@@ -159,7 +181,7 @@ async function uploadOptimizedImage(buffer: Buffer, filenamePrefix: string): Pro
                 const formData = new FormData();
                 formData.append('file', new Blob([new Uint8Array(optimized)], { type: 'image/webp' }), finalFilename);
 
-                const cfHeaders = candidateUrl.startsWith('https://') ? getCfAccessHeaders() : {};
+                const cfHeaders = isApprovedCloudflareTunnelUrl(candidateUrl) ? getCfAccessHeaders() : {};
                 const response = await fetch(`${candidateUrl.replace(/\/$/, '')}/upload`, { 
                     method: 'POST', 
                     body: formData,
@@ -178,37 +200,6 @@ async function uploadOptimizedImage(buffer: Buffer, filenamePrefix: string): Pro
                 }
             } catch {}
         }
-    }
-
-    // Supabase Storage fallback within quota
-    try {
-        const quotaMgr = SupabaseQuotaManager.getInstance();
-        if (quotaMgr.canAcceptStorageUpload(optimized.length)) {
-            const storagePath = `product-images/${finalFilename}`;
-            const { error: sbErr } = await supabase.storage
-                .from('make-order-files')
-                .upload(storagePath, optimized, { contentType: 'image/webp', upsert: false });
-            if (!sbErr) {
-                // Return durable object key for private storage; never an unauthenticated public URL
-                return storagePath;
-            }
-        }
-    } catch {}
-
-    // Upload to Hostinger (legacy fallback only if secret configured)
-    if (HOSTINGER_UPLOAD_SECRET && !isNonProductionEnvironment()) {
-        try {
-            const formData = new FormData();
-            formData.append('secret_key', HOSTINGER_UPLOAD_SECRET);
-            formData.append('image', new Blob([new Uint8Array(optimized)], { type: 'image/webp' }), finalFilename);
-
-            const response = await fetch(HOSTINGER_UPLOAD_URL, { method: 'POST', body: formData, signal: AbortSignal.timeout(10000) });
-            const data = await response.json();
-
-            if (data.success && data.url) {
-                return data.url;
-            }
-        } catch {}
     }
 
     throw new Error('Failed to upload image');
@@ -283,134 +274,19 @@ async function checkLowStockForProduct(productId: number) {
  * It is shown once in a dialog, logged to app.log, then discarded from memory.
  * The only thing stored in the DB is the bcrypt hash.
  */
-function generateFirstTimePassword(): string {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%';
-    const bytes = crypto.randomBytes(16);
-    return Array.from(bytes as Uint8Array)
-        .map((b: number) => chars[b % chars.length])
-        .join('');
+function getScopedAdminNasClient() {
+    return nasClient || null;
+}
+
+function formatRpcErrorMessage(err: any, fallback: string): string {
+    if (!err) return fallback;
+    const raw = String(err.message || err.details || err.hint || '').trim();
+    return raw || fallback;
 }
 
 async function checkAndSeedSuperAdmin() {
-    if (!supabaseAdmin) return;
-    try {
-        const db = supabaseAdmin;
-        const isDevelopment = getRuntimeEnvironment() === 'development';
-        const devPasswordAckPath = path.join(app.getPath('userData'), '.dev-superadmin-password-saved');
-        // ── Step 1: Ensure the Super Admin permission group exists ───────────────
-        // Use the privileged main-process client; anon RLS is intentionally
-        // restricted and cannot create or repair administrator records.
-        const { data: grp, error: groupLookupError } = await db.from('user_groups')
-            .select('id').eq('name', 'Super Admin').maybeSingle();
-        if (groupLookupError) throw groupLookupError;
-        let groupId = grp?.id;
-        if (!grp) {
-            // All permissions granted to Super Admin
-            const allPerms = {
-                can_create_user: true, can_delete_user: true, can_edit_user: true, can_edit_groups: true,
-                can_create_bill: true, can_alter_bill: true, can_delete_bill: true,
-                can_create_order: true, can_alter_order: true, can_view_payroll: true, can_approve_leave: true,
-                read_purchase_requisition: true, create_purchase_requisition: true, approve_store_requisition: true,
-                add_purchase_estimates: true, audit_purchase_requisition: true, director_approve_purchase_requisition: true,
-                purchase_requisition: true, receive_purchase_requisition: true, complete_purchase_requisition: true,
-                view_purchase_requisition_pricing: true, view_purchase_requisition_audit: true,
-                read_product_ledger: true, manage_product_attributes: true, manage_product_model_rules: true,
-                create_imported_products: true, edit_product_information: true,
-            };
-            const { data: newGrp, error: groupInsertError } = await db.from('user_groups')
-                .upsert({ name: 'Super Admin', description: 'Full administrative access to all features. Super Admin only.', permissions: allPerms }, { onConflict: 'name' })
-                .select('id').single();
-            if (groupInsertError) throw groupInsertError;
-            groupId = newGrp?.id;
-        }
-        if (!groupId) throw new Error('Super Admin permission group could not be resolved.');
-
-        // ── Step 2: Check if the superadmin user already exists ──────────────────
-        // username 'sabbirsuperadmin' is the fixed structural identifier for this account.
-        const { data: existing, error: userLookupError } = await db.from('users')
-            .select('id,password_hash,auth_id,email')
-            .eq('username', 'sabbirsuperadmin')
-            .maybeSingle();
-        if (userLookupError) throw userLookupError;
-
-        const acknowledgedLocalPassword = !isDevelopment || fs.existsSync(devPasswordAckPath);
-        const passwordHashHealthy = Boolean(existing?.password_hash?.startsWith('$2'));
-        if (existing && passwordHashHealthy && acknowledgedLocalPassword) return;
-
-        // Create or repair both sides of the account. Supabase Auth's signup
-        // trigger may create the profile row first; the service-role upsert
-        // below then fills all app fields despite anon RLS restrictions.
-        const generatedPassword = generateFirstTimePassword();
-        const generatedHash = await bcrypt.hash(generatedPassword, BCRYPT_ROUNDS);
-        const email = 'sabbirsuperadmin@lesoft.local';
-        let authUserId = existing?.auth_id || null;
-
-        if (authUserId) {
-            const { error: authUpdateError } = await db.auth.admin.updateUserById(authUserId, { password: generatedPassword });
-            if (authUpdateError) throw authUpdateError;
-        } else {
-            const { data: authUser, error: authCreateError } = await db.auth.admin.createUser({
-                email,
-                password: generatedPassword,
-                email_confirm: true,
-                user_metadata: { username: 'sabbirsuperadmin', full_name: 'Super Admin', role: 'superadmin' },
-            });
-            if (!authCreateError && authUser?.user) {
-                authUserId = authUser.user.id;
-            } else {
-                const { data: authList, error: authListError } = await db.auth.admin.listUsers({ page: 1, perPage: 1000 });
-                if (authListError) throw authCreateError || authListError;
-                const matchingAuthUser = authList.users.find((candidate) => candidate.email?.toLowerCase() === email.toLowerCase());
-                if (!matchingAuthUser) throw authCreateError || new Error('Super Admin Auth account could not be resolved.');
-                const { error: authUpdateError } = await db.auth.admin.updateUserById(matchingAuthUser.id, { password: generatedPassword });
-                if (authUpdateError) throw authUpdateError;
-                authUserId = matchingAuthUser.id;
-            }
-        }
-
-        const encryptedProfile = encryptObject({
-            full_name: 'Super Administrator',
-            email,
-            phone: '',
-        });
-        const { error: profileError } = await db.from('users').upsert({
-            auth_id: authUserId,
-            username: 'sabbirsuperadmin',
-            role: 'superadmin',
-            group_id: groupId,
-            password_hash: generatedHash,
-            is_active: 1,
-            ...encryptedProfile,
-        }, { onConflict: 'username' });
-        if (profileError) throw profileError;
-
-        console.log(existing ? '[SEED] Super Admin Auth and profile credentials repaired.' : '[SEED] Super Admin account created with encrypted profile.');
-        const allWindows = BrowserWindow.getAllWindows();
-        const targetWindow = allWindows.length > 0 ? allWindows[0] : undefined;
-        const result = await dialog.showMessageBox(targetWindow || {} as any, {
-            type: existing ? 'warning' : 'info',
-            title: existing ? 'LE-SOFT — Development Account Recovery' : 'LE-SOFT — First Launch Setup',
-            message: existing ? 'Local Super Admin Password Refreshed' : 'Super Admin Account Created',
-            detail: [
-                isDevelopment
-                    ? 'This account belongs only to the isolated local development database.'
-                    : 'A secure random password has been generated for the superadmin account.',
-                '',
-                'Username: sabbirsuperadmin',
-                `Password: ${generatedPassword}`,
-                '',
-                'Save the password securely before continuing. It is not written to application logs.',
-            ].join('\n'),
-            buttons: ['I have saved my password — Continue'],
-            defaultId: 0,
-            noLink: true,
-        });
-        if (isDevelopment && result.response === 0) {
-            fs.writeFileSync(devPasswordAckPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
-        }
-    } catch (e: any) {
-        console.warn('[SEED] Super Admin seeder skipped:', e.message);
-    }
+    // Desktop builds must not carry service_role keys or seed privileged accounts locally.
+    console.log('[SEED] Skipping desktop superadmin auto-seeding (server-side provisioned without desktop service_role).');
 }
 
 // ── Brute-force helpers (re-exported from main or duplicated) ────────────────
@@ -605,11 +481,10 @@ export function registerHandlers() {
     // ═══ DATABASE HEALTH ═════════════════════════════════════════════════════
     ipcMain.handle('ping-supabase', async () => {
         try {
-            const { data: authState, error: authError } = await supabase.auth.getSession();
-            if (authError || !authState.session?.access_token) {
-                return { connected: false, error: 'Sign in to verify private Supabase database access.' };
+            if (!nasClient) {
+                return { connected: false, error: 'TrueNAS PostgREST client is not configured.' };
             }
-            const { error } = await supabase.from('users').select('id').limit(1);
+            const { error } = await nasClient.from('companies').select('id').limit(1);
             if (error) return { connected: false, error: error.message };
             return { connected: true };
         } catch (e: any) {
@@ -825,6 +700,7 @@ export function registerHandlers() {
     // ═══ GROUPS ══════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-groups', async () => {
+        requireSession();
         const { data, error } = await supabase.from('groups').select('*, parent:groups!parent_group_id(name)').order('name');
         if (error) throw error;
         return decryptRows(data || []).map((g: any) => ({ ...g, parent_name: g.parent?.name || null }));
@@ -906,6 +782,7 @@ export function registerHandlers() {
     // ═══ LEDGERS ═════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-ledgers', async () => {
+        requireSession();
         const { data, error } = await supabase.from('ledgers').select('*, group:groups(name)').order('name');
         if (error) throw toError(error, 'Failed to fetch ledgers.');
         return decryptRows(data || []).map((l: any) => {
@@ -975,6 +852,7 @@ export function registerHandlers() {
     // ═══ VOUCHERS ════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-vouchers', async () => {
+        requireSession();
         const { data, error } = await supabase.from('vouchers').select('*, voucher_entries(ledger_id, amount, type, ledger:ledgers(name))').order('date', { ascending: false }).order('id', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []).map((v: any) => ({ ...v, particulars: v.voucher_entries?.map((e: any) => e.ledger?.name).filter(Boolean).join(', ') || '' }));
@@ -988,13 +866,39 @@ export function registerHandlers() {
         const { voucherType, voucherDate, narration, rows } = voucher;
         const { data: maxRow } = await supabase.from('vouchers').select('voucher_number').eq('voucher_type', voucherType).order('id', { ascending: false }).limit(1).maybeSingle();
         const voucherNumber = String((parseInt(maxRow?.voucher_number || '0') || 0) + 1);
-        const totalAmount = (rows || []).reduce((s: number, r: any) => s + (Number(r.debit) || 0), 0);
+        const rowsList = Array.isArray(rows) ? rows : [];
+        if (rowsList.length > 0) {
+            for (const r of rowsList) {
+                const debitVal = Number(r?.debit || 0);
+                const creditVal = Number(r?.credit || 0);
+                if (!Number.isFinite(debitVal) || !Number.isFinite(creditVal) || debitVal < 0 || creditVal < 0) {
+                    throw new Error('Voucher entry amounts must be finite non-negative numbers.');
+                }
+            }
+            const totalDebit = rowsList.reduce((s: number, r: any) => s + (r.type === 'Dr' ? (Number(r.debit) || 0) : 0), 0);
+            const totalCredit = rowsList.reduce((s: number, r: any) => s + (r.type === 'Cr' ? (Number(r.credit) || 0) : 0), 0);
+            if (Math.abs(totalDebit - totalCredit) > 0.01) {
+                throw new Error(`Voucher entries are unbalanced (Debit: ${totalDebit.toFixed(2)}, Credit: ${totalCredit.toFixed(2)}).`);
+            }
+        }
+        const totalAmount = rowsList.reduce((s: number, r: any) => s + (Number(r.debit) || 0), 0) || Number(voucher?.total_amount) || 0;
+        if (!Number.isFinite(totalAmount) || totalAmount < 0) {
+            throw new Error('Voucher total_amount must be a finite non-negative number.');
+        }
         const { data: vData, error: vErr } = await supabase.from('vouchers').insert({ voucher_type: voucherType, voucher_number: voucherNumber, date: voucherDate, narration, total_amount: totalAmount, company_id: 1 }).select('id').single();
         if (vErr) throw vErr;
-        for (const row of (rows || [])) {
-            const { data: lRow } = await supabase.from('ledgers').select('id').eq('name', row.particulars).maybeSingle();
-            const amount = row.type === 'Dr' ? Number(row.debit) : Number(row.credit);
-            await supabase.from('voucher_entries').insert({ voucher_id: vData.id, ledger_id: lRow?.id || null, amount, type: row.type });
+        try {
+            for (const row of rowsList) {
+                const { data: lRow, error: lErr } = await supabase.from('ledgers').select('id').eq('name', row.particulars).maybeSingle();
+                if (lErr) throw lErr;
+                const amount = row.type === 'Dr' ? Number(row.debit) : Number(row.credit);
+                const { error: entryErr } = await supabase.from('voucher_entries').insert({ voucher_id: vData.id, ledger_id: lRow?.id || null, amount, type: row.type });
+                if (entryErr) throw entryErr;
+            }
+        } catch (entryInsertErr) {
+            await supabase.from('voucher_entries').delete().eq('voucher_id', vData.id);
+            await supabase.from('vouchers').delete().eq('id', vData.id);
+            throw entryInsertErr;
         }
         await writeAuditLog({
             module: 'Accounts',
@@ -1029,6 +933,7 @@ export function registerHandlers() {
     // ═══ VOUCHER TYPES ═══════════════════════════════════════════════════════════
 
     ipcMain.handle('get-voucher-types', async () => {
+        const session = requireSession();
         try {
             const { data, error } = await supabase.from('voucher_types').select('*').order('name');
             if (error) {
@@ -1057,6 +962,9 @@ export function registerHandlers() {
                     { name: 'Credit Note', description: 'Sales returns', is_active: true, company_id: 1 },
                     { name: 'Debit Note', description: 'Purchase returns', is_active: true, company_id: 1 }
                 ];
+                if (!isSessionAdminOrSuper(session) && !['manager', 'accountant'].includes((session.role || '').toLowerCase())) {
+                    return defaultTypes.map((t, idx) => ({ id: idx + 1, ...t }));
+                }
                 const { data: seeded, error: seedError } = await supabase.from('voucher_types').insert(defaultTypes).select('*');
                 if (seedError) {
                     console.error('Error seeding default voucher types:', seedError);
@@ -1146,6 +1054,7 @@ export function registerHandlers() {
     // ═══ INVENTORY — UNITS ═══════════════════════════════════════════════════════
 
     ipcMain.handle('get-units', async () => {
+        requireSession();
         const { data, error } = await supabase.from('units').select('*').order('name');
         if (error) throw error;
         return decryptRows(data || []);
@@ -1190,6 +1099,7 @@ export function registerHandlers() {
     // ═══ INVENTORY — STOCK GROUPS ════════════════════════════════════════════════
 
     ipcMain.handle('get-stock-groups', async () => {
+        requireSession();
         const { data: groupsData, error: groupsError } = await supabase.from('stock_groups').select('*, parent:stock_groups!parent_id(name)').order('name');
         if (groupsError) throw groupsError;
 
@@ -1287,6 +1197,7 @@ export function registerHandlers() {
     // ═══ INVENTORY — STOCK ITEMS ═════════════════════════════════════════════════
 
     ipcMain.handle('get-stock-items', async () => {
+        requireSession();
         const { data, error } = await supabase.from('stock_items').select('*, group:stock_groups(name), unit:units(name,symbol)').order('name');
         if (error) throw error;
         return decryptRows(data || []).map((i: any) => ({ ...i, group_name: i.group?.name || null, unit_name: i.unit?.name || null, unit_symbol: i.unit?.symbol || null }));
@@ -1362,6 +1273,7 @@ export function registerHandlers() {
     // ═══ DASHBOARD ════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-dashboard-stats', async () => {
+        requireSession();
         try {
             const [ledgers, groups, stockItems, products, bills, recentV] = await Promise.all([
                 supabase.from('ledgers').select('id'),
@@ -1400,6 +1312,7 @@ export function registerHandlers() {
     // ═══ PRODUCTS ════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-godowns', async () => {
+        requireSession();
         const { data, error } = await supabase.from('godowns').select('*').order('name');
         if (error) throw error;
         return decryptRows(data || []);
@@ -1475,6 +1388,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-products', async (_e, filterOpts?: { includeStashed?: boolean }) => {
+        requireSession();
         // Fetch all products in chunks if they exceed 1000 (Supabase limit)
         let allData: any[] = [];
         let from = 0;
@@ -1543,6 +1457,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product', async (_e, id: number) => {
+        requireSession();
         const { data, error } = await supabase
             .from('products')
             .select('*, unit:units(name,symbol), group:stock_groups(name)')
@@ -1737,6 +1652,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-ledger-detail', async (_e, id: number) => {
+        requireSession();
         const product = await (async () => {
             const { data, error } = await supabase
                 .from('products')
@@ -1840,6 +1756,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-requisition-summary', async (_e, productId: number, filters?: any) => {
+        requireSession();
         const id = Number(productId);
         if (!Number.isFinite(id) || id <= 0) throw new Error('Valid product ID is required.');
 
@@ -1908,6 +1825,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-model-rules', async () => {
+        requireSession();
         try {
             const { data, error } = await supabase
                 .from('product_model_rules')
@@ -1927,6 +1845,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-origins', async () => {
+        requireSession();
         const { data, error } = await supabase
             .from('product_origins')
             .select('*')
@@ -2057,6 +1976,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-attributes', async () => {
+        requireSession();
         const { data, error } = await supabase.from('product_attributes').select('*').order('name');
         if (error) throw error;
         return data || [];
@@ -2093,6 +2013,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-damaged-goods', async () => {
+        requireSession();
         const { data, error } = await supabase
             .from('damaged_goods')
             .select('*, product:products(id,name,sku,quantity,unit:units(symbol,name),group:stock_groups(name)), requisition:purchase_requisitions(id,requisition_number,status)')
@@ -2319,6 +2240,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-price-history', async () => {
+        requireSession();
         const { data, error } = await supabase.from('product_price_history').select('*, products(name, sku)').order('created_at', { ascending: false });
         if (error) {
             if (isMissingSchemaError(error)) return [];
@@ -2328,8 +2250,9 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('search-products-detailed', async (_e, query: string) => {
+        requireSession();
         if (!query || query.trim().length < 1) return [];
-        const q = `%${query}%`;
+        const q = quotePostgrestValue(`%${query.trim()}%`);
         const { data, error } = await supabase
             .from('products')
             .select('*, unit:units(symbol), group:stock_groups(name)')
@@ -2348,11 +2271,12 @@ export function registerHandlers() {
     // ═══ BILLING / POS ═══════════════════════════════════════════════════════════
 
     ipcMain.handle('search-billing-customers', async (_e, query: string) => {
+        requireSession();
         // Try cache first for instant response
         const cached = cache.search('billing_customers', ['name', 'phone'], query);
         if (cached) return cached.slice(0, 15);
         // Cache miss — fall back to Supabase (data comes back encrypted, decrypt it)
-        const q = `%${query}%`;
+        const q = quotePostgrestValue(`%${(query || '').trim()}%`);
         const { data } = await supabase.from('billing_customers').select('*').or(`phone.ilike.${q},name.ilike.${q}`).order('name').limit(15);
         return decryptRows(data || []);
     });
@@ -2646,6 +2570,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-bills', async () => {
+        requireSession();
         const { data, error } = await supabase
             .from('bills')
             .select('*, customer:billing_customers(name,phone)')
@@ -2663,6 +2588,7 @@ export function registerHandlers() {
 
 
     ipcMain.handle('get-bill-details', async (_e, billId: number) => {
+        requireSession();
         const { data: bill } = await supabase.from('bills').select('*, customer:billing_customers(name,phone,email,address)').eq('id', billId).maybeSingle();
         if (!bill) return null;
         const { data: items } = await supabase.from('bill_items').select('*, product:products(image_path)').eq('bill_id', billId);
@@ -2716,8 +2642,9 @@ export function registerHandlers() {
             }
         }
 
-        // 4. Delete items and bill
-        await supabase.from('bill_items').delete().eq('bill_id', billId);
+        // 4. Delete items and bill (checking errors explicitly so partial failures surface cleanly)
+        const { error: itemsDeleteError } = await supabase.from('bill_items').delete().eq('bill_id', billId);
+        if (itemsDeleteError) throw itemsDeleteError;
         const { error } = await supabase.from('bills').delete().eq('id', billId);
         
         if (error) throw error;
@@ -2733,6 +2660,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-customer-bills', async (_e, customerId: number) => {
+        requireSession();
         const { data, error } = await supabase
             .from('bills')
             .select('id, invoice_number, grand_total, created_at')
@@ -2843,6 +2771,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-bill-audit', async (_e, billId: number) => {
+        requireSession();
         const { data } = await supabase.from('bill_audit').select('*').eq('bill_id', billId).order('changed_at', { ascending: false });
         return decryptRows(data || []);
     });
@@ -2856,12 +2785,12 @@ export function registerHandlers() {
         const caller = session.username;
 
         let query = supabase.from('billing_customers').select('*').order('name');
-        if (!seeAll && caller) {
+        if (!seeAll) {
+            if (!caller) return [];
             const { data: bills } = await supabase.from('bills').select('customer_id').eq('billed_by', caller).not('customer_id', 'is', null);
             const custIds = [...new Set((bills || []).map((b: any) => b.customer_id).filter(Boolean))];
-            if (custIds.length > 0) {
-                query = query.in('id', custIds);
-            }
+            if (custIds.length === 0) return [];
+            query = query.in('id', custIds);
         }
         const { data: customers, error } = await query.limit(500);
         if (error) throw error;
@@ -2894,27 +2823,60 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-customer-ledger-detail', async (_e, customerId: number) => {
+        requireSession();
         const [custRes, billsRes, paymentsRes, addressesRes, exchangesRes, quotationsRes] = await Promise.all([
             supabase.from('billing_customers').select('*').eq('id', customerId).maybeSingle(),
             supabase.from('bills').select('id, invoice_number, grand_total, created_at, billed_by').eq('customer_id', customerId).order('created_at', { ascending: false }),
             supabase.from('customer_payments').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
             supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
             supabase.from('exchange_orders').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
-            supabase.from('quotations').select('id, quotation_number, grand_total, created_at').eq('customer_id', customerId).order('created_at', { ascending: false }).limit(20),
+            supabase.from('quotations').select('id, quote_number, quote_date, valid_until, company_name, customer_name, customer_mobile, customer_email, grand_total, status, created_at').order('created_at', { ascending: false }).limit(500),
         ]);
+
+        if (quotationsRes.error) {
+            console.warn('[CRM] Failed to load customer quotations:', quotationsRes.error.message);
+        }
 
         if (!custRes.data) return null;
         const cust = custRes.data;
-        const decryptedPhone = decryptField(cust.phone) || cust.phone;
+        const decryptedName = String(decryptField(cust.name) || cust.name || '').trim().toLowerCase();
+        const decryptedPhone = String(decryptField(cust.phone) || cust.phone || '').trim();
+        const decryptedEmail = String(decryptField(cust.email) || cust.email || '').trim().toLowerCase();
+        const normalizePhone = (value: string) => {
+            const digits = String(value || '').replace(/\D+/g, '');
+            return digits.length > 10 ? digits.slice(-10) : digits;
+        };
+        const custPhoneNorm = normalizePhone(decryptedPhone);
+        const matchedQuotations = (quotationsRes.data || [])
+            .map((q: any) => decryptObject(q))
+            .filter((q: any) => {
+                const qPhoneNorm = normalizePhone(q.customer_mobile || '');
+                if (custPhoneNorm && qPhoneNorm) {
+                    return qPhoneNorm === custPhoneNorm;
+                }
+                const qEmail = String(q.customer_email || '').trim().toLowerCase();
+                if (decryptedEmail && qEmail) {
+                    return qEmail === decryptedEmail;
+                }
+                const qName = String(q.customer_name || '').trim().toLowerCase();
+                return Boolean(decryptedName && qName && qName === decryptedName && (!custPhoneNorm || !qPhoneNorm));
+            })
+            .slice(0, 20)
+            .map((q: any) => ({
+                ...q,
+                quote_number: q.quote_number || q.quotation_number || '',
+                quotation_number: q.quote_number || q.quotation_number || '',
+            }));
 
         let makeQuery = supabase.from('make_orders')
             .select('*, items:make_order_items(*)')
             .order('created_at', { ascending: false });
 
+        const safeCustId = Number(customerId);
         if (decryptedPhone) {
-            makeQuery = makeQuery.or(`customer_id.eq.${customerId},customer_phone.eq.${decryptedPhone},customer_phone.eq.${cust.phone}`);
+            makeQuery = makeQuery.or(`customer_id.eq.${safeCustId},customer_phone.eq.${quotePostgrestValue(decryptedPhone)},customer_phone.eq.${quotePostgrestValue(cust.phone)}`);
         } else {
-            makeQuery = makeQuery.eq('customer_id', customerId);
+            makeQuery = makeQuery.eq('customer_id', safeCustId);
         }
         const { data: makeOrders } = await makeQuery;
 
@@ -2930,7 +2892,7 @@ export function registerHandlers() {
             payments: (paymentsRes.data || []).map((p: any) => decryptObject(p)),
             addresses: (addressesRes.data || []).map((a: any) => decryptObject(a)),
             exchanges: (exchangesRes.data || []).map((e: any) => decryptObject(e)),
-            quotations: (quotationsRes.data || []).map((q: any) => decryptObject(q)),
+            quotations: matchedQuotations,
             make_orders: decryptRows(makeOrders || []),
         };
     });
@@ -2983,26 +2945,34 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Admin or Super Admin access required');
         }
-        const actor = session.fullName || session.username;
+        const parsedCustomerId = Number(customerId);
+        if (!Number.isInteger(parsedCustomerId) || parsedCustomerId < 1) {
+            throw new Error('Valid customer ID is required.');
+        }
 
-        // Nullify customer_id on bills (convert to walk-in) before deleting customer
-        await supabase.from('bills').update({ customer_id: null }).eq('customer_id', customerId);
-        // Delete cascades handle customer_payments, customer_addresses automatically (ON DELETE CASCADE)
-        const { error } = await supabase.from('billing_customers').delete().eq('id', customerId);
-        if (error) throw error;
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            throw new Error('NAS primary PostgREST connection is required for customer deletion (desktop service_role keys are prohibited).');
+        }
+        if (!opToken) {
+            throw new Error('Unauthorized: Server-verified operator session token required.');
+        }
+
+        const { error } = await nas.rpc('erp_delete_billing_customer', {
+            p_session_token: opToken,
+            p_customer_id: parsedCustomerId,
+        });
+        if (error) {
+            throw new Error(formatRpcErrorMessage(error, 'Failed to delete billing customer.'));
+        }
+
+        cache.invalidate('billing_customers');
         try {
             BrowserWindow.getAllWindows().forEach(win => {
                 if (!win.isDestroyed()) win.webContents.send('data-updated', 'billing_customers');
             });
         } catch { }
-        await writeAuditLog({
-            module: 'CRM',
-            action: 'DELETE',
-            entity_type: 'billing_customer',
-            entity_id: customerId,
-            description: `Deleted billing customer #${customerId}`,
-            performed_by: actor,
-        });
         return { success: true };
     });
 
@@ -3013,8 +2983,18 @@ export function registerHandlers() {
         const actor = session.fullName || session.username || 'Admin';
         const { customer_id, original_bill_id, returned_items, new_items } = exchange || {};
 
-        const totalReturnValue = (returned_items || []).reduce((s: number, i: any) => s + (Number(i.amount) || 0), 0);
-        const totalNewValue = (new_items || []).reduce((s: number, i: any) => s + (Number(i.amount) || 0), 0);
+        const returnedList = Array.isArray(returned_items) ? returned_items : [];
+        const newList = Array.isArray(new_items) ? new_items : [];
+        for (const item of [...returnedList, ...newList]) {
+            const qty = Number(item?.quantity ?? 1);
+            const amt = Number(item?.amount ?? 0);
+            if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(amt) || amt < 0) {
+                throw new Error('Exchange item quantity must be positive and amount must be finite non-negative.');
+            }
+        }
+
+        const totalReturnValue = returnedList.reduce((s: number, i: any) => s + (Number(i.amount) || 0), 0);
+        const totalNewValue = newList.reduce((s: number, i: any) => s + (Number(i.amount) || 0), 0);
         const differenceAmount = totalNewValue - totalReturnValue;
 
         const { data: order, error } = await supabase.from('exchange_orders').insert({
@@ -3096,6 +3076,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-exchange-orders', async () => {
+        requireSession();
         const { data, error } = await supabase
             .from('exchange_orders')
             .select('*, customer:billing_customers(name, phone), bill:bills!exchange_orders_bill_id_fkey(invoice_number)')
@@ -3110,6 +3091,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-exchange-details', async (_e, id: number) => {
+        requireSession();
         const { data: order, error } = await supabase
             .from('exchange_orders')
             .select('*, customer:billing_customers(name, phone)')
@@ -3129,6 +3111,7 @@ export function registerHandlers() {
     // ═══ PURCHASE BILLS ═══════════════════════════════════════════════════════════
 
     ipcMain.handle('get-purchase-bills', async () => {
+        requireSession();
         const { data, error } = await supabase.from('purchase_bills').select('*, supplier:ledgers(name)').order('bill_date', { ascending: false }).order('id', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []).map((b: any) => ({ ...b, supplier_name: b.supplier?.name || null }));
@@ -3180,59 +3163,47 @@ export function registerHandlers() {
 
     // ═══ CHANGE PASSWORD ══════════════════════════════════════════════════════
     ipcMain.handle('change-password', async (_e, data: { id: number; currentPassword: string; newPassword: string }) => {
+        const session = requireSession();
         const id = Number(data?.id);
+        if (!isSessionSuperadmin(session) && !isSessionAdminOrSuper(session) && Number(session.userId) !== id) {
+            return { success: false, error: 'Unauthorized: Cannot change another user password.' };
+        }
         const currentPassword = typeof data?.currentPassword === 'string' ? data.currentPassword : '';
         const newPassword = typeof data?.newPassword === 'string' ? data.newPassword : '';
-        if (!id || !currentPassword || newPassword.length < 4) return { success: false, error: 'New password must be at least 4 characters' };
-
-        // 1. Fetch user using privileged backend client if available (bypassing column-level restrictions on password_hash)
-        const privilegedDb = supabaseAdmin || supabase;
-        const { data: row } = await privilegedDb.from('users').select('id, password_hash, email, username').eq('id', id).maybeSingle();
-        if (!row) return { success: false, error: 'User not found' };
-
-        const stored = row.password_hash || '';
-        let matches = false;
-
-        if (stored === 'managed_by_supabase_auth') {
-            // Verify with Supabase Auth via temporary sign-in
-            const emailToUse = row.email || (row.username?.includes('@') ? row.username : `${row.username}@lesoft.local`);
-            const { error: authErr } = await supabase.auth.signInWithPassword({
-                email: emailToUse,
-                password: currentPassword
-            });
-            matches = !authErr;
-        } else {
-            // Verify with local bcrypt hash
-            matches = (stored.startsWith('$2b$') || stored.startsWith('$2a$')) 
-                ? await bcrypt.compare(currentPassword, stored) 
-                : stored === currentPassword;
+        if (!id || newPassword.length < 4) return { success: false, error: 'New password must be at least 4 characters' };
+        if (Number(session.userId) === id && !currentPassword) {
+            return { success: false, error: 'Current password is required' };
         }
 
-        if (!matches) return { success: false, error: 'Incorrect current password' };
-
-        // 2. Hash new password and update BOTH local profile and Auth
-        const newHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-        
-        // Update users table using privileged client
-        const { error: dbErr } = await privilegedDb.from('users').update({ password_hash: newHash }).eq('id', id);
-        if (dbErr) throw dbErr;
-
-        // Sync to Auth if auth_id exists
-        try {
-            const { data: prof } = await privilegedDb.from('users').select('auth_id').eq('id', id).single();
-            if (prof?.auth_id && supabaseAdmin) {
-                await supabaseAdmin.auth.admin.updateUserById(prof.auth_id, { password: newPassword });
-            }
-        } catch (e) {
-            console.error("Auth password sync failed during profile change-password", e);
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            return { success: false, error: 'NAS primary PostgREST connection is required to change password.' };
+        }
+        if (!opToken) {
+            return { success: false, error: 'Unauthorized: Server-verified operator session token required.' };
         }
 
-        const websiteSync = await publishUserToWebsite({
-            operation: 'update',
-            softwareUserId: id,
-            username: row.username,
-            password: newPassword,
+        const { data: rpcData, error: rpcError } = await nas.rpc('erp_change_user_password', {
+            p_session_token: opToken,
+            p_target_user_id: id,
+            p_current_password: currentPassword || null,
+            p_new_password: newPassword,
         });
+        if (rpcError || (rpcData && (rpcData as any).success === false)) {
+            const errObj = rpcError || { message: (rpcData as any)?.message || (rpcData as any)?.error_code };
+            return { success: false, error: formatRpcErrorMessage(errObj, 'Failed to change password.') };
+        }
+
+        const { data: safeProfile } = await supabase.from('users').select('username').eq('id', id).maybeSingle();
+        const websiteSync = safeProfile?.username
+            ? await publishUserToWebsite({
+                operation: 'update',
+                softwareUserId: id,
+                username: safeProfile.username,
+                password: newPassword,
+            })
+            : { success: true, skipped: true, message: 'Password updated on NAS; username lookup unavailable for website sync.' };
 
         return { success: true, websiteSync };
     });
@@ -3242,6 +3213,7 @@ export function registerHandlers() {
 
     // ═══ USERS ════════════════════════════════════════════════════════════════
     ipcMain.handle('get-users', async () => {
+        requireSession();
         const { data, error } = await supabase.from('users').select('id,username,full_name,role,email,phone,is_active,created_at,group_id').order('created_at', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []);
@@ -3262,10 +3234,9 @@ export function registerHandlers() {
         previousGroupName?: string;
     }): Promise<{ success: boolean; message?: string; skipped?: boolean; details?: any }> => {
         try {
-            const { data: authState, error: authError } = await supabase.auth.getSession();
-            const accessToken = authState?.session?.access_token;
-            if (authError || !accessToken) {
-                return { success: false, message: 'No active Supabase staff session is available for secure website sync.' };
+            const opToken = SessionManager.getOperatorSessionToken();
+            if (!opToken) {
+                return { success: false, message: 'No active TrueNAS operator session token is available for secure website sync.' };
             }
 
             const postData = JSON.stringify(userPayload);
@@ -3280,7 +3251,8 @@ export function registerHandlers() {
                     headers: {
                         'Content-Type': 'application/json',
                         'Content-Length': Buffer.byteLength(postData),
-                        'Authorization': `Bearer ${accessToken}`,
+                        'X-LE-Operator-Token': opToken,
+                        'Authorization': `Bearer ${opToken}`,
                         'User-Agent': 'LE-SOFT-Desktop'
                     },
                     timeout: 10000
@@ -3319,7 +3291,7 @@ export function registerHandlers() {
     };
 
     ipcMain.handle('create-user', async (_e, user) => {
-        const { username, password, fullName, role, groupId, email, phone } = user;
+        const { username, password, fullName, role, groupId, email, phone } = user || {};
         const session = requireSession();
         const reqRole = (session.role || '').toLowerCase();
         const isAdminOrSuper = reqRole === 'superadmin' || reqRole === 'admin';
@@ -3337,130 +3309,32 @@ export function registerHandlers() {
 
         const cleanUsername = username.trim();
         const emailToUse = email?.trim() || (cleanUsername.includes('@') ? cleanUsername : `${cleanUsername}@lesoft.local`);
+        const parsedGroupId = (groupId !== undefined && groupId !== null && groupId !== '') ? parseInt(groupId as any, 10) : null;
 
-        const bcrypt = require('bcryptjs');
-        const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-        const parsedGroupId = (groupId !== undefined && groupId !== null && groupId !== '') ? parseInt(groupId as any) : null;
-
-        // 1. Resolve group name from active DB (TrueNAS) for cross-db group mapping
-        let groupName: string | null = null;
-        if (parsedGroupId) {
-            try {
-                const { data: grp } = await supabase.from('user_groups').select('name').eq('id', parsedGroupId).maybeSingle();
-                if (grp?.name) groupName = grp.name;
-            } catch {}
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            return { success: false, error: 'NAS primary PostgREST connection is required to create users (desktop service_role keys are prohibited).' };
+        }
+        if (!opToken) {
+            return { success: false, error: 'Unauthorized: Server-verified operator session token required.' };
         }
 
-        let authUserId: string | null = null;
-
-        // 2. Provision / Sync in Supabase Auth & Cloud profile if supabaseAdmin is available
-        if (supabaseAdmin) {
-            try {
-                const { data: authData, error: authError } = await supabaseAdmin.auth.admin.createUser({
-                    email: emailToUse,
-                    password: password,
-                    email_confirm: true,
-                    user_metadata: { username: cleanUsername, full_name: fullName || cleanUsername, role: role || 'operator' }
-                });
-
-                if (authData?.user) {
-                    authUserId = authData.user.id;
-                } else if (authError) {
-                    // Check if user already exists in Supabase Auth
-                    const { data: existingSbUser } = await supabaseAdmin.from('users').select('auth_id').eq('email', emailToUse).maybeSingle();
-                    if (existingSbUser?.auth_id) {
-                        authUserId = existingSbUser.auth_id;
-                    }
-                    if (authUserId) {
-                        try {
-                            await supabaseAdmin.auth.admin.updateUserById(authUserId, {
-                                password: password,
-                                user_metadata: { username: cleanUsername, full_name: fullName || cleanUsername, role: role || 'operator' }
-                            });
-                        } catch {}
-                    }
-                }
-
-                // Update Supabase Cloud profile if auth user is known
-                if (authUserId) {
-                    let sbGroupId: number | null = null;
-                    if (groupName) {
-                        const { data: sbGrp } = await supabaseAdmin.from('user_groups').select('id').eq('name', groupName).maybeSingle();
-                        if (sbGrp?.id) sbGroupId = sbGrp.id;
-                    }
-                    const profileRes = await syncUserCloudProfile(supabaseAdmin, {
-                        authUserId,
-                        username: cleanUsername,
-                        groupId: sbGroupId,
-                        phone: phone || '',
-                        email: emailToUse,
-                        role: role || 'operator',
-                        fullName: fullName || cleanUsername,
-                    });
-                    if (!profileRes.success) {
-                        console.warn('[CREATE USER] Supabase Cloud public profile update warning:', profileRes.error);
-                    }
-                }
-            } catch (err: any) {
-                console.warn('[CREATE USER] Supabase Auth step skipped/errored:', err.message);
-            }
+        const { data: rpcRes, error: rpcErr } = await nas.rpc('erp_create_user', {
+            p_session_token: opToken,
+            p_username: cleanUsername,
+            p_password: String(password),
+            p_full_name: fullName || cleanUsername,
+            p_role: role || 'operator',
+            p_group_id: Number.isInteger(parsedGroupId) ? parsedGroupId : null,
+            p_email: emailToUse,
+            p_phone: phone || '',
+        });
+        if (rpcErr) {
+            return { success: false, error: formatRpcErrorMessage(rpcErr, 'Failed to create user.') };
         }
 
-        // 3. ALWAYS insert or update user in the ACTIVE database (TrueNAS)
-        const { data: existingLocalUser } = await supabase.from('users')
-            .select('id, auth_id')
-            .or(`username.eq.${cleanUsername},email.eq.${emailToUse}`)
-            .maybeSingle();
-
-        let finalUserId: number;
-
-        if (existingLocalUser) {
-            const updatePayload: any = {
-                full_name: fullName || cleanUsername,
-                role: role || 'operator',
-                group_id: parsedGroupId,
-                phone: phone || '',
-                email: emailToUse,
-                password_hash: passwordHash,
-                is_active: 1
-            };
-            if (authUserId) updatePayload.auth_id = authUserId;
-
-            const { error: updateLocalErr } = await supabase.from('users').update(updatePayload).eq('id', existingLocalUser.id);
-            if (updateLocalErr) return { success: false, error: updateLocalErr.message };
-            finalUserId = existingLocalUser.id;
-        } else {
-            const insertPayload: any = {
-                username: cleanUsername,
-                password_hash: passwordHash,
-                full_name: fullName || cleanUsername,
-                role: role || 'operator',
-                group_id: parsedGroupId,
-                phone: phone || '',
-                email: emailToUse,
-                is_active: 1
-            };
-            if (authUserId) insertPayload.auth_id = authUserId;
-
-            const { data: insertedUser, error: insertLocalErr } = await supabase.from('users')
-                .insert(insertPayload)
-                .select('id')
-                .single();
-
-            if (insertLocalErr) {
-                console.warn('[CREATE USER] Direct insert failed, attempting upsert fallback:', insertLocalErr.message);
-                const { data: upsertedUser, error: upsertErr } = await supabase.from('users')
-                    .upsert(insertPayload, { onConflict: 'username' })
-                    .select('id')
-                    .single();
-                if (upsertErr) return { success: false, error: insertLocalErr.message || upsertErr.message };
-                finalUserId = upsertedUser.id;
-            } else {
-                finalUserId = insertedUser.id;
-            }
-        }
-
-        // 4. Automatically publish newly created user to the Website database (WordPress)
+        const finalUserId = Number(rpcRes?.id);
         const websiteSync = await publishUserToWebsite({
             operation: 'create',
             softwareUserId: finalUserId,
@@ -3470,22 +3344,19 @@ export function registerHandlers() {
             role: role || 'operator',
             email: emailToUse,
             phone: phone || '',
-            groupId: parsedGroupId
+            groupId: Number.isInteger(parsedGroupId) ? parsedGroupId : null,
         });
 
-        // 5. Audit log entry recording user creation with requesting user identity
-        const actorName = session.username || user?.requestingUserName || 'System';
-        await writeAuditLog({
-            module: 'users',
-            action: 'create',
-            entity_type: 'user',
-            entity_id: finalUserId,
-            description: `User "${cleanUsername}" created with role "${role || 'operator'}" by ${actorName}`,
-            new_value: { username: cleanUsername, role: role || 'operator', fullName: fullName || cleanUsername },
-            performed_by: actorName
-        });
-
-        return { success: true, id: finalUserId, websiteSync };
+        return {
+            success: true,
+            id: finalUserId,
+            websiteSync,
+            cloudAuthSync: {
+                synced: false,
+                pendingCutover: true,
+                message: 'User created on TrueNAS primary DB via scoped RPC; Supabase Cloud Auth provisioning requires server-side Edge Function cutover.',
+            },
+        };
     });
 
     ipcMain.handle('update-user', async (_e, user) => {
@@ -3504,9 +3375,6 @@ export function registerHandlers() {
             throw new Error('Unauthorized: You do not have permission to update this user.');
         }
 
-        // A profile screen may only update the signed-in user's display name.
-        // Never trust renderer-supplied IDs or permit self-service role, access,
-        // password, username, group, or activation changes.
         if (isSelf && !isAdminOrSuper) {
             const elevatedFields = [username, role, email, phone, isActive, password, groupId];
             if (elevatedFields.some(value => value !== undefined)) {
@@ -3517,98 +3385,46 @@ export function registerHandlers() {
             }
         }
 
-        // Coerce isActive to integer (0 or 1) for Postgres compatibility
-        const isActiveValue = (isActive === undefined || isActive === null) ? 1 : (Number(isActive) ? 1 : 0);
-        
-        // Fetch current user from ACTIVE DB (TrueNAS)
-        const { data: currentUser } = await supabase.from('users').select('role, auth_id, group_id, username, email, phone').eq('id', targetUserId).maybeSingle();
-        if (!currentUser) throw new Error('User account could not be found in the active database.');
-        
-        if (role && role === 'superadmin' && currentUser?.role !== 'superadmin' && reqRole !== 'superadmin') {
-            throw new Error('Only Super Administrators can assign the Super Admin role.');
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            throw new Error('NAS primary PostgREST connection is required to update users (desktop service_role keys are prohibited).');
         }
-        
-        const parsedGroupId = (groupId !== undefined && groupId !== null && groupId !== '') ? parseInt(groupId as any) : null;
-
-        const updatePayload: any = {};
-        if (fullName !== undefined) updatePayload.full_name = String(fullName).trim();
-        if (email !== undefined) updatePayload.email = email || '';
-        if (phone !== undefined) updatePayload.phone = phone || '';
-        if (isAdminOrSuper || !isSelf) updatePayload.is_active = isActiveValue;
-
-        if (role) updatePayload.role = role;
-        if (username) updatePayload.username = username;
-        if (groupId !== undefined) updatePayload.group_id = parsedGroupId;
-
-        if (password && password.trim() !== '') {
-            updatePayload.password_hash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+        if (!opToken) {
+            throw new Error('Unauthorized: Server-verified operator session token required.');
         }
 
-        // 1. Update ACTIVE DB (TrueNAS)
-        const { error } = await supabase.from('users').update(updatePayload).eq('id', targetUserId);
-        if (error) throw error;
+        const parsedGroupId = (groupId !== undefined && groupId !== null && groupId !== '') ? parseInt(groupId as any, 10) : null;
+        const clearGroupId = groupId === null || groupId === '';
+        const isActiveValue = isActive === undefined ? null : (Number(isActive) ? 1 : 0);
 
-        // 2. Sync to Supabase Auth & Cloud if auth_id is known
-        if (supabaseAdmin && currentUser?.auth_id) {
-            try {
-                const authUpdates: any = {};
-                if (password && password.trim() !== '') {
-                    authUpdates.password = password;
-                }
-                if (username || fullName || role) {
-                    authUpdates.user_metadata = { 
-                        ...(username ? { username } : {}), 
-                        ...(fullName ? { full_name: fullName } : {}), 
-                        ...(role ? { role } : {}) 
-                    };
-                }
-                if (Object.keys(authUpdates).length > 0) {
-                    await supabaseAdmin.auth.admin.updateUserById(currentUser.auth_id, authUpdates);
-                }
-
-                // Resolve group for Supabase Cloud
-                let sbGroupId: number | null = null;
-                if (parsedGroupId) {
-                    try {
-                        const { data: grp } = await supabase.from('user_groups').select('name').eq('id', parsedGroupId).maybeSingle();
-                        if (grp?.name) {
-                            const { data: sbGrp } = await supabaseAdmin.from('user_groups').select('id').eq('name', grp.name).maybeSingle();
-                            if (sbGrp?.id) sbGroupId = sbGrp.id;
-                        }
-                    } catch {}
-                }
-
-                const sbUpdatePayload: any = {};
-                if (fullName !== undefined) sbUpdatePayload.full_name = String(fullName).trim();
-                if (email !== undefined) sbUpdatePayload.email = email || '';
-                if (phone !== undefined) sbUpdatePayload.phone = phone || '';
-                if (isAdminOrSuper || !isSelf) {
-                    sbUpdatePayload.is_active = isActiveValue;
-                    sbUpdatePayload.group_id = sbGroupId;
-                }
-                if (role) sbUpdatePayload.role = role;
-                if (username) sbUpdatePayload.username = username;
-
-                if (Object.keys(sbUpdatePayload).length) {
-                    const { error: cloudUpdateError } = await supabaseAdmin.from('users').update(sbUpdatePayload).eq('auth_id', currentUser.auth_id);
-                    if (cloudUpdateError) throw cloudUpdateError;
-                }
-            } catch(e: any) {
-                console.warn("[UPDATE USER] Could not sync user to Supabase Auth/Cloud:", e.message);
-            }
+        const { data: rpcRes, error: rpcErr } = await nas.rpc('erp_update_user', {
+            p_session_token: opToken,
+            p_user_id: targetUserId,
+            p_full_name: fullName !== undefined ? String(fullName).trim() : null,
+            p_role: role ?? null,
+            p_group_id: Number.isInteger(parsedGroupId) ? parsedGroupId : null,
+            p_clear_group_id: clearGroupId,
+            p_email: email !== undefined ? String(email) : null,
+            p_phone: phone !== undefined ? String(phone) : null,
+            p_is_active: isAdminOrSuper || !isSelf ? isActiveValue : null,
+            p_new_password: (password && String(password).trim() !== '') ? String(password) : null,
+        });
+        if (rpcErr) {
+            throw new Error(formatRpcErrorMessage(rpcErr, 'Failed to update user.'));
         }
 
-        // 3. Automatically publish updated user to the Website database (WordPress)
+        const updatedUser = rpcRes?.user || {};
         const websiteSync = await publishUserToWebsite({
             operation: 'update',
             softwareUserId: targetUserId,
-            username: username || currentUser?.username,
-            password: (password && password.trim() !== '') ? password : undefined,
-            fullName: fullName !== undefined ? String(fullName).trim() : undefined,
-            role: role || currentUser?.role,
-            email: email !== undefined ? email : currentUser?.email,
-            phone: phone !== undefined ? phone : currentUser?.phone,
-            groupId: groupId !== undefined ? parsedGroupId : currentUser?.group_id
+            username: username || updatedUser?.username,
+            password: (password && String(password).trim() !== '') ? password : undefined,
+            fullName: fullName !== undefined ? String(fullName).trim() : updatedUser?.full_name,
+            role: role || updatedUser?.role,
+            email: email !== undefined ? email : updatedUser?.email,
+            phone: phone !== undefined ? phone : updatedUser?.phone,
+            groupId: groupId !== undefined ? parsedGroupId : updatedUser?.group_id,
         });
 
         return { success: true, websiteSync };
@@ -3618,64 +3434,33 @@ export function registerHandlers() {
         const session = requireSession();
         const reqRole = (session.role || '').toLowerCase();
         const isAdminOrSuper = reqRole === 'superadmin' || reqRole === 'admin';
-        const canDelete = isAdminOrSuper || !!session.permissions?.['can_delete_user'];
-        if (!canDelete) {
+        if (!isAdminOrSuper) {
             throw new Error('Unauthorized: Only administrators can delete users.');
         }
         if (session.userId === id) {
             throw new Error('Cannot delete your own active user account.');
         }
 
-        const { data: row } = await supabase.from('users').select('auth_id, username').eq('id', id).single();
-
-        const runCleanup = async (operation: () => PromiseLike<any> | any, fallback?: () => PromiseLike<any> | any) => {
-            const { error } = await operation();
-            const ignorableCodes = new Set(['42P01', '42703', 'PGRST204', 'PGRST205']);
-            if (error?.code === '23502' && fallback) {
-                const { error: fallbackError } = await fallback();
-                if (fallbackError && !ignorableCodes.has(fallbackError.code)) throw fallbackError;
-                return;
-            }
-            if (error && !ignorableCodes.has(error.code)) {
-                throw error;
-            }
-        };
-
-        // 1. Cleanup references on ACTIVE DB (TrueNAS)
-        await runCleanup(() => supabase.from('notifications').update({ sender_id: null }).eq('sender_id', id));
-        await runCleanup(() => supabase.from('notifications').update({ recipient_id: null }).eq('recipient_id', id));
-        await runCleanup(() => supabase.from('permission_levels').update({ approver_user_id: null }).eq('approver_user_id', id));
-        await runCleanup(() => supabase.from('app_license').update({ bound_user_id: null }).eq('bound_user_id', id));
-        await runCleanup(() => supabase.from('make_orders').update({ salesman_id: null }).eq('salesman_id', id));
-        await runCleanup(() => supabase.from('crm_tracking').update({ user_id: null }).eq('user_id', id));
-        await runCleanup(() => supabase.from('crm_customers').update({ user_id: null }).eq('user_id', id));
-        await runCleanup(() => supabase.from('system_emails').update({ receiver_id: null }).eq('receiver_id', id));
-        await runCleanup(
-            () => supabase.from('system_emails').update({ sender_id: null }).eq('sender_id', id),
-            () => supabase.from('system_emails').delete().eq('sender_id', id)
-        );
-        await runCleanup(() => supabase.from('internal_messages').update({ receiver_id: null }).eq('receiver_id', id));
-        await runCleanup(
-            () => supabase.from('internal_messages').update({ sender_id: null }).eq('sender_id', id),
-            () => supabase.from('internal_messages').delete().eq('sender_id', id)
-        );
-
-        // Delete from ACTIVE DB (TrueNAS)
-        const { error } = await supabase.from('users').delete().eq('id', id);
-        if (error) throw error;
-
-        // 2. Delete from Supabase Auth & Supabase Cloud if auth_id exists
-        if (supabaseAdmin && row?.auth_id) {
-            try {
-                await supabaseAdmin.from('users').delete().eq('auth_id', row.auth_id);
-                await supabaseAdmin.auth.admin.deleteUser(row.auth_id);
-            } catch (err: any) {
-                console.warn('[DELETE USER] Supabase Auth cleanup warning:', err.message);
-            }
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            throw new Error('NAS primary PostgREST connection is required to delete users (desktop service_role keys are prohibited).');
+        }
+        if (!opToken) {
+            throw new Error('Unauthorized: Server-verified operator session token required.');
         }
 
-        const websiteSync = row?.username
-            ? await publishUserToWebsite({ operation: 'delete', softwareUserId: id, username: row.username })
+        const { data: rpcRes, error: rpcErr } = await nas.rpc('erp_delete_user', {
+            p_session_token: opToken,
+            p_target_user_id: Number(id),
+        });
+        if (rpcErr) {
+            throw new Error(formatRpcErrorMessage(rpcErr, 'Failed to delete user.'));
+        }
+
+        const deletedUsername = rpcRes?.deleted_username;
+        const websiteSync = deletedUsername
+            ? await publishUserToWebsite({ operation: 'delete', softwareUserId: id, username: deletedUsername })
             : { success: false, message: 'The deleted account username was unavailable for website sync.' };
 
         return { success: true, websiteSync };
@@ -3689,158 +3474,116 @@ export function registerHandlers() {
         const bf = checkBruteForce(username);
         if (bf.locked) return { success: false, error: `Too many failed attempts. Try again in ${bf.remaining} minute(s).` };
 
-        // Never query Supabase's private users table anonymously to resolve a
-        // username. Supabase RLS correctly rejects that request. NAS username
-        // lookup uses its dedicated database JWT; otherwise try the established
-        // username@lesoft.local Auth identity without probing private cloud data.
-        const usernameIdentity = await resolveUsernameEmail(
-            username,
-            nasClient,
-            getRuntimeEnvironment() !== 'development' && Boolean(nasClient),
-        );
-        let emailToUse = usernameIdentity.email;
-        const usernameProfileLookupError = usernameIdentity.error;
-
-        // --- PRIMARY: Supabase Auth Login ---
-        // Older installations may have provisioned Auth under the legacy local
-        // username address even after a real email was added to the user profile.
-        // Try both addresses with the same password to preserve that migration.
-        const authEmails = Array.from(new Set([
-            emailToUse,
-            ...(!username.includes('@') ? [`${username}@lesoft.local`] : [])
-        ]));
-        let authData: any = null;
-        let authError: any = null;
-        for (const authEmail of authEmails) {
-            let attempt: any;
+        // --- PRIMARY & SOLE ONLINE AUTHENTICATOR: TrueNAS PostgreSQL erp_authenticate_operator RPC ---
+        if (nasClient) {
             try {
-                attempt = await supabase.auth.signInWithPassword({ email: authEmail, password });
-            } catch (requestError: any) {
-                authError = requestError;
-                break;
-            }
-            if (!attempt.error && attempt.data.user) {
-                authData = attempt.data;
-                emailToUse = authEmail;
-                authError = null;
-                break;
-            }
-            authError = attempt.error;
-            // A network outage makes another Auth request unlikely to help.
-            if (isAuthenticationConnectivityError(attempt.error)) break;
-        }
+                const { data: opSessionData, error: opSessionErr } = await nasClient.rpc('erp_authenticate_operator', {
+                    p_login: username,
+                    p_password: password,
+                    p_device_id: DEVICE_ID,
+                    p_device_type: 'PC',
+                });
 
-        if (!authError && authData?.user) {
-            // Authentication and application identity are authoritative in
-            // Supabase. NAS user-directory grants intentionally hide auth_id
-            // and password_hash, so profile resolution must never be routed
-            // through the NAS/failover client or request select('*').
-            const loginProfileDb = supabaseClient;
-            if (!loginProfileDb) {
-                await supabase.auth.signOut();
-                return { success: false, error: 'Supabase authentication is not configured. Your application profile could not be checked.' };
-            }
-            const { profile: row, error: dbErr } = await resolveAuthenticatedProfile(
-                loginProfileDb,
-                authData.user.id,
-                username,
-                emailToUse,
-            );
+                const parseRpcBody = (err: any): any => {
+                    if (!err) return null;
+                    if (typeof err === 'object' && ('error_code' in err || 'authenticated' in err)) return err;
+                    try { return JSON.parse(String(err.message || err.details || '{}')); } catch { return null; }
+                };
 
-            if (dbErr) {
-                console.error('[AUTH] Authenticated application profile could not be read:', dbErr?.code || dbErr?.message || 'unknown profile error');
-                await supabase.auth.signOut();
-                return { success: false, error: 'Supabase Auth accepted the account, but the staff profile could not be read. Verify the authenticated users-table access and username-to-profile mapping.' };
-            }
+                const errPayload = parseRpcBody(opSessionErr);
+                const effectiveData = (opSessionData && typeof opSessionData === 'object') ? opSessionData : errPayload;
 
-            if (!row) {
-                await supabase.auth.signOut();
-                return { success: false, error: dbErr
-                    ? `User profile could not be read from the active database: ${dbErr.message || String(dbErr)}`
-                    : 'User profile mapping not found in the active database.' };
-            }
+                if (!opSessionErr && effectiveData?.authenticated === true && effectiveData?.session_token && effectiveData?.user) {
+                    const row = effectiveData.user;
+                    if (row.is_active === false || Number(row.is_active) === 0) {
+                        return { success: false, error: 'Your account has been disabled.' };
+                    }
+                    if (row.user_groups?.is_active === false || row.user_groups?.is_active === 0 || row.user_groups?.is_active === '0') {
+                        return { success: false, error: 'Your user group has been disabled. Ask an administrator to reactivate it.' };
+                    }
 
-            if (row.is_active === false || Number(row.is_active) === 0) {
-                await supabase.auth.signOut();
-                return { success: false, error: 'Your account has been disabled.' };
-            }
-            if (row.user_groups?.is_active === false || row.user_groups?.is_active === 0 || row.user_groups?.is_active === '0') {
-                await supabase.auth.signOut();
-                return { success: false, error: 'Your user group has been disabled. Ask an administrator to reactivate it.' };
-            }
+                    let licenseWarning: string | null = null;
+                    try {
+                        const { data: lic } = await nasClient.from('app_license').select('*').maybeSingle();
+                        if (lic) {
+                            if (!lic.bound_user_id) {
+                                await nasClient.from('app_license').update({ bound_user_id: row.id }).eq('id', lic.id);
+                            } else if (lic.bound_user_id !== row.id) {
+                                licenseWarning = 'WARNING: This software is licensed to another user. Contact your Administrator.';
+                            }
+                        }
+                    } catch {}
 
-            const { data: lic } = await loginProfileDb.from('app_license').select('*').single();
-            let licenseWarning = null;
-            if (lic) {
-                if (!lic.bound_user_id) {
-                    await loginProfileDb.from('app_license').update({ bound_user_id: row.id }).eq('id', lic.id);
-                } else if (lic.bound_user_id !== row.id) {
-                    licenseWarning = 'WARNING: This software is licensed to another user. Contact your Administrator.';
+                    SessionManager.setOperatorSessionToken(effectiveData.session_token);
+                    SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
+
+                    const { password_hash: _omit, user_groups, ...safeUser } = row;
+                    safeUser.permissions = user_groups?.is_active === false ? {} : (user_groups?.permissions ?? {});
+
+                    // Compute local bcrypt verifier only after server verification succeeded so offline vault unlock works without touching PostgreSQL hashes.
+                    const offlineVerifierHash = await bcrypt.hash(password, 10);
+                    resetLoginAttempts(username);
+                    await saveSession({
+                        id: row.id,
+                        username: row.username,
+                        full_name: row.full_name,
+                        role: row.role,
+                        password_hash: offlineVerifierHash,
+                        permissions: safeUser.permissions,
+                        group_id: row.group_id ?? null,
+                    });
+                    SessionManager.setSession(safeUser);
+                    void registerDevice(safeUser.username || username);
+                    return { success: true, user: safeUser, licenseWarning, offlineMode: false };
                 }
+
+                // Explicit credential or lockout denial from PostgreSQL RPC
+                const rpcCode = String(effectiveData?.error_code || '');
+                if (rpcCode === 'AUTH_RATE_LIMITED') {
+                    return { success: false, error: effectiveData?.message || 'Too many failed login attempts. Try again in 15 minutes.' };
+                }
+                if (rpcCode === 'INVALID_CREDENTIALS' || rpcCode === 'ACCOUNT_INACTIVE') {
+                    recordFailedLogin(username);
+                    return { success: false, error: effectiveData?.message || 'Invalid username or password.' };
+                }
+
+                // If NAS JWT itself was rejected (PGRST301 / 401), do not fall back silently to bad config
+                const rpcErrMsg = String(opSessionErr?.message || '');
+                const rpcErrCode = String(opSessionErr?.code || '');
+                if (rpcErrCode === 'PGRST301' || /PGRST301|NAS database credential|PostgREST authentication error/i.test(rpcErrMsg)) {
+                    return { success: false, error: 'TrueNAS PostgREST rejected the workstation database token. Verify your NAS JWT in Settings > Database & API.' };
+                }
+                // Transient/offline network error falls through to encrypted offline vault
+                console.warn('[AUTH] TrueNAS authentication unavailable, checking encrypted offline vault:', rpcErrMsg || rpcCode);
+            } catch (reqErr: any) {
+                console.warn('[AUTH] TrueNAS authentication request error, checking encrypted offline vault:', reqErr?.message || reqErr);
             }
+        }
 
-            await loginProfileDb.from('users').update({ is_online: true, device_type: 'PC' }).eq('id', row.id);
-
-            // Register trusted reconciliation identity if user holds authorized role
-            const userAppRole = authData.user?.app_metadata?.role;
-            if (userAppRole === 'reconciliation_operator' || userAppRole === 'service_role') {
-                SupabaseQuotaManager.getInstance().registerReconciliationClient(supabase);
-            } else {
-                SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
-            }
-
-            const { password_hash: _omit, user_groups, ...safeUser } = row;
-            // BUG-11: Fall back to empty object (not string '{}') so JSON.stringify in Login.tsx
-            // produces valid permissions JSON and doesn't double-encode the value.
-            safeUser.permissions = user_groups?.is_active === false ? {} : (user_groups?.permissions ?? {});
-
+        // --- FALLBACK: Offline/NAS Unreachable → encrypted session vault ---
+        const vaultRes = await loadSession({ username, password });
+        if (vaultRes) {
             resetLoginAttempts(username);
-            await saveSession(row);
-            SessionManager.setSession(safeUser);
-            void registerDevice(safeUser.username || username);
-            return { success: true, user: safeUser, licenseWarning, offlineMode: false };
+            SessionManager.setOperatorSessionToken(null);
+            SessionManager.setSession(vaultRes.user);
+            return { success: true, user: vaultRes.user, offlineMode: true };
         }
 
-        // --- FALLBACK 1: Offline/Network error → encrypted vault ---
-        const isOffline = isAuthenticationServiceUnavailable(authError);
-
-        if (isOffline) {
-            const vaultRes = await loadSession({ username, password });
-            if (vaultRes) {
-                resetLoginAttempts(username);
-                SessionManager.setSession(vaultRes.user);
-                return { success: true, user: vaultRes.user, offlineMode: true };
-            }
-        }
-
-        if (isAuthenticationServiceUnavailable(authError)) {
-            return { success: false, error: getAuthenticationUnavailableMessage() };
-        }
-        if (isAuthenticationApplicationAccessError(authError)) {
-            const environment = getRuntimeEnvironment();
-            return {
-                success: false,
-                error: environment === 'development'
-                    ? 'The local Supabase service rejected the development app key. Your credentials were not checked. Start the isolated stack with `npx supabase start`, then restart LE-SOFT.'
-                    : 'Supabase Auth rejected this application’s API access. Your credentials were not checked. Verify the Supabase project URL and publishable key in Database & API settings.',
-            };
-        }
-        if (isAuthenticationDatabaseAccessError(usernameProfileLookupError)) {
-            const authRejectedPassword = Number(authError?.status || authError?.statusCode || 0) === 400
-                && /invalid login credentials|invalid email or password/i.test(String(authError?.message || ''));
-            if (authRejectedPassword) {
-                return { success: false, error: 'The username lookup was denied by the NAS. Try signing in with the account email, or ask an administrator to verify the NAS database JWT.' };
-            }
-            return { success: false, error: 'Database access was rejected before the user profile could be verified. An administrator should check the NAS database JWT and database access settings.' };
+        if (!nasClient) {
+            return { success: false, error: 'TrueNAS PostgreSQL client is not configured and no matching offline session exists.' };
         }
 
         recordFailedLogin(username);
-        return { success: false, error: 'Invalid username or password.' };
+        return { success: false, error: 'Could not reach TrueNAS authentication server or verify offline credentials.' };
     });
 
     ipcMain.handle('clear-session', async () => {
         try {
-            await supabase.auth.signOut();
+            const opToken = SessionManager.getOperatorSessionToken();
+            const nas = getScopedAdminNasClient();
+            if (opToken && nas) {
+                await nas.rpc('erp_revoke_operator_session', { p_session_token: opToken }).catch(() => {});
+            }
             SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
             clearSession();
             SessionManager.clearSession();
@@ -3852,34 +3595,39 @@ export function registerHandlers() {
 
     // ═══ ACTIVE SESSION KICKING ═══════════════════════════════════════════════
     ipcMain.handle('get-active-sessions', async () => {
-        const { data, error } = await supabase.from('users').select('*').eq('is_online', true);
+        const session = requireSession();
+        if (!isSessionAdminOrSuper(session)) {
+            return { success: false, error: 'Unauthorized: Administrator access required.' };
+        }
+        const { data, error } = await supabase.from('users').select('id,username,full_name,role,is_online,device_type,last_active_at').eq('is_online', true);
         if (error) return { success: false, error: error.message };
         return { success: true, data };
     });
 
     ipcMain.handle('verify-admin-password', async (_e, { password }) => {
+        const session = requireSession();
+        if (!isSessionAdminOrSuper(session)) {
+            return { success: false, error: 'Unauthorized: Administrator access required.' };
+        }
         if (!password) return { success: false, error: 'Missing password' };
 
-        // Fetch ALL superadmin users and check if password matches any of them
-        const { data: superAdmins, error } = await supabase
-            .from('users')
-            .select('password_hash')
-            .eq('role', 'superadmin');
-
-        if (error || !superAdmins || superAdmins.length === 0) {
-            return { success: false, error: 'No super admin accounts found' };
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            return { success: false, error: 'NAS primary PostgREST connection is required to verify admin password.' };
+        }
+        if (!opToken) {
+            return { success: false, error: 'Unauthorized: Server-verified operator session token required.' };
         }
 
-        // Check password against each superadmin hash in parallel-safe loop
-        for (const sa of superAdmins) {
-            if (!sa.password_hash) continue;
-            const isValid = sa.password_hash.startsWith('$2')
-                ? await bcrypt.compare(password, sa.password_hash)
-                : sa.password_hash === password;
-            if (isValid) return { success: true };
+        const { data: verified, error } = await nas.rpc('erp_verify_admin_password', {
+            p_session_token: opToken,
+            p_password: String(password),
+        });
+        if (error) {
+            return { success: false, error: formatRpcErrorMessage(error, 'Failed to verify admin password') };
         }
-
-        return { success: false, error: 'Incorrect password' };
+        return verified === true ? { success: true } : { success: false, error: 'Incorrect password' };
     });
 
     ipcMain.handle('kick-user-session', async (_e, userId: number) => {
@@ -3887,9 +3635,19 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             return { success: false, error: 'Unauthorized: Administrator access required.' };
         }
-        if (!supabaseAdmin) return { success: false, error: 'Supabase Admin Key not configured' };
-        const { error } = await supabaseAdmin.from('users').update({ is_online: false, force_logout: true }).eq('id', userId);
-        if (error) return { success: false, error: error.message };
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            return { success: false, error: 'NAS primary PostgREST connection is required for session revocation.' };
+        }
+        if (!opToken) {
+            return { success: false, error: 'Unauthorized: Server-verified operator session token required.' };
+        }
+        const { error } = await nas.rpc('erp_kick_user_session', {
+            p_session_token: opToken,
+            p_target_user_id: Number(userId),
+        });
+        if (error) return { success: false, error: formatRpcErrorMessage(error, 'Failed to revoke user session.') };
         return { success: true };
     });
 
@@ -3903,25 +3661,26 @@ export function registerHandlers() {
     ipcMain.handle('get-device-sessions', async () => {
         const session = requireSession();
         if (!isSessionSuperadmin(session)) return { success: false, error: 'Unauthorized: Superadmin access required.' };
-        if (!supabaseAdmin) return { success: false, error: 'Database Admin Key not configured in settings.' };
-        const { data, error } = await supabaseAdmin.from('device_sessions').select('*').order('last_seen', { ascending: false });
-        if (error) return { success: false, error: error.message };
-        return { success: true, data };
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) return { success: false, error: 'NAS primary PostgREST connection is required for device session audit.' };
+        if (!opToken) return { success: false, error: 'Unauthorized: Server-verified operator session token required.' };
+
+        const { data, error } = await nas.rpc('erp_get_device_sessions', { p_session_token: opToken });
+        if (error) return { success: false, error: formatRpcErrorMessage(error, 'Failed to query device sessions.') };
+        return { success: true, data: Array.isArray(data) ? data : [] };
     });
 
     ipcMain.handle('force-update-all', async () => {
         const session = requireSession();
         if (!isSessionSuperadmin(session)) return { success: false, error: 'Unauthorized: Superadmin access required.' };
-        if (!supabaseAdmin) return { success: false, error: 'Database Admin Key not configured in settings.' };
-        
-        // Broadcast force-update signal via supabaseAdmin
-        const channel = supabaseAdmin.channel('system_broadcasts');
-        await channel.send({
-            type: 'broadcast',
+
+        const { error } = await supabase.from('system_broadcasts').insert({
             event: 'force-update',
-            payload: { timestamp: Date.now() }
+            payload: { timestamp: Date.now() },
+            created_by: session.username || session.fullName || 'superadmin',
         });
-        supabaseAdmin.removeChannel(channel);
+        if (error) return { success: false, error: error.message };
         return { success: true };
     });
 
@@ -3930,59 +3689,24 @@ export function registerHandlers() {
         if (!isSessionSuperadmin(session)) {
             return { success: false, error: 'Unauthorized: Only superadmin can perform this action.' };
         }
-        // Guard: section and password must be provided to avoid crashes
         if (!section || !password) {
             return { success: false, error: 'Missing required fields: section or password.' };
         }
-        if (!supabaseAdmin) return { success: false, error: 'Database Admin Key not configured in settings.' };
-        
-        // Step 1: Verify the caller's password against Supabase Auth using authenticated session username.
-        const username = session.username;
-        const emailToUse = username.includes('@') ? username : `${username}@lesoft.local`;
-        const { error: authError } = await supabaseAdmin.auth.signInWithPassword({
-            email: emailToUse,
-            password: password
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) return { success: false, error: 'NAS primary PostgREST connection is required for database maintenance.' };
+        if (!opToken) return { success: false, error: 'Unauthorized: Server-verified operator session token required.' };
+
+        const { data, error } = await nas.rpc('erp_clear_database_section', {
+            p_session_token: opToken,
+            p_section: String(section),
+            p_password: String(password),
         });
-        if (authError) return { success: false, error: 'Invalid password. Action denied.' };
-
-        // 2. Verify Superadmin Role
-        const { data: userData } = await supabaseAdmin.from('users').select('role').eq('username', username).single();
-        if (userData?.role !== 'superadmin') {
-            return { success: false, error: 'Unauthorized: Only superadmin can perform this action.' };
+        if (error || (data && (data as any).success === false)) {
+            const errObj = error || { message: (data as any)?.message || (data as any)?.error_code };
+            return { success: false, error: formatRpcErrorMessage(errObj, 'Database section clear failed.') };
         }
-
-        try {
-            if (section === 'products') {
-                await supabaseAdmin.from('products').delete().neq('id', 0);
-            } else if (section === 'billing') {
-                await supabaseAdmin.from('shipping_status_log').delete().neq('id', 0);
-                await supabaseAdmin.from('bill_shipping').delete().neq('id', 0);
-                await supabaseAdmin.from('bill_audit').delete().neq('id', 0);
-                await supabaseAdmin.from('bill_items').delete().neq('id', 0);
-                await supabaseAdmin.from('bills').delete().neq('id', 0);
-            } else if (section === 'customer') {
-                await supabaseAdmin.from('bills').update({ customer_id: null }).neq('id', 0);
-                await supabaseAdmin.from('billing_customers').delete().neq('id', 0);
-            } else if (section === 'requisitions') {
-                await supabaseAdmin.from('purchase_requisition_quotes').delete().neq('id', 0);
-                await supabaseAdmin.from('purchase_requisition_status_history').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-                await supabaseAdmin.from('purchase_requisition_approvals').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-                await supabaseAdmin.from('purchase_requisition_items').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-                await supabaseAdmin.from('purchase_requisitions').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-            } else if (section === 'masters') {
-                await supabaseAdmin.from('voucher_entries').delete().neq('id', 0);
-                await supabaseAdmin.from('vouchers').delete().neq('id', 0);
-                await supabaseAdmin.from('supplier_settlements').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-                await supabaseAdmin.from('purchase_bill_items').delete().neq('id', 0);
-                await supabaseAdmin.from('purchase_bills').delete().neq('id', 0);
-                await supabaseAdmin.from('ledgers').delete().neq('id', 0);
-            } else {
-                return { success: false, error: 'Unknown database section' };
-            }
-            return { success: true };
-        } catch (e: any) {
-            return { success: false, error: e.message };
-        }
+        return { success: true, ...(typeof data === 'object' && data ? data : {}) };
     });
 
     ipcMain.handle('update-settings', async (_e, s) => {
@@ -4049,7 +3773,8 @@ export function registerHandlers() {
 
     ipcMain.handle('trigger-db-reconcile', async () => {
         const session = requireSession();
-        if (session.role !== 'Administrator' && session.role !== 'Manager') {
+        const role = (session.role || '').toLowerCase();
+        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
             throw new Error('Forbidden: Manual database reconciliation requires Administrator or Manager privileges.');
         }
         const { failoverEngine } = await import('./supabase');
@@ -4058,7 +3783,7 @@ export function registerHandlers() {
 
     ipcMain.handle('trigger-retention-cleanup', async () => {
         const session = requireSession();
-        if (session.role !== 'Administrator') {
+        if (!isSessionAdminOrSuper(session)) {
             throw new Error('Forbidden: Retention cleanup requires Administrator privileges.');
         }
         const { failoverEngine } = await import('./supabase');
@@ -4067,7 +3792,7 @@ export function registerHandlers() {
 
     ipcMain.handle('trigger-db-bootstrap', async () => {
         const session = requireSession();
-        if (session.role !== 'Administrator') {
+        if (!isSessionAdminOrSuper(session)) {
             throw new Error('Forbidden: Database bootstrap requires Administrator privileges.');
         }
         const { failoverEngine } = await import('./supabase');
@@ -4075,9 +3800,10 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-supabase-config', async () => {
+        requireSession();
         try {
             const cfg = loadConfig();
-            // NEVER return privileged secrets to the renderer
+            // NEVER return privileged secrets to the renderer; desktop never holds service_role
             return {
                 url: cfg.url,
                 anonKey: cfg.anonKey,
@@ -4089,10 +3815,12 @@ export function registerHandlers() {
                 nasTunnelUrl: cfg.nasTunnelUrl,
                 nasTunnelStorageUrl: cfg.nasTunnelStorageUrl,
                 cfAccessClientId: cfg.cfAccessClientId || '',
-                // Mask the client secret if present so the UI can show •••••••• without receiving the secret
+                // Mask privileged secrets so the UI can show •••••••• without receiving raw key material
                 cfAccessClientSecret: cfg.cfAccessClientSecret ? '••••••••••••••••••••••••••••••••' : '',
-                hasServiceRoleKey: !!cfg.serviceRoleKey,
+                hasFieldEncryptionKey: !!(cfg.fieldEncryptionKey || process.env.LE_FIELD_ENCRYPTION_KEY),
+                fieldEncryptionKey: cfg.fieldEncryptionKey ? '••••••••••••••••••••••••••••••••' : '',
                 hasNasJwtToken: !!cfg.nasJwtToken,
+                nasJwtDiagnostics: getNasJwtDiagnostics(),
             };
         } catch (e) {
             return { 
@@ -4104,26 +3832,19 @@ export function registerHandlers() {
 
     ipcMain.handle('save-supabase-config', async (_e, newConfig) => {
         const session = SessionManager.getSession();
-        const configToSave = { ...(newConfig || {}) };
-        const existingConfig = loadConfig();
-        const initialLicensedServerKeySetup = !session
-            && !existingConfig.serviceRoleKey
-            && licenseManager.isLicensed().valid
-            && Object.keys(configToSave).length === 1
-            && Object.keys(configToSave)[0] === 'serviceRoleKey'
-            && typeof configToSave.serviceRoleKey === 'string'
-            && configToSave.serviceRoleKey.trim().length > 0;
-        if (!isSessionSuperadmin(session) && !initialLicensedServerKeySetup) {
+        if (!isSessionSuperadmin(session)) {
             throw new Error('Unauthorized: Superadmin access required.');
         }
+        const configToSave = { ...(newConfig || {}) };
         try {
-            // If the renderer passed back the masked secret placeholder, do not overwrite the real secret
-            if (configToSave.serviceRoleKey !== undefined
-                && (typeof configToSave.serviceRoleKey !== 'string' || configToSave.serviceRoleKey.length > 8192)) {
-                throw new Error('Supabase server credential must be a valid key.');
+            if (configToSave.serviceRoleKey !== undefined) {
+                throw new Error('Supabase service_role keys are prohibited in desktop configuration.');
             }
             if (configToSave.cfAccessClientSecret === '••••••••••••••••••••••••••••••••') {
                 delete configToSave.cfAccessClientSecret;
+            }
+            if (configToSave.fieldEncryptionKey === '••••••••••••••••••••••••••••••••') {
+                delete configToSave.fieldEncryptionKey;
             }
             if (configToSave.nasJwtToken !== undefined) {
                 if (typeof configToSave.nasJwtToken !== 'string' || configToSave.nasJwtToken.length > 16384) {
@@ -4158,6 +3879,7 @@ export function registerHandlers() {
     };
 
     ipcMain.handle('get-user-groups', async () => {
+        requireSession();
         const { data, error } = await supabase.from('user_groups').select('*').order('id');
         if (error) throw error;
 
@@ -4183,47 +3905,47 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required to manage user groups.');
         }
-        const groupPermissions = asPermissionObject(group.permissions);
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            throw new Error('NAS primary PostgREST connection is required to create user groups (desktop service_role keys are prohibited).');
+        }
+        if (!opToken) {
+            throw new Error('Unauthorized: Server-verified operator session token required.');
+        }
+        const groupPermissions = asPermissionObject(group?.permissions);
         groupPermissions[portalSyncPermissionKey] = isEnabledFlag(
-            group.portalSyncEnabled ?? group.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey],
+            group?.portalSyncEnabled ?? group?.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey],
             false,
         );
         groupPermissions.read_quotation = true;
         groupPermissions.write_quotation = true;
-        const { data, error } = await supabase.from('user_groups').insert({
-            name: group.name,
-            description: group.description || '',
-            permissions: groupPermissions,
-            is_active: group.is_active ?? true
-        }).select('id').single();
-        if (error) throw error;
 
-        let cloudSync: { success: boolean; message?: string } = { success: true };
-        if (supabaseAdmin) {
-            try {
-                const { error: cloudError } = await supabaseAdmin.from('user_groups').upsert({
-                    name: group.name,
-                    description: group.description || '',
-                    permissions: groupPermissions,
-                    is_active: group.is_active ?? true
-                }, { onConflict: 'name' });
-                if (cloudError) throw cloudError;
-            } catch (err: any) {
-                console.warn('[USER GROUP] Could not sync group to Supabase Cloud:', err.message);
-                cloudSync = { success: false, message: err.message || 'Supabase group mirror update failed.' };
-            }
-        }
+        const { data, error } = await nas.rpc('erp_create_user_group', {
+            p_session_token: opToken,
+            p_name: String(group?.name || '').trim(),
+            p_description: group?.description || '',
+            p_permissions: groupPermissions,
+        });
+        if (error) throw new Error(formatRpcErrorMessage(error, 'Failed to create user group.'));
+        const createdId = Number(data?.id);
+
+        const cloudSync: { success: boolean; message?: string; pendingCutover?: boolean } = {
+            success: false,
+            pendingCutover: true,
+            message: 'Cloud group mirror requires server-side sync daemon; TrueNAS primary updated.',
+        };
 
         const websiteSync = groupPermissions[portalSyncPermissionKey]
             ? await publishUserToWebsite({
                 operation: 'sync-group',
                 username: '',
-                groupId: Number(data.id),
-                groupName: String(group.name || ''),
+                groupId: createdId,
+                groupName: String(group?.name || ''),
             })
             : { success: true, skipped: true, message: 'Portal sync is disabled for this group.' };
 
-        return { success: true, id: data.id, cloudSync, websiteSync };
+        return { success: true, id: createdId, cloudSync, websiteSync };
     });
 
     ipcMain.handle('update-user-group', async (_e, group) => {
@@ -4231,6 +3953,15 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required to manage user groups.');
         }
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            throw new Error('NAS primary PostgREST connection is required to update user groups.');
+        }
+        if (!opToken) {
+            throw new Error('Unauthorized: Server-verified operator session token required.');
+        }
+
         const { data: existingGroup, error: existingGroupError } = await supabase
             .from('user_groups')
             .select('name, permissions')
@@ -4238,44 +3969,37 @@ export function registerHandlers() {
             .maybeSingle();
         if (existingGroupError) throw existingGroupError;
 
-        const groupPermissions = asPermissionObject(group.permissions);
+        const groupPermissions = asPermissionObject(group?.permissions);
         const currentPermissions = asPermissionObject(existingGroup?.permissions);
-        const requestedPortalSync = group.portalSyncEnabled ?? group.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey];
+        const requestedPortalSync = group?.portalSyncEnabled ?? group?.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey];
         groupPermissions[portalSyncPermissionKey] = isEnabledFlag(
             requestedPortalSync,
             isEnabledFlag(currentPermissions[portalSyncPermissionKey], true),
         );
         groupPermissions.read_quotation = true;
         groupPermissions.write_quotation = true;
-        const { error } = await supabase.from('user_groups').update({
-            name: group.name,
-            description: group.description || '',
-            permissions: groupPermissions,
-            is_active: group.is_active ?? true
-        }).eq('id', group.id);
-        if (error) throw error;
 
-        let cloudSync: { success: boolean; message?: string } = { success: true };
-        if (supabaseAdmin) {
-            try {
-                const { error: cloudError } = await supabaseAdmin.from('user_groups').update({
-                    name: group.name,
-                    description: group.description || '',
-                    permissions: groupPermissions,
-                    is_active: group.is_active ?? true
-                }).eq('name', existingGroup?.name || group.name);
-                if (cloudError) throw cloudError;
-            } catch (err: any) {
-                console.warn('[USER GROUP] Could not sync group update to Supabase Cloud:', err.message);
-                cloudSync = { success: false, message: err.message || 'Supabase group mirror update failed.' };
-            }
-        }
+        const { error } = await nas.rpc('erp_update_user_group', {
+            p_session_token: opToken,
+            p_group_id: Number(group.id),
+            p_name: String(group?.name || '').trim() || null,
+            p_description: group?.description ?? null,
+            p_permissions: groupPermissions,
+            p_is_active: group?.is_active ?? true,
+        });
+        if (error) throw new Error(formatRpcErrorMessage(error, 'Failed to update user group.'));
+
+        const cloudSync: { success: boolean; message?: string; pendingCutover?: boolean } = {
+            success: false,
+            pendingCutover: true,
+            message: 'Cloud group mirror requires server-side sync daemon; TrueNAS primary updated.',
+        };
 
         const websiteSync = await publishUserToWebsite({
             operation: 'sync-group',
             username: '',
             groupId: Number(group.id),
-            groupName: String(group.name || ''),
+            groupName: String(group?.name || ''),
             previousGroupName: String(existingGroup?.name || ''),
         });
         return { success: true, websiteSync, cloudSync };
@@ -4286,18 +4010,19 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required to manage user groups.');
         }
-        const { data: grp } = await supabase.from('user_groups').select('name').eq('id', id).maybeSingle();
-        const { error } = await supabase.from('user_groups').delete().eq('id', id);
-        if (error) throw error;
-
-        if (supabaseAdmin && grp?.name) {
-            try {
-                await supabaseAdmin.from('user_groups').delete().eq('name', grp.name);
-            } catch (err: any) {
-                console.warn('[USER GROUP] Could not sync group delete to Supabase Cloud:', err.message);
-            }
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas) {
+            throw new Error('NAS primary PostgREST connection is required to delete user groups.');
         }
-
+        if (!opToken) {
+            throw new Error('Unauthorized: Server-verified operator session token required.');
+        }
+        const { error } = await nas.rpc('erp_delete_user_group', {
+            p_session_token: opToken,
+            p_group_id: Number(id),
+        });
+        if (error) throw new Error(formatRpcErrorMessage(error, 'Failed to delete user group.'));
         return { success: true };
     });
 
@@ -4399,6 +4124,7 @@ export function registerHandlers() {
 
     // ═══ FILE PICKERS ═════════════════════════════════════════════════════════
     ipcMain.handle('pick-image', async () => {
+        requireSession();
         const result = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'] }] });
         if (result.canceled || result.filePaths.length === 0) return null;
         
@@ -4412,6 +4138,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('pick-chat-file', async () => {
+        requireSession();
         const result = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'All Files', extensions: ['*'] }, { name: 'Images', extensions: ['jpg', 'png', 'gif', 'webp'] }, { name: 'Docs', extensions: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'txt'] }] });
         if (result.canceled || result.filePaths.length === 0) return null;
         return { path: result.filePaths[0], name: path.basename(result.filePaths[0]) };
@@ -4421,6 +4148,7 @@ export function registerHandlers() {
     // ═══ REPORTS ════════════════════════════════════════════════════════
 
     ipcMain.handle('report-trial-balance', async () => {
+        requireSession();
         const { data: ledgers } = await supabase.from('ledgers').select('id,name,opening_balance,opening_balance_type,group:groups(name,nature)').order('name');
         const { data: entries } = await supabase.from('voucher_entries').select('ledger_id,amount,type');
         const entryMap: Record<number, { dr: number; cr: number }> = {};
@@ -4432,6 +4160,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('report-balance-sheet', async () => {
+        requireSession();
         const { data } = await supabase.from('ledgers').select('id,name,opening_balance,opening_balance_type,group:groups!inner(name,nature)').in('groups.nature', ['Assets', 'Liabilities']).order('name');
         const { data: entries } = await supabase.from('voucher_entries').select('ledger_id,amount,type');
         const em: Record<number, { dr: number; cr: number }> = {};
@@ -4440,6 +4169,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('report-profit-and-loss', async () => {
+        requireSession();
         const { data } = await supabase.from('ledgers').select('id,name,opening_balance,opening_balance_type,group:groups!inner(name,nature)').in('groups.nature', ['Income', 'Expenses']).order('name');
         const { data: entries } = await supabase.from('voucher_entries').select('ledger_id,amount,type');
         const em: Record<number, { dr: number; cr: number }> = {};
@@ -4448,6 +4178,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('report-stock-summary', async () => {
+        requireSession();
         const { data: products } = await supabase.from('products').select('id,name,sku,category,quantity,purchase_price,selling_price,image_path,unit:units(symbol)').order('name');
         const { data: pbi } = await supabase.from('purchase_bill_items').select('product_id,qty,amount');
         const pbiMap: Record<number, { qty: number; value: number }> = {};
@@ -4456,6 +4187,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('report-day-book', async (_e, params) => {
+        requireSession();
         const { fromDate, toDate } = params || {};
         let q = supabase.from('vouchers').select('id,voucher_type,voucher_number,date,narration,total_amount,voucher_entries(amount,type,ledger:ledgers(name))').order('date', { ascending: false }).order('id', { ascending: false });
         if (fromDate && toDate) q = q.gte('date', fromDate).lte('date', toDate);
@@ -4470,8 +4202,8 @@ export function registerHandlers() {
     // ═══ MAKE MODULE ══════════════════════════════════════════════════════
 
     ipcMain.handle('get-make-orders', async () => {
-        const session = SessionManager.getSession();
-        const role = (session?.role || '').toLowerCase();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase();
         const isAdmin = role === 'admin' || role === 'superadmin' || role === 'manager';
 
         const isSales = role === 'salesperson' || role === 'salesman' || role === 'sales';
@@ -4565,6 +4297,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-salesmen', async () => {
+        requireSession();
         // Query users in 'Salesman' or 'Salesperson' groups or with role 'salesman'/'salesperson'
         const { data: grps } = await supabase.from('user_groups').select('id, name').in('name', ['Salesman', 'Salesperson']);
         const groupIds = (grps || []).map((g: any) => g.id);
@@ -4591,39 +4324,96 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Admin or Super Admin access required');
         }
+        const numericOrderId = Number(orderId);
+        const numericCustomPrice = Number(customPrice);
+        if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) {
+            throw new Error('Invalid order ID');
+        }
+        if (!Number.isFinite(numericCustomPrice) || numericCustomPrice <= 0) {
+            throw new Error('Custom price must be a positive number');
+        }
         const actor = session.fullName || session.username;
-        const { error: updateErr } = await supabase.from('make_orders').update({ 
-            custom_price: customPrice, 
-            status: 'Pricing Done', 
-            updated_at: new Date().toISOString() 
-        }).eq('id', orderId);
-        if (updateErr) throw updateErr;
+        const { data: order, error: fetchErr } = await supabase
+            .from('make_orders')
+            .select('*, bill:bills!make_orders_bill_id_fkey(invoice_number)')
+            .eq('id', numericOrderId)
+            .maybeSingle();
+        if (fetchErr || !order) throw fetchErr || new Error('Order not found');
 
-        await supabase.from('make_order_updates').insert({ 
-            order_id: orderId, 
-            status: 'Pricing Done', 
-            note: `Price set to ৳${customPrice}`, 
-            updated_by: actor 
-        });
+        const { data: orderItems } = await supabase
+            .from('make_order_items')
+            .select('*')
+            .eq('order_id', numericOrderId)
+            .order('id', { ascending: true });
+        const itemsList = orderItems || [];
+        const hasKnownItemCost = itemsList.length > 0 && Number(order.cost_price || 0) > 0 && itemsList.every((it: any) => Number(it.item_cost_price || 0) > 0);
+
+        if (hasKnownItemCost) {
+            const totalQty = Math.max(1, itemsList.reduce((sum: number, it: any) => sum + (Number(it.quantity) || 1), 0));
+            const perUnitSale = Number((numericCustomPrice / totalQty).toFixed(2));
+            const saveRes = await MakeOrderService.saveDesignerSpecsAndPricing({
+                orderId: numericOrderId,
+                costPrice: Number(order.cost_price),
+                salePrice: numericCustomPrice,
+                items: itemsList.map((it: any) => ({ ...it, item_sale_price: perUnitSale })),
+                actorSession: {
+                    userId: Number(session.id || (session as any).userId || 0),
+                    username: session.username,
+                    fullName: actor,
+                    role: session.role,
+                    permissions: session.permissions || {},
+                },
+                modificationReason: `Admin set custom price to ৳${numericCustomPrice}`,
+            });
+            if (!saveRes.success) {
+                throw new Error(saveRes.error || 'Failed to update custom price');
+            }
+        } else {
+            if (Number(order.cost_price || 0) > 0 && numericCustomPrice < Number(order.cost_price)) {
+                throw new Error(`Sale price (৳${numericCustomPrice}) cannot be lower than verified manufacturing cost (৳${Number(order.cost_price)}).`);
+            }
+            const paymentFields = MakeOrderService.computeUpdatedPaymentFields(order, numericCustomPrice);
+            const nextStatus = ['Pending', 'Awaiting Pricing', 'Awaiting Specs', ''].includes(String(order.status || ''))
+                ? 'Pricing Done'
+                : order.status;
+            const { error: updateErr } = await supabase.from('make_orders').update({
+                custom_price: numericCustomPrice,
+                sale_price: numericCustomPrice,
+                final_price: paymentFields.final_price,
+                amount_due: paymentFields.amount_due,
+                payment_status: paymentFields.payment_status,
+                production_hold: paymentFields.production_hold,
+                status: nextStatus,
+                updated_at: new Date().toISOString()
+            }).eq('id', numericOrderId);
+            if (updateErr) throw updateErr;
+
+            await supabase.from('make_order_updates').insert({
+                order_id: numericOrderId,
+                status: nextStatus,
+                note: `Price set to ৳${numericCustomPrice}`,
+                updated_by: actor
+            });
+        }
 
         // Notify the creator (designer)
-        const { data: order, error: fetchErr } = await supabase.from('make_orders').select('designer_name, furniture_name, bill_id, bill:bills!make_orders_bill_id_fkey(invoice_number)').eq('id', orderId).maybeSingle();
-        if (!fetchErr && order) {
+        if (order) {
             const invoiceNumber = (order.bill as any)?.invoice_number || 'N/A';
+            const quotedDesigner = quotePostgrestValue(order.designer_name);
             const { data: designer } = await supabase.from('users')
                 .select('id')
-                .or(`username.eq."${order.designer_name}",full_name.eq."${order.designer_name}"`)
+                .or(`username.eq.${quotedDesigner},full_name.eq.${quotedDesigner}`)
                 .maybeSingle();
             
             if (designer) {
                 await supabase.from('notifications').insert({
                     title: 'Custom Price Updated',
-                    message: `Custom price for "${order.furniture_name}" (Invoice: ${invoiceNumber}) has been set to ৳${customPrice}.`,
+                    message: `Custom price for "${order.furniture_name}" (Invoice: ${invoiceNumber}) has been set to ৳${numericCustomPrice}.`,
                     sender_id: Number(session.id),
                     recipient_id: designer.id,
                     action_path: '/billing',
                     action_label: 'Open Customizations',
-                    metadata: { type: 'make_order', order_id: orderId },
+                    metadata: { type: 'make_order', order_id: numericOrderId },
                 });
             }
         }
@@ -4641,52 +4431,89 @@ export function registerHandlers() {
             module: 'Make',
             action: 'SET_ORDER_PRICE',
             entity_type: 'make_order',
-            entity_id: orderId,
-            description: `Set price for order #${orderId} to ৳${customPrice}`,
-            new_value: { custom_price: customPrice },
+            entity_id: numericOrderId,
+            description: `Set price for order #${numericOrderId} to ৳${numericCustomPrice}`,
+            new_value: { custom_price: numericCustomPrice },
             performed_by: actor,
         });
 
         return { success: true };
     });
 
-    ipcMain.handle('mark-customization-paid', async (_e, { orderId }: any) => {
+    ipcMain.handle('mark-customization-paid', async (_e, { orderId, override }: any) => {
         const session = requireSession();
+        const role = String(session.role || '').toLowerCase().trim();
+        const canMarkPaid = isSessionAdminOrSuper(session)
+            || ['manager', 'accountant', 'cashier', 'accounts_manager', 'accounts manager', 'salesperson', 'salesman', 'sales'].includes(role)
+            || Boolean(session.permissions?.['record_make_payment'] || session.permissions?.['manage_billing'] || session.permissions?.['alter_bill']);
+        if (!canMarkPaid) {
+            throw new Error('Unauthorized: Insufficient permissions to mark customization orders paid');
+        }
         const actor = session.fullName || session.username;
-        const { data: order, error: fetchErr } = await supabase.from('make_orders').select('*').eq('id', orderId).maybeSingle();
+        const { data: order, error: fetchErr } = await supabase.from('make_orders').select('*').eq('id', Number(orderId)).maybeSingle();
         if (fetchErr || !order) throw new Error('Order not found');
 
-        const { error: updateErr } = await supabase.from('make_orders').update({
-            status: 'Placed',
-            updated_at: new Date().toISOString()
-        }).eq('id', orderId);
-        if (updateErr) throw updateErr;
+        const orderTotal = Number(order.final_price ?? order.sale_price ?? order.custom_price ?? 0);
+        const received = Number(order.money_received ?? 0);
+        const dueAmount = Math.max(
+            0,
+            order.amount_due !== null && order.amount_due !== undefined
+                ? Number(order.amount_due)
+                : Number((orderTotal - received).toFixed(2))
+        );
 
-        await supabase.from('make_order_updates').insert({
-            order_id: orderId,
+        if ((dueAmount > 0.005 || order.production_hold) && order.admin_approval_status !== 'approved') {
+            throw new Error(
+                `Cannot mark order #${orderId} paid/placed while an unpaid balance (৳${dueAmount.toLocaleString()}) or Production Hold remains without Administrator approval. Record payment or obtain Administrator approval first.`
+            );
+        }
+
+        const approvalResult = await MakeOrderService.approveOrder({
+            orderId: Number(orderId),
+            actorSession: {
+                userId: Number(session.id || (session as any).userId || 0),
+                username: session.username,
+                fullName: actor,
+                role: session.role,
+                permissions: session.permissions || {},
+            },
+            override: override ?? null,
+            notes: 'Customization payment & approval verified',
+        });
+        if (!approvalResult.success) {
+            throw new Error(approvalResult.error || `Cannot approve customization order #${orderId}`);
+        }
+
+        const { error: timelineErr } = await supabase.from('make_order_updates').insert({
+            order_id: Number(orderId),
             status: 'Placed',
             note: 'Payment confirmed. Proceeding with order.',
             updated_by: actor
         });
+        if (timelineErr) throw timelineErr;
 
         if (order.bill_id && order.bill_item_id) {
-            const { data: item } = await supabase.from('bill_items').select('*').eq('id', order.bill_item_id).maybeSingle();
-            const { data: bill } = await supabase.from('bills').select('*').eq('id', order.bill_id).maybeSingle();
+            const { data: item, error: itemFetchErr } = await supabase.from('bill_items').select('*').eq('id', order.bill_item_id).maybeSingle();
+            if (itemFetchErr) throw itemFetchErr;
+            const { data: bill, error: billFetchErr } = await supabase.from('bills').select('*').eq('id', order.bill_id).maybeSingle();
+            if (billFetchErr) throw billFetchErr;
 
             if (item && bill) {
                 const qty = Number(item.quantity) || 1;
-                const newPrice = Number(order.custom_price || 0) * qty;
+                const newPrice = Number(order.custom_price || order.sale_price || 0) * qty;
                 const oldPrice = Number(item.price || 0);
                 const diff = newPrice - oldPrice;
 
-                await supabase.from('bill_items').update({
-                    mrp: order.custom_price,
+                const { error: itemUpdErr } = await supabase.from('bill_items').update({
+                    mrp: order.custom_price || order.sale_price,
                     price: newPrice
                 }).eq('id', order.bill_item_id);
+                if (itemUpdErr) throw itemUpdErr;
 
-                await supabase.from('bills').update({
+                const { error: billUpdErr } = await supabase.from('bills').update({
                     grand_total: Number(bill.grand_total || 0) + diff
                 }).eq('id', order.bill_id);
+                if (billUpdErr) throw billUpdErr;
             }
         }
 
@@ -4703,7 +4530,7 @@ export function registerHandlers() {
             module: 'Make',
             action: 'MARK_PAID',
             entity_type: 'make_order',
-            entity_id: orderId,
+            entity_id: Number(orderId),
             description: `Marked custom order #${orderId} as paid`,
             performed_by: actor,
         });
@@ -4713,21 +4540,38 @@ export function registerHandlers() {
 
     // Note: create-make-order is registered by registerMakeHandlers()
 
-    ipcMain.handle('update-make-order-status', async (_e, { orderId, status, note }: any) => {
+    ipcMain.handle('update-make-order-status', async (_e, { orderId, status, note, photoUrl }: any) => {
         const session = requireSession();
+        const role = String(session.role || '').toLowerCase().trim();
+        const canUpdateStatus = isSessionAdminOrSuper(session)
+            || ['manager', 'factory_manager', 'factory manager', 'factory', 'furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)
+            || Boolean(session.permissions?.['update_make_stage'] || session.permissions?.['manage_make_orders']);
+        if (!canUpdateStatus) {
+            throw new Error('Unauthorized: Insufficient permissions to update make order status');
+        }
         const actor = session.fullName || session.username;
-        await supabase.from('make_orders').update({ status, updated_at: new Date().toISOString() }).eq('id', orderId);
-        await supabase.from('make_order_updates').insert({ order_id: orderId, status, note: note || '', updated_by: actor });
+        const stageResult = await MakeProductionService.advanceOrderStage({
+            orderId: Number(orderId),
+            targetStage: String(status || '').trim(),
+            note: typeof note === 'string' ? note : undefined,
+            photoUrl: typeof photoUrl === 'string' ? photoUrl : null,
+            actorName: actor,
+            actorRole: String(session.role || ''),
+            actorUserId: Number(session.id || (session as any).userId || 0),
+        });
+        if (!stageResult.success) {
+            throw new Error(stageResult.error || `Cannot update order #${orderId} status to ${status}`);
+        }
         await writeAuditLog({
             module: 'Make',
             action: 'UPDATE_STATUS',
             entity_type: 'make_order',
-            entity_id: orderId,
-            description: `Updated status of order #${orderId} to ${status}`,
-            new_value: { status, note },
+            entity_id: Number(orderId),
+            description: `Updated status of order #${orderId} to ${stageResult.stage || status}`,
+            new_value: { status: stageResult.stage || status, note },
             performed_by: actor,
         });
-        return { success: true };
+        return { success: true, stage: stageResult.stage };
     });
 
     ipcMain.handle('get-make-order-updates', async (_e, orderId) => {
@@ -4749,6 +4593,7 @@ export function registerHandlers() {
     // Note: delete-make-order and make-get-order-items are registered by registerMakeHandlers()
 
     ipcMain.handle('get-make-furniture-names', async () => {
+        requireSession();
         const { data } = await supabase.from('make_orders').select('furniture_name').order('furniture_name');
         return [...new Set((data || []).map((r: any) => r.furniture_name))];
     });
@@ -4767,6 +4612,11 @@ export function registerHandlers() {
     // ═══ AUDIT LOG ════════════════════════════════════════════════════════
 
     ipcMain.handle('get-audit-log', async (_e, { module, limit }: any) => {
+        const session = requireSession();
+        const role = String(session.role || '').toLowerCase().trim();
+        if (!isSessionAdminOrSuper(session) && !['manager', 'auditor'].includes(role)) {
+            throw new Error('Unauthorized: Admin or Auditor access required');
+        }
         let q = supabase.from('system_audit_log').select('*').order('performed_at', { ascending: false }).limit(limit || 200);
         if (module) q = q.eq('module', module);
         const { data } = await q;
@@ -4806,6 +4656,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-pending-alterations', async () => {
+        requireSession();
         const { data, error } = await supabase.from('bill_audit').select('*, bill:bills(invoice_number, customer:billing_customers(name))').eq('alter_status', 'pending_approval').order('changed_at', { ascending: false });
         if (error) throw error;
         return (data || []).map((r: any) => ({ 
@@ -4825,19 +4676,23 @@ export function registerHandlers() {
         if (!audit?.staged_data) throw new Error('Alteration not found');
         const staged = JSON.parse(audit.staged_data);
         const items: any[] = staged.items || [];
-        await supabase.from('bill_items').delete().eq('bill_id', audit.bill_id);
+        const { error: delItemsErr } = await supabase.from('bill_items').delete().eq('bill_id', audit.bill_id);
+        if (delItemsErr) throw delItemsErr;
         if (items.length) {
-            await supabase.from('bill_items').insert(items.map((i: any) => ({ bill_id: audit.bill_id, product_id: i.product_id || null, product_name: i.product_name, sku: i.sku || '', quantity: i.quantity, mrp: i.mrp, discount_pct: i.discount_pct || 0, discount_amt: i.discount_amt || 0, price: i.price })));
+            const { error: insItemsErr } = await supabase.from('bill_items').insert(items.map((i: any) => ({ bill_id: audit.bill_id, product_id: i.product_id || null, product_name: i.product_name, sku: i.sku || '', quantity: i.quantity, mrp: i.mrp, discount_pct: i.discount_pct || 0, discount_amt: i.discount_amt || 0, price: i.price })));
+            if (insItemsErr) throw insItemsErr;
             const subtotal = items.reduce((s: number, i: any) => s + i.mrp * i.quantity, 0);
             const discountTotal = items.reduce((s: number, i: any) => s + (i.discount_amt || 0), 0);
-            await supabase.from('bills').update({ 
+            const { error: billUpdErr } = await supabase.from('bills').update({ 
                 subtotal, 
                 discount_total: discountTotal, 
                 grand_total: staged.grand_total || (subtotal - discountTotal),
                 is_altered: true 
             }).eq('id', audit.bill_id);
+            if (billUpdErr) throw billUpdErr;
         }
-        await supabase.from('bill_audit').update({ alter_status: 'approved', reviewed_by: actor, reviewed_at: new Date().toISOString() }).eq('id', auditId);
+        const { error: auditUpdErr } = await supabase.from('bill_audit').update({ alter_status: 'approved', reviewed_by: actor, reviewed_at: new Date().toISOString() }).eq('id', auditId);
+        if (auditUpdErr) throw auditUpdErr;
         await writeAuditLog({ module: 'Billing', action: 'BILL_ALTER_APPROVED', entity_type: 'bill', entity_id: audit.bill_id, description: `Approved by ${actor}`, performed_by: actor });
         return { success: true };
     });
@@ -4849,7 +4704,8 @@ export function registerHandlers() {
         }
         const actor = session.fullName || session.username;
         const { data: audit } = await supabase.from('bill_audit').select('bill_id,alter_reason').eq('id', auditId).maybeSingle();
-        await supabase.from('bill_audit').update({ alter_status: 'rejected', reviewed_by: actor, reviewed_at: new Date().toISOString(), alter_reason: `${audit?.alter_reason || ''} | Rejected: ${rejectReason || ''}` }).eq('id', auditId);
+        const { error: rejectErr } = await supabase.from('bill_audit').update({ alter_status: 'rejected', reviewed_by: actor, reviewed_at: new Date().toISOString(), alter_reason: `${audit?.alter_reason || ''} | Rejected: ${rejectReason || ''}` }).eq('id', auditId);
+        if (rejectErr) throw rejectErr;
         await writeAuditLog({ module: 'Billing', action: 'BILL_ALTER_REJECTED', entity_type: 'bill', entity_id: audit?.bill_id, description: `Rejected by ${actor}. Reason: ${rejectReason}`, performed_by: actor });
         return { success: true };
     });
@@ -4872,6 +4728,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-bill-shipping', async (_e, billId: number) => {
+        requireSession();
         const { data } = await supabase.from('bill_shipping').select('*').eq('bill_id', billId).maybeSingle();
         return data || null;
     });
@@ -4896,6 +4753,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-shipment-history', async (_e, shipmentId: number) => {
+        requireSession();
         const { data } = await supabase.from('shipping_status_log').select('*').eq('shipment_id', shipmentId).order('created_at');
         return decryptRows(data || []);
     });
@@ -4931,23 +4789,53 @@ export function registerHandlers() {
             if (!magic.isValid) throw new Error(magic.error || 'Shipment image failed validation.');
             imagePath = await uploadOptimizedImage(imageBuffer, `ship_${shipmentId}_${status}`);
         }
+        const effectiveMakeOrderId = makeOrderId || shipment.make_order_id || null;
+        const effectiveBillId = billId || shipment.bill_id || null;
+        if (effectiveMakeOrderId && ['out_for_delivery', 'delivered'].includes(status)) {
+            const targetStage = status === 'delivered' ? 'Delivered' : 'Ready to Ship';
+            const { data: makeOrder, error: makeFetchErr } = await supabase
+                .from('make_orders')
+                .select('id, status, production_hold, admin_approval_status, approval_status, amount_due')
+                .eq('id', effectiveMakeOrderId)
+                .maybeSingle();
+            if (makeFetchErr || !makeOrder) {
+                throw makeFetchErr || new Error('Linked MAKE order not found.');
+            }
+            if (makeOrder.production_hold && makeOrder.admin_approval_status !== 'approved') {
+                throw new Error('Cannot ship or deliver a MAKE order while Production Hold is active without Administrator approval.');
+            }
+            if (makeOrder.approval_status !== 'sales_approved' || (Number(makeOrder.amount_due || 0) > 0 && makeOrder.admin_approval_status !== 'approved')) {
+                throw new Error('Cannot ship or deliver a MAKE order without Sales approval and payment/admin release.');
+            }
+            const stageCheck = MakeProductionService.validateTransition(makeOrder.status, targetStage, {
+                productionHold: makeOrder.production_hold,
+                adminApprovalStatus: makeOrder.admin_approval_status
+            });
+            if (!stageCheck.allowed) {
+                throw new Error(stageCheck.error || `Cannot transition linked MAKE order to ${targetStage}.`);
+            }
+        }
         const upd: any = { status, updated_by: actor, updated_at: new Date().toISOString() };
         if (imagePath) upd.packaging_image_path = imagePath;
         if (note) upd.delivery_note = note;
         const { error: updateError } = await supabase.from('bill_shipping').update(upd).eq('id', shipmentId);
         if (updateError) throw updateError;
-        const effectiveMakeOrderId = makeOrderId || shipment.make_order_id || null;
-        const effectiveBillId = billId || shipment.bill_id || null;
         const { error: logError } = await supabase.from('shipping_status_log').insert({ shipment_id: shipmentId, bill_id: effectiveBillId, make_order_id: effectiveMakeOrderId, status, note: note || '', image_path: imagePath, updated_by: actor, updated_by_role: actorRole });
         if (logError) throw logError;
         if (effectiveMakeOrderId && ['out_for_delivery', 'delivered'].includes(status)) {
-            const orderStage = status === 'delivered' ? 'Delivered' : 'Dispatched';
-            const orderUpdate: any = { status: orderStage, current_stage: orderStage, updated_at: new Date().toISOString() };
-            if (imagePath) orderUpdate.current_stage_photo = imagePath;
-            const { error: makeUpdateError } = await supabase.from('make_orders').update(orderUpdate).eq('id', effectiveMakeOrderId);
-            if (makeUpdateError) throw makeUpdateError;
-            const { error: timelineError } = await supabase.from('make_order_updates').insert({ order_id: effectiveMakeOrderId, status: orderStage, note: note || (status === 'delivered' ? 'Logistics marked shipment delivered.' : 'Logistics dispatched the order.'), photo_url: imagePath, photo_urls: imagePath ? [imagePath] : [], updated_by: `${actor} (${actorRole})` });
-            if (timelineError) console.warn('[MAKE Shipping] Failed to mirror logistics update to the order timeline:', timelineError.message);
+            const orderStage = status === 'delivered' ? 'Delivered' : 'Ready to Ship';
+            const stageResult = await MakeProductionService.advanceOrderStage({
+                orderId: Number(effectiveMakeOrderId),
+                targetStage: orderStage,
+                note: note || (status === 'delivered' ? 'Logistics marked shipment delivered.' : 'Logistics dispatched the order.'),
+                photoUrl: imagePath,
+                actorName: actor,
+                actorRole: String(actorRole || ''),
+                actorUserId: Number(session.id || (session as any).userId || 0),
+            });
+            if (!stageResult.success) {
+                throw new Error(stageResult.error || `Failed to advance linked MAKE order to ${orderStage}.`);
+            }
         }
         await writeAuditLog({ module: 'Shipping', action: 'SHIPPING_STATUS_UPDATED', entity_type: 'shipment', entity_id: shipmentId, description: `Status → "${status}" by ${actor}`, new_value: { status, note }, performed_by: actor });
         return { success: true };
@@ -4997,6 +4885,7 @@ export function registerHandlers() {
     // ═══ DB MONITORING ════════════════════════════════════════════════════
 
     ipcMain.handle('get-db-monitoring', async () => {
+        requireSession();
         const [products, bills, users, vouchers, makeOrders] = await Promise.all([
             supabase.from('products').select('id', { count: 'exact', head: true }),
             supabase.from('bills').select('id', { count: 'exact', head: true }),
@@ -5058,7 +4947,14 @@ export function registerHandlers() {
         }
         const actor = session.fullName || session.username;
         try {
-            const backupPath = path.join(getBackupDir(), backupName);
+            if (typeof backupName !== 'string' || !/^[a-zA-Z0-9._-]+\.json$/.test(backupName)) {
+                return { success: false, error: 'Invalid backup filename.' };
+            }
+            const backupDir = path.resolve(getBackupDir());
+            const backupPath = path.resolve(backupDir, backupName);
+            if (!backupPath.startsWith(backupDir + path.sep)) {
+                return { success: false, error: 'Unauthorized backup path.' };
+            }
             if (!fs.existsSync(backupPath)) return { success: false, error: 'Backup file not found' };
             const backup = JSON.parse(fs.readFileSync(backupPath, 'utf-8'));
             for (const [table, rows] of Object.entries(backup)) {
@@ -5172,7 +5068,10 @@ export function registerHandlers() {
 
     // ═══ DEVICE MONITORING ════════════════════════════════════════════════
 
-    ipcMain.handle('get-connected-devices', async () => getConnectedDevices());
+    ipcMain.handle('get-connected-devices', async () => {
+        requireSession();
+        return getConnectedDevices();
+    });
     ipcMain.handle('set-backup-node', async (_e, isBackup: boolean) => {
         const session = requireSession();
         if (!isSessionSuperadmin(session)) {
@@ -5250,6 +5149,7 @@ export function registerHandlers() {
 
     // Employees
     ipcMain.handle('hrm-get-employees', async () => {
+        requireSession();
         const { data, error } = await supabase.from('hrm_employees').select('*').order('name');
         if (error) throw error;
         return decryptRows(data || []);
@@ -5290,6 +5190,7 @@ export function registerHandlers() {
 
 
     ipcMain.handle('get-bill-exchange-count', async (_e, billId) => {
+        requireSession();
         const { count, error } = await supabase.from('exchange_orders').select('*', { count: 'exact', head: true }).eq('original_bill_id', billId);
         if (error) throw error;
         return count || 0;
@@ -5315,6 +5216,7 @@ export function registerHandlers() {
 
     // Attendance
     ipcMain.handle('hrm-get-attendance', async (_e, { date }: { date?: string }) => {
+        requireSession();
         let q = supabase.from('hrm_attendance').select('*, employee:employee_id(name)');
         if (date) q = q.eq('date', date);
         const { data, error } = await q.order('date', { ascending: false });
@@ -5346,6 +5248,7 @@ export function registerHandlers() {
 
     // Leaves
     ipcMain.handle('hrm-get-leaves', async () => {
+        requireSession();
         const { data, error } = await supabase.from('hrm_leaves').select('*, employee:employee_id(name)').order('created_at', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []);
@@ -5388,6 +5291,7 @@ export function registerHandlers() {
 
     // Payroll
     ipcMain.handle('hrm-get-payroll', async (_e, { month, year }) => {
+        requireSession();
         let q = supabase.from('hrm_payroll').select('*, employee:employee_id(name)');
         if (month) q = q.eq('month', month);
         if (year) q = q.eq('year', year);
@@ -5447,6 +5351,7 @@ export function registerHandlers() {
 
     // Holidays
     ipcMain.handle('hrm-get-holidays', async () => {
+        requireSession();
         const { data, error } = await supabase.from('hrm_holidays').select('*').order('holiday_date', { ascending: true });
         if (error) throw error;
         return data || [];
@@ -5511,6 +5416,7 @@ export function registerHandlers() {
     // ═══ CRM MODULE ═══════════════════════════════════════════════════════════
 
     ipcMain.handle('crm-get-customers', async () => {
+        requireSession();
         const cached = cache.get('billing_customers');
         if (cached) return cached;
 
@@ -5553,6 +5459,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('crm-get-tracking-logs', async (_e, { customerId }) => {
+        requireSession();
         const { data, error } = await supabase.from('crm_tracking').select('*, user:user_id(full_name)').eq('customer_id', customerId).order('created_at', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []);
@@ -5651,6 +5558,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-quotations', async () => {
+        requireSession();
         const { data, error } = await supabase
             .from('quotations')
             .select('id,quote_number,quote_date,valid_until,customer_name,company_name,grand_total,status')
@@ -5660,6 +5568,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-quotation', async (_e, id: number) => {
+        requireSession();
         const { data: quot, error } = await supabase
             .from('quotations')
             .select('*')
@@ -5696,136 +5605,9 @@ export function registerHandlers() {
         return { success: true };
     });
 
-    // ═══ CUSTOMER LEDGER & ADDRESSES ══════════════════════════════════════════
-    ipcMain.handle('get-customer-ledger-list', async (_e, _opts?: any) => {
-        const session = requireSession();
-        const isAdmin = isSessionAdminOrSuper(session);
-        const seeAll  = isAdmin || !!session.permissions?.['see_all_customers'] || !!session.permissions?.['canSeeAllCustomers'];
-        const caller  = session.username;
-
-        let query = supabase.from('billing_customers').select('*').order('name');
-
-        if (!seeAll && caller) {
-            // Scoped path: find customer_ids through this user's bills
-            const { data: bills } = await supabase
-                .from('bills')
-                .select('customer_id')
-                .eq('billed_by', caller)
-                .not('customer_id', 'is', null);
-
-            const custIds = [...new Set((bills || []).map((b: any) => b.customer_id).filter(Boolean))];
-            if (custIds.length > 0) {
-                query = query.in('id', custIds);
-            }
-        }
-
-        const { data: customers, error } = await query;
-        if (error) throw error;
-
-        const customerIds = (customers || []).map((c: any) => c.id);
-        const { data: billSums } = await supabase
-            .from('bills')
-            .select('customer_id, grand_total')
-            .in('customer_id', customerIds.length ? customerIds : [-1]);
-
-        const { data: paymentSums } = await supabase
-            .from('customer_payments')
-            .select('customer_id, amount, payment_type')
-            .in('customer_id', customerIds.length ? customerIds : [-1]);
-
-        return (customers || []).map((c: any) => {
-            const cBills = (billSums || []).filter((b: any) => b.customer_id === c.id);
-            const totalBilled = cBills.reduce((s: number, b: any) => s + (b.grand_total || 0), 0);
-            const cPayments = (paymentSums || []).filter((p: any) => p.customer_id === c.id);
-            const totalPaid = cPayments.filter((p: any) => p.payment_type === 'CREDIT').reduce((s: number, p: any) => s + (p.amount || 0), 0);
-            return {
-                id: c.id,
-                name: decryptField(c.name) || c.name,
-                phone: decryptField(c.phone) || c.phone,
-                email: decryptField(c.email) || c.email,
-                address: decryptField(c.address) || c.address,
-                total_bills: cBills.length,
-                balance: totalBilled - totalPaid,
-            };
-        });
-    });
-
-    ipcMain.handle('delete-billing-customer', async (_e, id: number) => {
-        const session = requireSession();
-        if (!isSessionAdminOrSuper(session)) {
-            throw new Error('Unauthorized: Admin or Super Admin access required');
-        }
-        const actor = session.fullName || session.username;
-
-        // 1. Unlink from bills
-        await supabase.from('bills').update({ customer_id: null }).eq('customer_id', id);
-        // 2. Unlink from quotations
-        await supabase.from('quotations').update({ customer_id: null }).eq('customer_id', id);
-        // 3. Unlink from exchange_orders
-        await supabase.from('exchange_orders').update({ customer_id: null }).eq('customer_id', id);
-        // 4. Delete payments
-        await supabase.from('customer_payments').delete().eq('customer_id', id);
-        // 5. Delete addresses
-        await supabase.from('customer_addresses').delete().eq('customer_id', id);
-        // 6. Delete the actual customer
-        const { error } = await supabase.from('billing_customers').delete().eq('id', id);
-        if (error) throw error;
-
-        // Invalidate cache
-        cache.invalidate('billing_customers');
-
-        // Broadcast to auto-refresh lists
-        BrowserWindow.getAllWindows().forEach(win => win.webContents.send('data-updated', 'billing_customers'));
-        await writeAuditLog({
-            module: 'CRM',
-            action: 'DELETE',
-            entity_type: 'billing_customer',
-            entity_id: id,
-            description: `Deleted billing customer #${id}`,
-            performed_by: actor,
-        });
-        return { success: true };
-    });
-
-    ipcMain.handle('get-customer-ledger-detail', async (_e, id: number) => {
-        const { data: cust } = await supabase.from('billing_customers').select('*').eq('id', id).single();
-        if (!cust) return null;
-        
-        const decryptedPhone = decryptField(cust.phone) || cust.phone;
-        let makeQuery = supabase.from('make_orders')
-            .select('*, items:make_order_items(*)')
-            .order('created_at', { ascending: false });
-
-        if (decryptedPhone) {
-            makeQuery = makeQuery.or(`customer_id.eq.${id},customer_phone.eq.${decryptedPhone},customer_phone.eq.${cust.phone}`);
-        } else {
-            makeQuery = makeQuery.eq('customer_id', id);
-        }
-
-        const [addressesRes, paymentsRes, billsRes, quotationsRes, exchangesRes, makeOrdersRes] = await Promise.all([
-            supabase.from('customer_addresses').select('*').eq('customer_id', id).order('created_at', { ascending: false }),
-            supabase.from('customer_payments').select('*').eq('customer_id', id).order('created_at', { ascending: false }),
-            supabase.from('bills').select('*').eq('customer_id', id).order('created_at', { ascending: false }),
-            supabase.from('quotations').select('*').eq('customer_id', id).order('created_at', { ascending: false }),
-            supabase.from('exchange_orders').select('*').eq('customer_id', id).order('created_at', { ascending: false }),
-            makeQuery
-        ]);
-
-        return { 
-            customer: decryptObject(cust), 
-            addresses: decryptRows(addressesRes.data || []), 
-            payments: decryptRows(paymentsRes.data || []), 
-            bills: decryptRows(billsRes.data || []), 
-            quotations: decryptRows(quotationsRes.data || []),
-            exchanges: decryptRows(exchangesRes.data || []),
-            make_orders: decryptRows(makeOrdersRes.data || [])
-        };
-    });
-
-
-
     // ═══ PERMISSION LEVELS ════════════════════════════════════════════════════
     ipcMain.handle('get-permission-levels', async () => {
+        requireSession();
         const { data, error } = await supabase
             .from('permission_levels')
             .select('*, approver:approver_user_id(full_name, username)')
@@ -5889,11 +5671,7 @@ export function registerHandlers() {
             return { success: false, error: 'Unauthorized: Administrator access required.' };
         }
         try {
-            const cfgPath = path.join(app.getPath('userData'), 'supabase-config.json');
-            let cfg: any = {};
-            if (fs.existsSync(cfgPath)) cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-            cfg.geminiKey = key ? encryptStandardSecret(key.trim()) : '';
-            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+            saveSupabaseConfig({ geminiKey: typeof key === 'string' ? key.trim() : '' });
             return { success: true };
         } catch (err: any) {
             return { success: false, error: err.message };
@@ -5906,17 +5684,14 @@ export function registerHandlers() {
             return '';
         }
         try {
-            const cfgPath = path.join(app.getPath('userData'), 'supabase-config.json');
-            if (fs.existsSync(cfgPath)) {
-                const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-                if (!cfg.geminiKey) return '';
-                return cfg.geminiKey.startsWith('enc:v1:') ? decryptStandardSecret(cfg.geminiKey) : cfg.geminiKey;
-            }
-        } catch {}
-        return '';
+            return loadConfig().geminiKey || '';
+        } catch {
+            return '';
+        }
     });
 
     ipcMain.handle('get-competitor-urls', async (_e, productId: number) => {
+        requireSession();
         const { data, error } = await supabase.from('product_competitor_urls').select('*').eq('product_id', productId).order('created_at', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []);
@@ -5959,6 +5734,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-market-analysis-history', async (_e, productId?: number) => {
+        requireSession();
         let q = supabase.from('market_analysis_history').select('*, product:products(item_name)').order('recorded_at', { ascending: false });
         if (productId) q = q.eq('product_id', productId);
         const { data, error } = await q;
@@ -6085,6 +5861,7 @@ export function registerHandlers() {
 
     // ═══ PAYMENT METHODS ══════════════════════════════════════════════════════
     ipcMain.handle('get-payment-methods', async () => {
+        requireSession();
         try {
             const { data, error } = await supabase
                 .from('payment_methods')
@@ -6177,6 +5954,7 @@ export function registerHandlers() {
 
     // ═══ PURCHASE REQUISITIONS ═══════════════════════════════════════════════════
     ipcMain.handle('get-purchase-requisitions', async (_e, filters?: any) => {
+        requireSession();
         try {
             let query = supabase
                 .from('purchase_requisitions')
@@ -6343,6 +6121,7 @@ export function registerHandlers() {
     }
 
     ipcMain.handle('get-purchase-requisition-history', async (_e, requisitionId: string) => {
+        requireSession();
         const { data, error } = await supabase
             .from('purchase_requisition_status_history')
             .select('*')
@@ -6600,7 +6379,7 @@ export function registerHandlers() {
         const session = requireSession();
         try {
             const userName = session.fullName || session.username;
-            const db = supabaseAdmin || supabase;
+            const db = supabase;
             const { data: before } = await db.from('purchase_requisitions').select('*').eq('id', id).maybeSingle();
 
             if (!before || before.status !== 'PENDING_ESTIMATE') {
@@ -6698,7 +6477,8 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-purchase-requisition-quotes', async (_e, id: string) => {
-        const db = supabaseAdmin || supabase;
+        requireSession();
+        const db = supabase;
         const { data, error } = await db
             .from('purchase_requisition_quotes')
             .select('*, supplier:ledgers(id,name,notes,contact_person,contact_number), product:products(id,name)')
@@ -6725,6 +6505,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-product-purchase-history', async (_e, productId: number) => {
+        requireSession();
         // Fetch from purchase_bill_items joined with purchase_bills and supplier ledgers
         const { data, error } = await supabase
             .from('purchase_bill_items')
@@ -7161,6 +6942,7 @@ export function registerHandlers() {
 
     // ═══ SUPPLIER SETTLEMENTS ═══════════════════════════════════════════════════
     ipcMain.handle('get-supplier-settlements', async (_e, supplierLedgerId?: number) => {
+        requireSession();
         let q = supabase
             .from('supplier_settlements')
             .select('*, purchase_bill:purchase_bills(bill_number, bill_date, grand_total), supplier:ledgers(name)')
@@ -7224,6 +7006,7 @@ export function registerHandlers() {
     // ─── SUPPLIER LEDGER DETAIL ───
     // ─── WEBSITE DASHBOARD ───
     ipcMain.handle('website-get-dashboard-data', async () => {
+        requireSession();
         try {
             const { count: billCount } = await supabase.from('bills').select('*', { count: 'exact', head: true });
             const { count: customerCount } = await supabase.from('billing_customers').select('*', { count: 'exact', head: true });
@@ -7345,6 +7128,7 @@ export function registerHandlers() {
 
     // ─── MEDIA & IMAGE DIAGNOSTICS ───
     ipcMain.handle('diagnose-image', async (_e, rawSrc: string) => {
+        requireSession();
         try {
             const { MediaProtocolService } = require('./services/media/MediaProtocolService');
             return await MediaProtocolService.getInstance().diagnoseImage(rawSrc);
@@ -7360,25 +7144,36 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('resolve-image-src', (event, imagePath: string) => {
+        requireSession();
         if (!imagePath || typeof imagePath !== 'string') return '';
         const trimmed = imagePath.trim();
         if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://') && !trimmed.startsWith('data:') && !trimmed.startsWith('app-media://')) {
             const cleanPath = trimmed.startsWith('file://') ? trimmed.replace(/^file:\/\//, '') : trimmed;
             const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-            const grant = MediaProtocolService.grantLocalMediaAccess(cleanPath, event.sender.id);
-            if (grant.success && grant.src) return grant.src;
+            const svc = MediaProtocolService.getInstance();
+            if (isUserDataRestrictedPath(cleanPath, svc.getApprovedRoots())) {
+                throw new Error('Unauthorized: Restricted userData media path.');
+            }
+            const grant = svc.grantLocalMediaAccess(cleanPath, event.sender.id);
+            if (grant?.url) return grant.url;
         }
         return trimmed;
     });
 
     ipcMain.handle('grant-local-media-access', (event, filePath: string, ttlMs?: number) => {
+        requireSession();
         const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-        return MediaProtocolService.grantLocalMediaAccess(filePath, event.sender.id, ttlMs);
+        const svc = MediaProtocolService.getInstance();
+        if (typeof filePath === 'string' && isUserDataRestrictedPath(filePath, svc.getApprovedRoots())) {
+            throw new Error('Unauthorized: Restricted userData media path.');
+        }
+        return svc.grantLocalMediaAccess(filePath, event.sender.id, ttlMs);
     });
 
     ipcMain.handle('revoke-local-media-access', (_event, token: string) => {
+        requireSession();
         const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-        return MediaProtocolService.revokeGrant(token);
+        return MediaProtocolService.getInstance().revokeGrant(token);
     });
 
     // ─── NAS SMART CONNECTION MANAGER ───
@@ -7429,6 +7224,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-stability-diagnostics', async () => {
+        requireSession();
         try {
             return WatchdogService.getInstance().getSanitizedDiagnostics();
         } catch {
@@ -7438,6 +7234,7 @@ export function registerHandlers() {
 
     // ─── SMART FAILOVER, DURABLE OUTBOX & 1GB QUOTA ───
     ipcMain.handle('get-outbox-status', async () => {
+        requireSession();
         try {
             return DurableOutboxService.getInstance().getStats();
         } catch {
@@ -7453,6 +7250,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-dead-letter-operations', async () => {
+        requireSession();
         try {
             return DurableOutboxService.getInstance().getDeadLetters();
         } catch {
@@ -7461,6 +7259,11 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('replay-dead-letter-operation', async (_e, id: string) => {
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase();
+        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
+            throw new Error('Forbidden: Administrator or Manager privileges required.');
+        }
         try {
             return { success: DurableOutboxService.getInstance().replayDeadLetter(id) };
         } catch (e: any) {
@@ -7469,6 +7272,11 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('replay-all-dead-letters', async () => {
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase();
+        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
+            throw new Error('Forbidden: Administrator or Manager privileges required.');
+        }
         try {
             return { count: DurableOutboxService.getInstance().replayAllDeadLetters() };
         } catch (e: any) {
@@ -7477,6 +7285,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-supabase-quota-status', async () => {
+        requireSession();
         try {
             return SupabaseQuotaManager.getInstance().getQuotaStatus();
         } catch {
@@ -7485,6 +7294,11 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('audit-supabase-quota', async () => {
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase();
+        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
+            throw new Error('Forbidden: Administrator or Manager privileges required.');
+        }
         try {
             return await SupabaseQuotaManager.getInstance().auditUsage();
         } catch (e: any) {
@@ -7493,6 +7307,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-consolidated-health', async () => {
+        requireSession();
         try {
             const engine = ConsolidatedHealthEngine.getInstance();
             return {
@@ -7505,6 +7320,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-pending-uploads', async () => {
+        requireSession();
         try {
             return DurableUploadService.getInstance().getStagedUploads();
         } catch {
@@ -7513,6 +7329,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('retry-staged-upload', async (_e, id: string) => {
+        requireSession();
         try {
             return await DurableUploadService.getInstance().dispatchUpload(id);
         } catch (e: any) {

@@ -19,6 +19,7 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { BrowserWindow } from 'electron';
 import { getCfAccessHeaders, getNasStorageCandidates } from '../../supabase';
+import { isApprovedCloudflareTunnelUrl } from '../../utils/cloudflareTunnel';
 import { DurableOutboxService } from '../outbox/DurableOutboxService';
 import { DurableUploadService } from '../media/DurableUploadService';
 
@@ -89,6 +90,9 @@ export class ConsolidatedHealthEngine {
     public startMonitoring(intervalMs = 10000): void {
         if (this.probeTimer) return;
         this.probeTimer = setInterval(() => this.runHealthCycle().catch(() => {}), intervalMs);
+        if (typeof (this.probeTimer as any)?.unref === 'function') {
+            (this.probeTimer as any).unref();
+        }
         console.log(`[ConsolidatedHealth] Started health monitor (cycle: ${intervalMs}ms).`);
         // Immediate initial run
         this.runHealthCycle().catch(() => {});
@@ -129,11 +133,9 @@ export class ConsolidatedHealthEngine {
         this.isProbing = true;
 
         try {
-            const [nasDbRes, nasStorageRes, sbDbRes, sbStorageRes] = await Promise.all([
+            const [nasDbRes, nasStorageRes] = await Promise.all([
                 this.probeNasDatabase(),
                 this.probeNasStorage(),
-                this.probeSupabaseDatabase(),
-                this.probeSupabaseStorage()
             ]);
 
             this.isNasDbHealthy = nasDbRes.healthy;
@@ -144,8 +146,8 @@ export class ConsolidatedHealthEngine {
             this.nasStorageLatencyMs = nasStorageRes.latency;
             this.activeNasStorageUrl = nasStorageRes.url;
 
-            this.isSupabaseDbHealthy = sbDbRes;
-            this.isSupabaseStorageHealthy = sbStorageRes;
+            this.isSupabaseDbHealthy = false;
+            this.isSupabaseStorageHealthy = false;
             this.lastProbeTime = Date.now();
 
             // Track consecutive failure counts
@@ -216,7 +218,7 @@ export class ConsolidatedHealthEngine {
 
         for (const base of candidates) {
             try {
-                const isTunnel = base.startsWith('https://');
+                const isTunnel = isApprovedCloudflareTunnelUrl(base);
                 const headers = isTunnel ? cfHeaders : {};
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), 2500);
@@ -239,47 +241,11 @@ export class ConsolidatedHealthEngine {
     }
 
     private async probeSupabaseDatabase(): Promise<boolean> {
-        if (!this.supabaseClient) return false;
-        // RLS intentionally denies anon. A pre-login table probe only creates
-        // noisy 401s and falsely treats authorization as database availability.
-        try {
-            const { data: authState, error: authError } = await this.supabaseClient.auth.getSession();
-            if (authError || !authState.session?.access_token) return false;
-        } catch {
-            return false;
-        }
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3000);
-        try {
-            const timeoutPromise = new Promise<any>((_, reject) =>
-                setTimeout(() => reject(new Error('Supabase DB timeout')), 3000)
-            );
-            const queryPromise = this.supabaseClient.from('companies').select('id').abortSignal(controller.signal).limit(1);
-            const res = await Promise.race([queryPromise, timeoutPromise]);
-            return !res.error;
-        } catch {
-            return false;
-        } finally {
-            clearTimeout(timeoutId);
-        }
+        return false;
     }
 
     private async probeSupabaseStorage(): Promise<boolean> {
-        if (!this.supabaseClient) return false;
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3000);
-        try {
-            const timeoutPromise = new Promise<any>((_, reject) =>
-                setTimeout(() => reject(new Error('Supabase Storage timeout')), 3000)
-            );
-            const listPromise = this.supabaseClient.storage.from('make-order-files').list('', { limit: 1 });
-            const res = await Promise.race([listPromise, timeoutPromise]);
-            return !res.error;
-        } catch {
-            return false;
-        } finally {
-            clearTimeout(timeoutId);
-        }
+        return false;
     }
 
     // ── State Machine Transition Logic ──────────────────────────────────────────

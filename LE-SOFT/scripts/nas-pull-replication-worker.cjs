@@ -91,8 +91,10 @@ async function initCheckpoints(pgClient) {
 
     // Self-healing: ensure TrueNAS PostgreSQL tables have all replicated columns and indexes
     await pgClient.query(`
-        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT 0;
-        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS sale_price NUMERIC DEFAULT 0;
+        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT NULL;
+        ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS sale_price NUMERIC DEFAULT NULL;
+        ALTER TABLE make_orders ALTER COLUMN total_price SET DEFAULT NULL;
+        ALTER TABLE make_orders ALTER COLUMN sale_price SET DEFAULT NULL;
         ALTER TABLE make_orders ALTER COLUMN designer_name DROP NOT NULL;
         ALTER TABLE make_orders ALTER COLUMN designer_name SET DEFAULT 'System';
         ALTER TABLE make_orders ADD COLUMN IF NOT EXISTS invoice_attachment_urls TEXT[] DEFAULT '{}'::text[];
@@ -126,8 +128,10 @@ async function initCheckpoints(pgClient) {
         );
         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS category VARCHAR(100);
         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS category_id INTEGER;
-        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC(14, 2) DEFAULT 0.00;
-        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS sale_price NUMERIC(14, 2) DEFAULT 0.00;
+        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC(14, 2) DEFAULT NULL;
+        ALTER TABLE make_products ADD COLUMN IF NOT EXISTS sale_price NUMERIC(14, 2) DEFAULT NULL;
+        ALTER TABLE make_products ALTER COLUMN cost_price SET DEFAULT NULL;
+        ALTER TABLE make_products ALTER COLUMN sale_price SET DEFAULT NULL;
         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS max_discount_type VARCHAR(20) DEFAULT 'percent';
         ALTER TABLE make_products ADD COLUMN IF NOT EXISTS max_discount_value NUMERIC(14, 2) DEFAULT 0.00;
         CREATE INDEX IF NOT EXISTS idx_make_products_updated_at_id ON make_products (updated_at ASC, id ASC);
@@ -711,8 +715,8 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
             ord.customer_name || null,
             ord.designer_name || 'System',
             ord.salesman_id || null,
-            ord.total_price || ord.sale_price || 0,
-            ord.sale_price || ord.total_price || 0,
+            resolveOrderPricePair(ord).totalPrice,
+            resolveOrderPricePair(ord).salePrice,
             ord.current_stage || ord.stage || 'Draft',
             ord.status || 'Placed',
             ord.invoice_attachment_urls || [],
@@ -737,8 +741,8 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
             ord.customer_name || 'Customer',
             ord.designer_name || 'System',
             ord.salesman_id || null,
-            ord.total_price || ord.sale_price || 0,
-            ord.sale_price || ord.total_price || 0,
+            resolveOrderPricePair(ord).totalPrice,
+            resolveOrderPricePair(ord).salePrice,
             ord.current_stage || ord.stage || 'Draft',
             ord.status || 'Placed',
             ord.invoice_attachment_urls || [],
@@ -764,14 +768,15 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING id;
         `;
+        const { totalPrice: resolvedGenTotalPrice, salePrice: resolvedGenSalePrice } = resolveOrderPricePair(ord);
         const insRes = await pgClient.query(insertGenSql, [
             ordNumber,
             ord.furniture_name || '',
             ord.customer_name || 'Customer',
             ord.designer_name || 'System',
             ord.salesman_id || null,
-            ord.total_price || ord.sale_price || 0,
-            ord.sale_price || ord.total_price || 0,
+            resolvedGenTotalPrice,
+            resolvedGenSalePrice,
             ord.current_stage || ord.stage || 'Draft',
             ord.status || 'Placed',
             ord.invoice_attachment_urls || [],
@@ -787,6 +792,28 @@ async function upsertOrderRecord(pgClient, supabaseClient, ord, logger = console
     await recordIdMapping(pgClient, 'make_orders', sourceOrdIdStr, targetId, ordNumber);
 
     return { targetId, deleted: false };
+}
+
+/**
+ * Preserves nullable monetary prices during cloud-to-NAS pull replication:
+ * - Explicit zero (`0` / `"0"`) stays `0`
+ * - `null`, `undefined`, empty string, or non-finite values stay `null`
+ */
+function preserveNullablePrice(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+}
+
+function resolveOrderPricePair(ord) {
+    const rawTotal = ord?.total_price;
+    const rawSale = ord?.sale_price;
+    const hasTotal = rawTotal !== null && rawTotal !== undefined && rawTotal !== '';
+    const hasSale = rawSale !== null && rawSale !== undefined && rawSale !== '';
+    return {
+        totalPrice: preserveNullablePrice(hasTotal ? rawTotal : rawSale),
+        salePrice: preserveNullablePrice(hasSale ? rawSale : rawTotal),
+    };
 }
 
 /**
@@ -917,8 +944,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
                 prod.created_by || null,
                 prod.category || null,
                 targetCategoryId,
-                prod.cost_price !== undefined ? prod.cost_price : 0,
-                prod.sale_price !== undefined ? prod.sale_price : 0,
+                preserveNullablePrice(prod.cost_price),
+                preserveNullablePrice(prod.sale_price),
                 prod.max_discount_type || 'percent',
                 prod.max_discount_value !== undefined ? prod.max_discount_value : 0,
                 prodUpdatedAt,
@@ -1035,8 +1062,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
                     prod.created_by || null,
                     prod.category || null,
                     targetCategoryId,
-                    prod.cost_price !== undefined ? prod.cost_price : 0,
-                    prod.sale_price !== undefined ? prod.sale_price : 0,
+                    preserveNullablePrice(prod.cost_price),
+                    preserveNullablePrice(prod.sale_price),
                     prod.max_discount_type || 'percent',
                     prod.max_discount_value !== undefined ? prod.max_discount_value : 0,
                     prod.created_at || new Date().toISOString(),
@@ -1124,8 +1151,8 @@ async function upsertProductRecord(pgClient, supabaseClient, prod, logger = cons
                     prod.created_by || null,
                     prod.category || null,
                     targetCategoryId,
-                    prod.cost_price !== undefined ? prod.cost_price : 0,
-                    prod.sale_price !== undefined ? prod.sale_price : 0,
+                    preserveNullablePrice(prod.cost_price),
+                    preserveNullablePrice(prod.sale_price),
                     prod.max_discount_type || 'percent',
                     prod.max_discount_value !== undefined ? prod.max_discount_value : 0,
                     prod.created_at || new Date().toISOString(),
@@ -1863,8 +1890,8 @@ async function pullBusinessData(supabaseClient, pgClient, options = {}) {
                             itm.size_label || itm.dimensions_text || '',
                             itm.color_name || '',
                             itm.quantity || 1,
-                            itm.item_cost_price || 0,
-                            itm.item_sale_price || null,
+                            preserveNullablePrice(itm.item_cost_price),
+                            preserveNullablePrice(itm.item_sale_price),
                             itm.is_customized || false,
                             itm.custom_dimensions || null,
                             itm.technical_drawing_url || null,
@@ -1889,8 +1916,8 @@ async function pullBusinessData(supabaseClient, pgClient, options = {}) {
                             itm.size_label || itm.dimensions_text || '',
                             itm.color_name || '',
                             itm.quantity || 1,
-                            itm.item_cost_price || 0,
-                            itm.item_sale_price || null,
+                            preserveNullablePrice(itm.item_cost_price),
+                            preserveNullablePrice(itm.item_sale_price),
                             itm.is_customized || false,
                             itm.custom_dimensions || null,
                             itm.technical_drawing_url || null,
@@ -3521,6 +3548,8 @@ module.exports = {
     updateCheckpoint,
     normalizeStorageObjectKey,
     isMissingColumnError,
+    preserveNullablePrice,
+    resolveOrderPricePair,
     getIdMapping,
     recordIdMapping,
     resolveTargetProductId,

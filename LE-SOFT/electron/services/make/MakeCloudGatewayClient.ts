@@ -100,22 +100,15 @@ export class MakeCloudGatewayClient {
                 }
             }
 
-            const response = await this.fetcher(`${this.projectUrl.replace(/\/$/, '')}/functions/v1/make-data-gateway`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ table, calls }),
-                signal: AbortSignal.timeout(30000)
-            });
-            const body = await response.json().catch(() => ({}));
-            if (!response.ok || body.error) {
-                return {
-                    data: null,
-                    error: body.error || { code: `HTTP_${response.status}`, message: `Cloud database gateway rejected the request (${response.status}).` },
-                    status: response.status,
-                    statusText: response.statusText
-                };
-            }
-            return { data: body.data ?? null, error: null, status: response.status, statusText: response.statusText, count: body.count ?? null };
+            return {
+                data: null,
+                error: {
+                    code: 'SUPABASE_DECOMMISSIONED',
+                    message: 'Supabase cloud gateway is decommissioned. Configure and connect TrueNAS PostgREST.'
+                },
+                status: 503,
+                statusText: 'Service Unavailable'
+            };
         } catch (error: any) {
             return {
                 data: null,

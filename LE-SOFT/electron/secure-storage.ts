@@ -50,10 +50,20 @@ let testSafeStorageMock: {
 let customUserDataPath: string | null = null;
 
 /**
+ * Returns the active test mock only in unpackaged test/dev environments.
+ */
+function getActiveSafeStorageMock() {
+    if (app?.isPackaged) {
+        return null;
+    }
+    return testSafeStorageMock;
+}
+
+/**
  * Returns the userData directory path.
  */
 export function getUserDataPath(): string {
-    if (customUserDataPath) return customUserDataPath;
+    if (!app?.isPackaged && customUserDataPath) return customUserDataPath;
     try {
         if (app?.getPath) {
             return app.getPath('userData');
@@ -63,17 +73,25 @@ export function getUserDataPath(): string {
 }
 
 /**
- * For testing: override the userData path.
+ * For testing: override the userData path. Disabled in packaged builds.
  */
 export function _setCustomUserDataPathForTesting(p: string | null): void {
+    if (app?.isPackaged) {
+        customUserDataPath = null;
+        throw new Error('_setCustomUserDataPathForTesting is disabled in packaged production builds.');
+    }
     customUserDataPath = p;
     cachedFallbackKey = null;
 }
 
 /**
- * For testing: override the safeStorage provider.
+ * For testing: override the safeStorage provider. Disabled in packaged builds.
  */
 export function _setSafeStorageForTesting(mock: typeof testSafeStorageMock): void {
+    if (app?.isPackaged) {
+        testSafeStorageMock = null;
+        throw new Error('_setSafeStorageForTesting is disabled in packaged production builds.');
+    }
     testSafeStorageMock = mock;
 }
 
@@ -81,8 +99,9 @@ export function _setSafeStorageForTesting(mock: typeof testSafeStorageMock): voi
  * Returns whether Electron safeStorage (DPAPI / Keychain) is available.
  */
 export function isSafeStorageAvailable(): boolean {
-    if (testSafeStorageMock) {
-        return testSafeStorageMock.isEncryptionAvailable();
+    const activeMock = getActiveSafeStorageMock();
+    if (activeMock) {
+        return activeMock.isEncryptionAvailable();
     }
     try {
         return !!electronSafeStorage?.isEncryptionAvailable?.();
@@ -164,8 +183,9 @@ export function encryptPrivilegedSecret(plaintext: string): string {
     }
 
     let encryptedBuf: Buffer;
-    if (testSafeStorageMock) {
-        encryptedBuf = testSafeStorageMock.encryptString(plaintext);
+    const activeMock = getActiveSafeStorageMock();
+    if (activeMock) {
+        encryptedBuf = activeMock.encryptString(plaintext);
     } else {
         encryptedBuf = electronSafeStorage.encryptString(plaintext);
     }
@@ -198,8 +218,9 @@ export function decryptPrivilegedSecret(ciphertext: string): string {
     const payloadBase64 = ciphertext.slice(PREFIX_SAFESTORAGE.length);
     const encBuffer = Buffer.from(payloadBase64, 'base64');
 
-    if (testSafeStorageMock) {
-        return testSafeStorageMock.decryptString(encBuffer);
+    const activeMock = getActiveSafeStorageMock();
+    if (activeMock) {
+        return activeMock.decryptString(encBuffer);
     }
     return electronSafeStorage.decryptString(encBuffer);
 }
@@ -218,8 +239,9 @@ export function encryptStandardSecret(plaintext: string): string {
     }
 
     if (isSafeStorageAvailable()) {
-        const encBuffer = testSafeStorageMock
-            ? testSafeStorageMock.encryptString(plaintext)
+        const activeMock = getActiveSafeStorageMock();
+        const encBuffer = activeMock
+            ? activeMock.encryptString(plaintext)
             : electronSafeStorage.encryptString(plaintext);
         return `${PREFIX_SAFESTORAGE}${encBuffer.toString('base64')}`;
     }
@@ -254,8 +276,9 @@ export function decryptStandardSecret(ciphertext: string): string {
             throw new Error('safeStorage is currently unavailable to decrypt this secret');
         }
         const encBuffer = Buffer.from(ciphertext.slice(PREFIX_SAFESTORAGE.length), 'base64');
-        return testSafeStorageMock
-            ? testSafeStorageMock.decryptString(encBuffer)
+        const activeMock = getActiveSafeStorageMock();
+        return activeMock
+            ? activeMock.decryptString(encBuffer)
             : electronSafeStorage.decryptString(encBuffer);
     }
 

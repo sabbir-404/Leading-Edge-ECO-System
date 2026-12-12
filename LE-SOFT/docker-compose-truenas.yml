@@ -46,11 +46,13 @@ services:
     environment:
       PORT: 8085
       ADMIN_SECRET: ${CONNECTION_MANAGER_ADMIN_SECRET:?Error: CONNECTION_MANAGER_ADMIN_SECRET must be set and cannot use default}
-      PGHOST: ${PGHOST:-127.0.0.1}
+      PGHOST: ${PGHOST:-host.docker.internal}
       PGPORT: ${PGPORT:-5432}
       PGDATABASE: ${PGDATABASE:-lesoft}
       PGUSER: ${PGUSER:-nas_connection_service}
       PGPASSWORD: ${PGPASSWORD:?Error: PGPASSWORD must be set for durable client registry persistence}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8085/health"]
       interval: 15s
@@ -97,6 +99,27 @@ services:
       SUPABASE_REPLICATION_KEY: ${SUPABASE_REPLICATION_KEY}
       REPLICATION_INTERVAL_MS: ${REPLICATION_INTERVAL_MS:-15000}
       PRUNE_CLOUD_AFTER_NAS_CONFIRMATION: ${PRUNE_CLOUD_AFTER_NAS_CONFIRMATION:-false}
+    restart: always
+
+  truenas-cloud-sync-daemon:
+    image: node:20-alpine
+    container_name: lesoft-truenas-cloud-sync
+    working_dir: /app
+    volumes:
+      - ${TRUENAS_CLOUD_SYNC_SCRIPT:-./scripts/truenas-to-supabase-sync-daemon.cjs}:/app/truenas-to-supabase-sync-daemon.cjs:ro
+    command: sh -c "npm install -g pg && NODE_PATH=$$(npm root -g) node /app/truenas-to-supabase-sync-daemon.cjs --daemon"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TRUENAS_PG_HOST: ${TRUENAS_PG_HOST:-host.docker.internal}
+      TRUENAS_PG_PORT: ${TRUENAS_PG_PORT:-5432}
+      TRUENAS_PG_DATABASE: ${TRUENAS_PG_DATABASE:-lesoft}
+      TRUENAS_PG_USER: ${TRUENAS_PG_USER:-nas_replicator}
+      TRUENAS_PG_PASSWORD: ${TRUENAS_PG_PASSWORD:?Error: TRUENAS_PG_PASSWORD must be set}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:?Error: SUPABASE_ANON_KEY must be set}
+      CLOUD_AUTH_SYNC_FUNCTION_URL: ${CLOUD_AUTH_SYNC_FUNCTION_URL:?Error: CLOUD_AUTH_SYNC_FUNCTION_URL must be set}
+      CLOUD_SYNC_INTERNAL_SECRET: ${CLOUD_SYNC_INTERNAL_SECRET:?Error: CLOUD_SYNC_INTERNAL_SECRET must be set}
+      CLOUD_SYNC_INTERVAL_MS: ${CLOUD_SYNC_INTERVAL_MS:-15000}
     restart: always
 
 volumes:

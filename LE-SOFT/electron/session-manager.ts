@@ -20,6 +20,8 @@ export interface UserSession {
 }
 
 let activeUserSession: UserSession | null = null;
+// Retained strictly in main-process memory for scoped DB admin RPCs; never serialized over IPC.
+let activeOperatorSessionToken: string | null = null;
 
 export class SessionManager {
     /**
@@ -44,6 +46,14 @@ export class SessionManager {
         return activeUserSession;
     }
 
+    public static setOperatorSessionToken(token: string | null): void {
+        activeOperatorSessionToken = token && token.trim() ? token.trim() : null;
+    }
+
+    public static getOperatorSessionToken(): string | null {
+        return activeOperatorSessionToken;
+    }
+
     /**
      * Retrieves the current authenticated session.
      */
@@ -56,6 +66,7 @@ export class SessionManager {
      */
     public static clearSession(): void {
         activeUserSession = null;
+        activeOperatorSessionToken = null;
     }
 
     /**

@@ -32,10 +32,11 @@ import { app, BrowserWindow } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { getRuntimeEnvironment, isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../runtime-environment';
+import { isApprovedCloudflareDbTunnelUrl } from '../utils/cloudflareTunnel';
 
-export type DatabaseTarget = 'nas' | 'supabase';
+export type DatabaseTarget = 'nas';
 export type CircuitBreakerState = 'healthy' | 'degraded' | 'recovering' | 'offline';
-export type ConnectionTier = 'nas_local' | 'nas_tunnel' | 'nas_public' | 'supabase';
+export type ConnectionTier = 'nas_local' | 'nas_tunnel' | 'nas_public' | 'offline';
 
 export interface DatabaseMetrics {
     totalQueries: number;
@@ -122,8 +123,8 @@ export class DatabaseFailoverEngine {
     private onRecreateNasClient?: (url: string) => void;
 
     private circuitState: CircuitBreakerState = 'healthy';
-    private connectionTier: ConnectionTier = 'supabase';
-    private activeTarget: DatabaseTarget = 'supabase';
+    private connectionTier: ConnectionTier = 'nas_tunnel';
+    private activeTarget: DatabaseTarget = 'nas';
     private activeNasUrl: string | null = null;
     private lastWorkingNasUrl: string | null = null;
     private connectionStatePath: string;
@@ -174,13 +175,13 @@ export class DatabaseFailoverEngine {
         orderCount: number;
         storageUsageMb: number;
     } = {
-        lastSuccessfulMirrorTime: null,
-        lastBootstrapTime: null,
-        productCount: 0,
-        categoryCount: 0,
-        orderCount: 0,
-        storageUsageMb: 0
-    };
+            lastSuccessfulMirrorTime: null,
+            lastBootstrapTime: null,
+            productCount: 0,
+            categoryCount: 0,
+            orderCount: 0,
+            storageUsageMb: 0
+        };
 
     private metrics: DatabaseMetrics = {
         totalQueries: 0,
@@ -218,7 +219,7 @@ export class DatabaseFailoverEngine {
                     this.connectionTier = parsed.tier;
                 }
             }
-        } catch {}
+        } catch { }
     }
 
     private saveNasConnectionState(): void {
@@ -229,7 +230,7 @@ export class DatabaseFailoverEngine {
                 tier: this.connectionTier,
                 updatedAt: Date.now()
             }, null, 2), 'utf-8');
-        } catch {}
+        } catch { }
     }
 
     public static getInstance(): DatabaseFailoverEngine {
@@ -261,45 +262,17 @@ export class DatabaseFailoverEngine {
     }
 
     public getActiveClient(): SupabaseClient {
-        // Keep direct queries on the same target selected by the health-checked
-        // failover state. The documented architecture is NAS-primary with
-        // Supabase as fallback; returning Supabase unconditionally caused direct
-        // CRUD calls to split from executeRead/executeWrite and the WordPress
-        // portal, which use NAS while it is healthy.
-        if (this.activeTarget === 'nas' && this.nasClient) return this.nasClient;
-        if (this.activeTarget === 'supabase' && this.supabaseClient) return this.supabaseClient;
-
-        // A missing client should not silently escalate a normal app query to
-        // the service-role client, which bypasses RLS. Use only the public
-        // authenticated clients as a last-resort availability fallback.
         if (this.nasClient) return this.nasClient;
-        if (this.supabaseClient) return this.supabaseClient;
-        throw new Error('No database client available.');
+        throw new Error('TrueNAS PostgreSQL client is not initialized.');
     }
 
-    /**
-     * Returns the active server-side query client. In the main process only,
-     * cloud fallback may use the configured privileged client so the custom
-     * LE-SOFT session model can pass Supabase RLS without exposing the key to
-     * renderer code. Authentication APIs continue to use the public client.
-     */
-    public getActiveQueryClient(table?: string): SupabaseClient {
-        if (this.activeTarget === 'nas' && this.nasClient) return this.nasClient;
-        if (this.activeTarget === 'supabase' && (this.supabaseAdmin || this.supabaseClient)) {
-            // MAKE and staff directory operations must use the server-side
-            // authorization gateway. It keeps the service key out of the client.
-            if (table?.startsWith('make_') || table === 'users' || table === 'user_groups') {
-                if (!this.makeGateway) throw this.makeCloudBackendUnavailableError();
-                return this.makeGateway;
-            }
-            return this.supabaseClient || this.supabaseAdmin!;
-        }
+    public getActiveQueryClient(_table?: string): SupabaseClient {
         return this.getActiveClient();
     }
 
     private makeCloudBackendUnavailableError(): Error {
         return new Error(
-            'Supabase is enforcing server-only access for MAKE data, but no trusted cloud MAKE backend is configured. Restore NAS access or configure the approved server-side integration.'
+            'TrueNAS PostgreSQL is offline or unreachable. Supabase Cloud fallback is decommissioned.'
         );
     }
 
@@ -357,7 +330,7 @@ export class DatabaseFailoverEngine {
                     severity: (payload.error || (payload.reconciliationResult && payload.reconciliationResult.failed > 0)) ? 'error' : 'warning'
                 });
             }
-        } catch {}
+        } catch { }
     }
 
     public getStatus(): DatabaseStatus {
@@ -367,14 +340,14 @@ export class DatabaseFailoverEngine {
         else if (usageMb >= 800) warningState = 'warning';
 
         // Stricter Fallback-Ready determination: requires categories, products, orders, and verified mirror timestamp
-        const isFallbackReady = this.freshnessData.categoryCount > 0 && 
-                                this.freshnessData.productCount > 0 &&
-                                (this.freshnessData.orderCount > 0 || this.freshnessData.lastBootstrapTime !== null) &&
-                                this.freshnessData.lastSuccessfulMirrorTime !== null;
+        const isFallbackReady = this.freshnessData.categoryCount > 0 &&
+            this.freshnessData.productCount > 0 &&
+            (this.freshnessData.orderCount > 0 || this.freshnessData.lastBootstrapTime !== null) &&
+            this.freshnessData.lastSuccessfulMirrorTime !== null;
 
         return {
             activeTarget: this.activeTarget,
-            supabaseAdminConfigured: Boolean(this.supabaseAdmin),
+            supabaseAdminConfigured: false,
             circuitState: this.circuitState,
             connectionTier: this.connectionTier,
             activeNasUrl: this.activeNasUrl,
@@ -400,8 +373,8 @@ export class DatabaseFailoverEngine {
             latencyStats: {
                 lastLatencyMs: this.lastLatencyMs,
                 avgLatencyMs: this.avgLatencyMs,
-                p95LatencyMs: this.latencyHistory.length > 0 
-                    ? [...this.latencyHistory].sort((a, b) => a - b)[Math.floor(this.latencyHistory.length * 0.95)] || this.lastLatencyMs 
+                p95LatencyMs: this.latencyHistory.length > 0
+                    ? [...this.latencyHistory].sort((a, b) => a - b)[Math.floor(this.latencyHistory.length * 0.95)] || this.lastLatencyMs
                     : this.lastLatencyMs,
                 cooldownRemainingMs: Math.max(0, this.cooldownUntil - Date.now())
             }
@@ -416,7 +389,7 @@ export class DatabaseFailoverEngine {
                     win.webContents.send('db-status-changed', status);
                 }
             });
-        } catch {}
+        } catch { }
     }
 
     // ── Fast Parallel Health Checking ────────────────────────────────────────────
@@ -471,7 +444,7 @@ export class DatabaseFailoverEngine {
 
         // 1. Fast check: If last working URL is known, test it first with tight timeout (800ms)
         if (this.lastWorkingNasUrl && !(isNonProductionEnvironment() && !isAllowedNonProductionEndpoint(this.lastWorkingNasUrl))) {
-            const headers = this.lastWorkingNasUrl.startsWith('https://') ? cfHeaders : {};
+            const headers = isApprovedCloudflareDbTunnelUrl(this.lastWorkingNasUrl) ? cfHeaders : {};
             const t0 = Date.now();
             const alive = await this.pingUrl(this.lastWorkingNasUrl, 800, headers);
             if (alive) {
@@ -483,10 +456,18 @@ export class DatabaseFailoverEngine {
         }
 
         // 2. Parallel race across candidate endpoints with bounded timeout (max 1200ms)
+        const includeTunnelCandidate = Boolean(
+            tunnel && (
+                isApprovedCloudflareDbTunnelUrl(tunnel)
+                || (isNonProductionEnvironment() && isAllowedNonProductionEndpoint(tunnel))
+            )
+        );
         const tests = [
             { url: local, tier: 'nas_local' as ConnectionTier, headers: {}, timeout: 600 },
             { url: pub, tier: 'nas_public' as ConnectionTier, headers: {}, timeout: 1000 },
-            ...(tunnel ? [{ url: tunnel, tier: 'nas_tunnel' as ConnectionTier, headers: cfHeaders, timeout: 1200 }] : [])
+            ...(includeTunnelCandidate && tunnel
+                ? [{ url: tunnel, tier: 'nas_tunnel' as ConnectionTier, headers: isApprovedCloudflareDbTunnelUrl(tunnel) ? cfHeaders : {}, timeout: 1200 }]
+                : [])
         ];
 
         try {
@@ -556,10 +537,7 @@ export class DatabaseFailoverEngine {
             this.activeTarget = 'nas';
         }
 
-        // Check if Supabase Cloud fallback needs initial bootstrap (only when supabaseAdmin is available)
-        if (this.supabaseAdmin) {
-            this.checkAndBootstrapFallbackIfEmpty().catch(() => {});
-        }
+        // Cloud fallback mirroring/bootstrap runs server-side rather than via desktop service_role keys.
     }
 
     /**
@@ -634,13 +612,13 @@ export class DatabaseFailoverEngine {
     private handleNasUnreachable(): void {
         this.isNasReachable = false;
         this.activeNasUrl = null;
-        this.connectionTier = 'supabase';
+        this.connectionTier = 'offline';
         this.lastHealthCheckTime = Date.now();
 
         if (this.circuitState === 'healthy' || this.circuitState === 'recovering') {
-            console.warn('[DB:FAILOVER] NAS health check failed. Switching circuit breaker to DEGRADED_FALLBACK.');
+            console.warn('[DB:FAILOVER] NAS health check failed. Marking circuit degraded (local offline mode).');
             this.circuitState = 'degraded';
-            this.activeTarget = 'supabase';
+            this.activeTarget = 'nas';
             this.cooldownUntil = Date.now() + this.cooldownDurationMs;
             this.broadcastStatus();
         }
@@ -655,33 +633,17 @@ export class DatabaseFailoverEngine {
         this.stopBackgroundMonitoring();
 
         // Immediate check
-        this.checkNasConnectivity(getCandidates()).catch(() => {});
+        this.checkNasConnectivity(getCandidates()).catch(() => { });
 
         // Probe every 10 seconds (responsive detection of recovery)
         this.healthProbeTimer = setInterval(() => {
-            this.checkNasConnectivity(getCandidates()).catch(() => {});
+            this.checkNasConnectivity(getCandidates()).catch(() => { });
         }, 10000);
         if (typeof (this.healthProbeTimer as any)?.unref === 'function') {
             (this.healthProbeTimer as any).unref();
         }
 
-        // Process durable mirror retries every 20 seconds
-        this.mirrorRetryTimer = setInterval(() => {
-            this.processPendingMirrorRetries().catch(() => {});
-        }, 20000);
-        if (typeof (this.mirrorRetryTimer as any)?.unref === 'function') {
-            (this.mirrorRetryTimer as any).unref();
-        }
-
-        // Run Supabase ~1 GB retention maintenance once every 6 hours
-        this.retentionTimer = setInterval(() => {
-            this.maintainSupabaseRetention().catch(() => {});
-        }, 6 * 3600 * 1000);
-        if (typeof (this.retentionTimer as any)?.unref === 'function') {
-            (this.retentionTimer as any).unref();
-        }
-
-        console.log('[DB:FAILOVER] Background health monitor & durability timers started.');
+        console.log('[DB:FAILOVER] Background TrueNAS health monitor started.');
     }
 
     public stopBackgroundMonitoring(): void {
@@ -753,38 +715,39 @@ export class DatabaseFailoverEngine {
 
         if (shouldTrip) {
             if (this.circuitState === 'healthy' || this.circuitState === 'recovering') {
-                console.warn(`[DB:FAILOVER] Circuit breaker tripped to DEGRADED_FALLBACK (failures: ${this.consecutiveFailures}, cooldown: ${Math.round(this.cooldownDurationMs / 1000)}s, reason: ${err?.message || 'unknown'}).`);
+                console.warn(`[DB:FAILOVER] Circuit breaker tripped to DEGRADED (failures: ${this.consecutiveFailures}, cooldown: ${Math.round(this.cooldownDurationMs / 1000)}s, reason: ${err?.message || 'unknown'}).`);
                 this.circuitState = 'degraded';
-                this.activeTarget = 'supabase';
+                this.activeTarget = 'nas';
                 this.isNasReachable = false;
+                this.connectionTier = 'offline';
                 this.broadcastStatus();
 
                 try {
                     const { TelemetryEngine } = require('./telemetry/TelemetryEngine');
                     TelemetryEngine.getInstance().reportDatabaseError({
                         event: 'CIRCUIT_BREAKER_TRIPPED',
-                        activeDb: 'supabase',
+                        activeDb: 'nas',
                         databaseState: 'degraded',
                         failoverReason: err?.message || 'Consecutive NAS failures or network error',
                         operation: 'CIRCUIT_BREAKER',
                         retryCount: this.consecutiveFailures,
-                        error: err || 'Circuit breaker tripped to DEGRADED_FALLBACK',
+                        error: err || 'Circuit breaker tripped to DEGRADED',
                         severity: 'warning'
                     });
-                } catch {}
+                } catch { }
             }
         }
     }
 
-    private static isAuthorizationError(err: any): boolean {
+    public static isAuthorizationError(err: any): boolean {
         const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
         const message = String(err?.message || err || '').toLowerCase();
         if (/html response|proxy\/gateway|proxy\/access blocked|unexpected html/.test(message)) return false;
         return status === 401 || status === 403 ||
-            /database authorization rejected|postgrest authentication error|jwt (?:expired|invalid)|invalid jwt|permission denied|not authorized|unauthorized|forbidden/.test(message);
+            /database authorization rejected|nas database (?:authorization|credential)|postgrest authentication error|jwt (?:expired|invalid)|invalid jwt|permission denied|not authorized|unauthorized|forbidden/.test(message);
     }
 
-    private recordNasAuthorizationFailure(err: any): void {
+    public recordNasAuthorizationFailure(err: any): void {
         this.isNasReachable = true;
         this.nasAuthorizationError = DatabaseFailoverEngine.sanitizeError(err);
         this.metrics.failedNasQueries++;
@@ -792,10 +755,10 @@ export class DatabaseFailoverEngine {
         this.consecutiveFailures = 0;
         this.cooldownUntil = 0;
         this.circuitState = 'degraded';
-        this.activeTarget = 'supabase';
+        this.activeTarget = 'nas';
         // Keep the known endpoint/tier: authorization failure is not a connectivity failure.
         this.broadcastStatus();
-        console.warn('[DB:FAILOVER] NAS is reachable but rejected database authorization. Routing database operations to Supabase until credentials are corrected.');
+        console.warn('[DB:FAILOVER] NAS is reachable but rejected database authorization. Failing closed until credentials are corrected.');
     }
 
     public recordNasSuccess(durationMs?: number): void {
@@ -861,41 +824,31 @@ export class DatabaseFailoverEngine {
                     this.recordNasAuthorizationFailure(res.error);
                 } else {
                     // If it's a data-level query error (e.g. invalid column/filter), return directly.
-                    if (res.error?.code && !['ECONNREFUSED', 'ETIMEDOUT', 'PGRST000'].includes(res.error.code)) {
+                    if (res.error?.code && !['ECONNREFUSED', 'ETIMEDOUT', 'PGRST000', 'NAS_UNAVAILABLE', 'NAS_TIMEOUT'].includes(res.error.code)) {
                         return { data: res.data, error: res.error, databaseUsed: 'nas' };
                     }
-                    this.recordNasFailure(res.error);
+                    if (res.error?.hint !== 'nasFetch:recorded') {
+                        this.recordNasFailure(res.error);
+                    }
                 }
             } catch (err: any) {
-                this.recordNasFailure(err);
+                if (DatabaseFailoverEngine.isAuthorizationError(err)) {
+                    this.recordNasAuthorizationFailure(err);
+                } else {
+                    this.recordNasFailure(err);
+                }
             }
         }
 
-        // 2. Fallback to Supabase Cloud
-        if (!this.supabaseClient) {
-            return { data: null, error: new Error('Supabase fallback client is not configured'), databaseUsed: 'supabase' };
-        }
-
-        if (options.useServiceRoleForCloudFallback && !this.makeGateway) {
-            return { data: null, error: this.makeCloudBackendUnavailableError(), databaseUsed: 'supabase' };
-        }
-
-        this.metrics.supabaseQueries++;
-        this.metrics.failoverQueries++;
-        const remainingCooldown = Math.max(0, this.cooldownUntil - Date.now());
-        console.warn(`[DB:FAILOVER] Routing ${queryDesc} to Supabase Cloud fallback (cooldown remaining: ${remainingCooldown}ms).`);
-
-        try {
-            const fallbackClient = options.useServiceRoleForCloudFallback
-                ? this.makeGateway!
-                : this.supabaseClient;
-            const res = await queryFn(fallbackClient);
-            const duration = Date.now() - t0;
-            this.metrics.lastQueryDurationMs = duration;
-            return { data: res.data, error: res.error, databaseUsed: 'supabase' };
-        } catch (err: any) {
-            return { data: null, error: err, databaseUsed: 'supabase' };
-        }
+        // 2. Supabase Cloud runtime fallback is decommissioned; fail closed to local cache/offline handling
+        return {
+            data: null,
+            error: new Error(
+                this.nasAuthorizationError ||
+                `TrueNAS PostgreSQL unavailable for read (${queryDesc}). Supabase Cloud fallback is decommissioned.`
+            ),
+            databaseUsed: 'nas'
+        };
     }
 
     /**
@@ -965,40 +918,17 @@ export class DatabaseFailoverEngine {
 
             if (!res.error) {
                 this.recordNasSuccess(duration);
-
-                // Asynchronously mirror write to Supabase Cloud with durable retry protection
-                const mirrorData = this.mergeMirrorWriteData(metadata, res.data);
-                const mirrorClient = metadata.table.startsWith('make_') ? this.makeGateway : this.supabaseAdmin;
-                if (!mirrorClient) {
-                    const error = new Error('Supabase cloud mirroring is pending: configure the encrypted Supabase Service Role/Secret key in Settings.');
-                    this.journalMirrorRetry({
-                        table: metadata.table,
-                        operation: metadata.operation,
-                        primaryKey: metadata.primaryKey,
-                        data: mirrorData,
-                        filter: metadata.filter,
-                        error: error.message
-                    });
-                } else {
-                    this.enqueueMirrorWrite(mirrorClient, metadata, mirrorData);
-                }
-
                 return { data: res.data, error: null, databaseUsed: 'nas' };
             }
 
             if (DatabaseFailoverEngine.isAuthorizationError(res.error)) {
-                // PostgREST rejects unauthorized requests before executing SQL, so replaying
-                // this operation once against the fallback cannot duplicate a NAS mutation.
                 this.recordNasAuthorizationFailure(res.error);
             } else {
-                // If NAS returned an application-level SQL error (e.g. constraint violation,
-                // schema error), do not fail over to Supabase — return the database error.
+                // If NAS returned an application-level SQL error (e.g. constraint violation, schema error)
                 const isPgError = res.error?.code || res.error?.details || res.error?.hint;
                 if (isPgError) {
                     return { data: null, error: res.error, databaseUsed: 'nas' };
                 }
-
-                // For non-timeout transport errors returned in res.error
                 this.recordNasFailure(res.error);
                 return {
                     data: null,
@@ -1008,42 +938,15 @@ export class DatabaseFailoverEngine {
             }
         }
 
-        // 2. Fallback path: Write to Supabase Cloud + Journal for reconciliation
-        if (!this.supabaseClient) {
-            return { data: null, error: new Error('Supabase fallback client is not configured'), databaseUsed: 'supabase' };
-        }
-
-        if (metadata.table.startsWith('make_') && !this.makeGateway) {
-            return { data: null, error: this.makeCloudBackendUnavailableError(), databaseUsed: 'supabase' };
-        }
-
-        this.metrics.supabaseQueries++;
-        this.metrics.failoverQueries++;
-        console.warn(`[DB:FAILOVER] Executing write ${writeDesc} on Supabase Cloud fallback and journaling for reconciliation.`);
-
-        try {
-            const targetClient = metadata.table.startsWith('make_')
-                ? this.makeGateway!
-                : this.supabaseClient;
-            const res = await writeFn(targetClient);
-            const duration = Date.now() - t0;
-            this.metrics.lastQueryDurationMs = duration;
-
-            if (!res.error) {
-                // Record into Fallback Write Journal for future reconciliation to NAS
-                this.journalWrite({
-                    table: metadata.table,
-                    operation: metadata.operation,
-                    primaryKey: metadata.primaryKey,
-                    data: res.data || metadata.data,
-                    filter: metadata.filter
-                });
-            }
-
-            return { data: res.data, error: res.error, databaseUsed: 'supabase' };
-        } catch (err: any) {
-            return { data: null, error: err, databaseUsed: 'supabase' };
-        }
+        // 2. Supabase Cloud runtime fallback is decommissioned; caller/outbox handles offline queuing
+        return {
+            data: null,
+            error: new Error(
+                this.nasAuthorizationError ||
+                `TrueNAS PostgreSQL unavailable for write (${writeDesc}); Supabase Cloud fallback is decommissioned.`
+            ),
+            databaseUsed: 'nas'
+        };
     }
 
     private mergeMirrorWriteData(meta: any, returnedData: any): any {
@@ -1223,12 +1126,12 @@ export class DatabaseFailoverEngine {
             try {
                 const directoryDescriptor = fs.openSync(directory, 'r');
                 try { fs.fsyncSync(directoryDescriptor); } finally { fs.closeSync(directoryDescriptor); }
-            } catch {}
+            } catch { }
         } catch (error) {
             if (fileDescriptor !== null) {
-                try { fs.closeSync(fileDescriptor); } catch {}
+                try { fs.closeSync(fileDescriptor); } catch { }
             }
-            try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+            try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch { }
             throw error;
         }
     }
@@ -1353,49 +1256,7 @@ export class DatabaseFailoverEngine {
     }
 
     public async processPendingMirrorRetries(): Promise<{ succeeded: number; failed: number; discarded: number }> {
-        if (this.mirrorJournalLoadFailed) return { succeeded: 0, failed: 1, discarded: 0 };
-        const client = this.supabaseAdmin || this.supabaseClient;
-        if (!client || this.mirrorRetryEntries.length === 0 || this.isRetryingMirror) {
-            return { succeeded: 0, failed: 0, discarded: 0 };
-        }
-
-        this.isRetryingMirror = true;
-        const previousEntries = this.mirrorRetryEntries.map(item => ({ ...item }));
-        let succeeded = 0;
-        let failed = 0;
-        let discarded = 0;
-        const remaining: DurableMirrorRetryEntry[] = [];
-
-        for (const item of this.mirrorRetryEntries) {
-            try {
-                if (!await this.keepOnlyExistingNasRows(item)) {
-                    // The NAS source row was deleted; this retry is intentionally retired.
-                    discarded++;
-                    continue;
-                }
-                await this.mirrorWriteToCloud(client, item, item.data);
-                succeeded++;
-            } catch (err: any) {
-                item.retryCount++;
-                item.error = err.message;
-                remaining.push(item);
-                failed++;
-            }
-        }
-
-        this.mirrorRetryEntries = remaining;
-        try {
-            this.persistMirrorJournal();
-        } catch (error: any) {
-            this.mirrorRetryEntries = previousEntries;
-            this.isRetryingMirror = false;
-            this.broadcastStatus();
-            console.error('[DB:JOURNAL] Mirror retry results were not persisted; entries remain eligible for retry:', error.message);
-            return { succeeded: 0, failed: previousEntries.length, discarded: 0 };
-        }
-        this.isRetryingMirror = false;
-        this.broadcastStatus();
-        return { succeeded, failed, discarded };
+        return { succeeded: 0, failed: 0, discarded: 0 };
     }
 
     // ── Freshness & Bootstrap Engine ─────────────────────────────────────────────
@@ -1404,14 +1265,14 @@ export class DatabaseFailoverEngine {
             if (fs.existsSync(this.freshnessPath)) {
                 this.freshnessData = JSON.parse(fs.readFileSync(this.freshnessPath, 'utf-8'));
             }
-        } catch {}
+        } catch { }
     }
 
     private persistFreshness(): void {
         try {
             fs.mkdirSync(path.dirname(this.freshnessPath), { recursive: true });
             fs.writeFileSync(this.freshnessPath, JSON.stringify(this.freshnessData, null, 2), { encoding: 'utf-8', mode: 0o600 });
-        } catch {}
+        } catch { }
     }
 
     /**
@@ -1423,145 +1284,27 @@ export class DatabaseFailoverEngine {
      * Additionally throttled to at most once per BOOTSTRAP_THROTTLE_MS (1 hour).
      */
     public async checkAndBootstrapFallbackIfEmpty(): Promise<boolean> {
-        if (!this.nasClient || !this.isNasReachable || this.isBootstrapping) {
-            return false;
-        }
-
-        // CRITICAL: Only bootstrap when supabaseAdmin (service-role) client is configured.
-        // Client workstations with only anonKey will have every upsert rejected by RLS,
-        // causing productCount to remain 0 and triggering re-bootstrap every 10 seconds.
-        if (!this.supabaseAdmin) {
-            return false;
-        }
-
-        // Session/freshness throttle: prevent repeated bootstrap attempts
-        const now = Date.now();
-        if (this.lastBootstrapAttemptTime > 0 && (now - this.lastBootstrapAttemptTime) < this.BOOTSTRAP_THROTTLE_MS) {
-            return false;
-        }
-
-        try {
-            const { count, error } = await this.supabaseAdmin.from('make_products').select('id', { count: 'exact', head: true });
-            if (!error && (count === 0 || count === null)) {
-                console.log('[DB:BOOTSTRAP] Supabase Cloud fallback is empty. Initiating automatic bootstrap from authoritative NAS...');
-                this.lastBootstrapAttemptTime = now;
-                await this.bootstrapFallbackDataset();
-                return true;
-            }
-            return false;
-        } catch {
-            return false;
-        }
+        // Desktop clients do not hold Supabase service_role keys; fallback bootstrap runs server-side.
+        return false;
     }
 
     /**
-     * Populates the emergency fallback dataset from authoritative NAS master to Supabase Cloud.
+     * Populates the emergency fallback dataset from authoritative NAS master to Supabase Cloud
+     * when a trusted server gateway is explicitly provided.
      */
     public async bootstrapFallbackDataset(): Promise<{
         success: boolean;
         syncedTables: Record<string, number>;
         error?: string;
     }> {
-        if (!this.nasClient || !this.isNasReachable) {
-            return { success: false, syncedTables: {}, error: 'NAS is not reachable' };
-        }
-
-        const cloudClient = this.supabaseAdmin || this.supabaseClient;
-        if (!cloudClient) {
-            return { success: false, syncedTables: {}, error: 'Supabase Cloud client is not configured' };
-        }
-
-        this.isBootstrapping = true;
-        this.isBackgroundBootstrap = true; // Prevent internal NAS reads from penalizing primary health
-        const syncedTables: Record<string, number> = {};
-
-        try {
-            console.log('[DB:BOOTSTRAP] Starting full fallback dataset synchronization from NAS master...');
-
-            // Master reference & catalog tables in foreign-key dependency order
-            const tables = [
-                'make_product_categories',
-                'make_products',
-                'make_product_specifications',
-                'make_product_sizes',
-                'make_product_colors',
-                'make_product_specification_links',
-                'make_product_size_links',
-                'make_product_color_links',
-                'make_orders',
-                'make_order_items',
-                'make_order_parts',
-                'make_order_updates'
-            ];
-
-            for (const table of tables) {
-                let query = this.nasClient.from(table).select('*');
-
-                // Bound orders to active or within last 90 days to respect ~1 GB footprint
-                if (table === 'make_orders') {
-                    const ninetyDaysAgo = new Date(Date.now() - 90 * 86400 * 1000).toISOString();
-                    query = query.or(`status.neq.Delivered,created_at.gte.${ninetyDaysAgo}`);
-                }
-
-                const { data: rows, error: readErr } = await query;
-                if (readErr) {
-                    console.warn(`[DB:BOOTSTRAP] Warning reading ${table} from NAS:`, readErr.message);
-                    continue;
-                }
-
-                if (rows && rows.length > 0) {
-                    let tableSuccessCount = 0;
-                    // Chunk into batches of 50 to avoid request size limits
-                    for (let i = 0; i < rows.length; i += 50) {
-                        const chunk = rows.slice(i, i + 50);
-                        const { error: upsertErr } = await cloudClient.from(table).upsert(chunk);
-                        if (upsertErr) {
-                            console.warn(`[DB:BOOTSTRAP] Warning upserting to ${table}:`, upsertErr.message);
-                        } else {
-                            tableSuccessCount += chunk.length;
-                        }
-                    }
-                    syncedTables[table] = tableSuccessCount;
-                    console.log(`[DB:BOOTSTRAP] Synced ${tableSuccessCount}/${rows.length} rows to ${table}.`);
-                } else {
-                    syncedTables[table] = 0;
-                }
-            }
-
-            // Update freshness metrics
-            this.freshnessData.lastBootstrapTime = Date.now();
-            if ((syncedTables['make_products'] || 0) > 0 || (syncedTables['make_product_categories'] || 0) > 0) {
-                this.freshnessData.lastSuccessfulMirrorTime = Date.now();
-            }
-            this.freshnessData.categoryCount = syncedTables['make_product_categories'] || 0;
-            this.freshnessData.productCount = syncedTables['make_products'] || 0;
-            this.freshnessData.orderCount = syncedTables['make_orders'] || 0;
-
-            const estBytes = (this.freshnessData.productCount * 5120) + (this.freshnessData.orderCount * 25600);
-            this.freshnessData.storageUsageMb = Number((estBytes / (1024 * 1024)).toFixed(2));
-
-            this.persistFreshness();
-            this.isBootstrapping = false;
-            this.isBackgroundBootstrap = false;
-            this.broadcastStatus();
-
-            this.logDiagnostic({
-                event: 'BOOTSTRAP',
-                activeDb: this.activeTarget,
-                syncStatus: `Synced ${this.freshnessData.productCount} products, ${this.freshnessData.categoryCount} categories, ${this.freshnessData.orderCount} orders`
-            });
-
-            console.log('[DB:BOOTSTRAP] Bootstrap synchronization complete.');
-            return { success: true, syncedTables };
-        } catch (err: any) {
-            console.error('[DB:BOOTSTRAP] Bootstrap synchronization failed:', err.message);
-            this.isBootstrapping = false;
-            this.isBackgroundBootstrap = false;
-            return { success: false, syncedTables, error: err.message };
-        }
+        return {
+            success: false,
+            syncedTables: {},
+            error: 'Supabase Cloud fallback dataset bootstrap is decommissioned.'
+        };
     }
 
-    // ── Fallback Write Journal & Reconciliation Engine (Supabase -> NAS) ─────────
+    // ── Offline Outbox & Reconciliation Engine ─────────
     private loadJournal(): void {
         this.journalLoadFailed = false;
         try {
@@ -1827,90 +1570,6 @@ export class DatabaseFailoverEngine {
         estimatedFallbackSizeMb: number;
         warningState: 'ok' | 'warning' | 'critical';
     }> {
-        const client = this.supabaseAdmin || this.supabaseClient;
-        if (!client) {
-            return { prunedOrders: 0, estimatedFallbackSizeMb: 0, warningState: 'ok' };
-        }
-
-        console.log('[DB:RETENTION] Running Supabase Cloud fallback retention audit (~1 GB boundary)...');
-        let prunedOrders = 0;
-
-        try {
-            // Cutoff: Completed orders older than 90 days
-            const ninetyDaysAgo = new Date(Date.now() - 90 * 86400 * 1000).toISOString();
-
-            const { data: oldCompletedOrders, error } = await client
-                .from('make_orders')
-                .select('id, order_number, status')
-                .in('status', ['Delivered', 'Completed'])
-                .lt('created_at', ninetyDaysAgo)
-                .limit(200);
-
-            if (error) {
-                console.warn('[DB:RETENTION] Error querying old completed orders:', error.message);
-            } else if (oldCompletedOrders && oldCompletedOrders.length > 0) {
-                const orderIds = oldCompletedOrders.map(o => o.id);
-
-                // Verify these orders exist on NAS before deleting from Supabase Cloud
-                let safeToDeleteIds: number[] = [];
-                if (this.nasClient && this.isNasReachable) {
-                    const { data: onNas } = await this.nasClient
-                        .from('make_orders')
-                        .select('id')
-                        .in('id', orderIds);
-                    safeToDeleteIds = (onNas || []).map(o => o.id);
-                }
-
-                if (safeToDeleteIds.length > 0) {
-                    await client.from('make_order_items').delete().in('order_id', safeToDeleteIds);
-                    await client.from('make_order_updates').delete().in('order_id', safeToDeleteIds);
-                    await client.from('make_orders').delete().in('id', safeToDeleteIds);
-                    prunedOrders = safeToDeleteIds.length;
-                    console.log(`[DB:RETENTION] Pruned ${prunedOrders} archived completed orders from Supabase Cloud fallback.`);
-                }
-            }
-
-            // Estimate total fallback size
-            const [prodRes, orderRes, catRes] = await Promise.all([
-                client.from('make_products').select('id', { count: 'exact', head: true }),
-                client.from('make_orders').select('id', { count: 'exact', head: true }),
-                client.from('make_product_categories').select('id', { count: 'exact', head: true })
-            ]);
-
-            const prodCount = prodRes.count || 0;
-            const orderCount = orderRes.count || 0;
-            const catCount = catRes.count || 0;
-
-            const estimatedBytes = (prodCount * 5120) + (orderCount * 25600) + (catCount * 2048);
-            const estimatedMb = Number((estimatedBytes / (1024 * 1024)).toFixed(2));
-
-            this.freshnessData.productCount = prodCount;
-            this.freshnessData.orderCount = orderCount;
-            this.freshnessData.categoryCount = catCount;
-            this.freshnessData.storageUsageMb = estimatedMb;
-            this.persistFreshness();
-
-            let warningState: 'ok' | 'warning' | 'critical' = 'ok';
-            if (estimatedMb >= 950) {
-                warningState = 'critical';
-                console.error(`[DB:RETENTION] CRITICAL ALERT: Supabase Cloud fallback dataset is ${estimatedMb} MB (>= 950 MB threshold)!`);
-            } else if (estimatedMb >= 800) {
-                warningState = 'warning';
-                console.warn(`[DB:RETENTION] WARNING: Supabase Cloud fallback dataset is ${estimatedMb} MB (>= 800 MB threshold).`);
-            } else {
-                console.log(`[DB:RETENTION] Fallback dataset healthy: ${prodCount} products, ${orderCount} active/recent orders. Footprint: ${estimatedMb} MB / 1024 MB.`);
-            }
-
-            this.logDiagnostic({
-                event: 'RETENTION',
-                activeDb: this.activeTarget,
-                syncStatus: `Retention audit complete. Pruned: ${prunedOrders}, Storage: ${estimatedMb} MB, Status: ${warningState}`
-            });
-
-            return { prunedOrders, estimatedFallbackSizeMb: estimatedMb, warningState };
-        } catch (err: any) {
-            console.error('[DB:RETENTION] Retention audit failed:', err.message);
-            return { prunedOrders: 0, estimatedFallbackSizeMb: 0, warningState: 'ok' };
-        }
+        return { prunedOrders: 0, estimatedFallbackSizeMb: 0, warningState: 'ok' };
     }
 }

@@ -142,6 +142,20 @@ export class TelemetryEngine {
         this.flushTimer = setInterval(() => {
             this.flushOfflineQueue().catch(() => {});
         }, 30000);
+        if (typeof (this.flushTimer as any)?.unref === 'function') {
+            (this.flushTimer as any).unref();
+        }
+    }
+
+    public stop(): void {
+        if (this.flushTimer) {
+            clearInterval(this.flushTimer);
+            this.flushTimer = null;
+        }
+        for (const pending of this.aggregationBuffer.values()) {
+            clearTimeout(pending.flushTimeout);
+        }
+        this.aggregationBuffer.clear();
     }
 
     public static getInstance(): TelemetryEngine {
@@ -629,21 +643,8 @@ export class TelemetryEngine {
     }
 
     private getSubmitClient(): SupabaseClient | null {
-        if (this.supabaseClient) {
-            return this.supabaseClient;
-        }
-        if (isNonProductionEnvironment()) return null;
-        // Lazily instantiate anonymous fallback client using public anon parameters
-        if (!this.fallbackAnonClient && PUBLIC_SUPABASE_URL && PUBLIC_SUPABASE_ANON_KEY) {
-            try {
-                this.fallbackAnonClient = createClient(PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY, {
-                    auth: { persistSession: false, autoRefreshToken: false }
-                });
-            } catch (err: any) {
-                console.warn('[TELEMETRY] Failed to initialize fallback anon client:', err.message);
-            }
-        }
-        return this.fallbackAnonClient;
+        // Telemetry routes strictly to the configured TrueNAS PostgREST client.
+        return this.supabaseClient || null;
     }
 
     private async executeSubmit(client: SupabaseClient, report: TelemetryReportPayload): Promise<boolean> {
@@ -825,13 +826,13 @@ export class TelemetryEngine {
         try {
             const client = this.supabaseAdmin || this.supabaseClient;
             if (!client) {
-                return { success: false, error: 'Database client not available' };
+                return { success: false, error: 'TrueNAS telemetry client is not available' };
             }
-            if (!this.supabaseAdmin) {
-                const { data: authState, error: authError } = await this.supabaseClient?.auth.getSession()
-                    || { data: null, error: new Error('Supabase client unavailable') };
-                if (authError || !authState?.session?.access_token) {
-                    return { success: false, error: 'An authenticated cloud session is required to read diagnostic reports.' };
+
+            if (!this.supabaseAdmin && typeof (client as any).auth?.getSession === 'function') {
+                const { data: sessionData } = await (client as any).auth.getSession();
+                if (!sessionData?.session) {
+                    return { success: false, error: 'Admin telemetry queries require an authenticated session.' };
                 }
             }
 
@@ -956,7 +957,7 @@ export class TelemetryEngine {
 
             const client = this.supabaseAdmin;
             if (!client) {
-                return { success: false, error: 'Administrative client required for retention pruning' };
+                return { success: false, error: 'Server-side administrative service required for retention pruning (desktop service_role disabled).' };
             }
 
             const { data, error } = await client.rpc('prune_old_client_error_reports', {

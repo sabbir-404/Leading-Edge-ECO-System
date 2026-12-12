@@ -4,13 +4,14 @@ import path from 'path';
 import { autoUpdater } from 'electron-updater';
 import { initDB } from './database';
 import { initOfflineDB } from './offline-db';
-import { registerDevice, startHeartbeat, startBroadcastListener } from './device-monitor';
+import { registerDevice, startHeartbeat, stopHeartbeat, startBroadcastListener } from './device-monitor';
 import { registerHandlers } from './ipc-handlers';
 import { initEncryptionKey, clearEncryptionKey } from './field-encryption';
 import { startQueue, flush as flushQueue } from './write-queue';
 import { clearAll as clearCache } from './cache-manager';
-import { triggerSystemLockout, getLockFilePath } from './lockout';
+import { triggerSystemLockout, getLockFilePath, buildLockoutDataUrl } from './lockout';
 import { getCfAccessHeaders } from './supabase';
+import { isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
 import { MediaProtocolService } from './services/media/MediaProtocolService';
 import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
@@ -233,81 +234,7 @@ function createWindow() {
             }
         });
         
-        win.loadURL(`data:text/html,
-            <html>
-            <head>
-                <title>System Locked</title>
-                <style>
-                    body {
-                        background: #0f172a;
-                        color: #f8fafc;
-                        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-                        display: flex;
-                        flex-direction: column;
-                        align-items: center;
-                        justify-content: center;
-                        height: 100vh;
-                        margin: 0;
-                        text-align: center;
-                        padding: 2rem;
-                        box-sizing: border-box;
-                    }
-                    .container {
-                        max-width: 450px;
-                        background: #1e293b;
-                        border: 1px solid #334155;
-                        border-radius: 16px;
-                        padding: 2rem;
-                        box-shadow: 0 20px 40px rgba(0,0,0,0.45);
-                    }
-                    .icon {
-                        font-size: 3.5rem;
-                        margin-bottom: 0.75rem;
-                    }
-                    h1 {
-                        font-size: 1.6rem;
-                        margin: 0 0 0.75rem;
-                        font-weight: 800;
-                        color: #ef4444;
-                        letter-spacing: -0.025em;
-                    }
-                    p {
-                        color: #94a3b8;
-                        font-size: 0.9rem;
-                        line-height: 1.5;
-                        margin: 0 0 1.5rem;
-                    }
-                    .reason {
-                        background: #0f172a;
-                        color: #f1f5f9;
-                        font-family: monospace;
-                        font-size: 0.8rem;
-                        padding: 0.5rem;
-                        border-radius: 6px;
-                        margin-bottom: 1.5rem;
-                        border: 1px solid #334155;
-                    }
-                    .footer {
-                        font-size: 0.75rem;
-                        color: #64748b;
-                        border-top: 1px solid #334155;
-                        padding-top: 1rem;
-                    }
-                </style>
-            </head>
-            <body>
-                <div class="container">
-                    <div class="icon">🛑</div>
-                    <h1>SYSTEM DISABLED</h1>
-                    <p>LESOFT has been disabled due to detected software tampering or unauthorized modification. Please contact the administrator/developer to restore access.</p>
-                    <div class="reason">Reason: ${lockReason}</div>
-                    <div class="footer">
-                        Secure Lock State Active
-                    </div>
-                </div>
-            </body>
-            </html>
-        `);
+        win.loadURL(buildLockoutDataUrl(lockReason));
         win.show();
         return;
     }
@@ -376,6 +303,25 @@ function createWindow() {
             triggerSystemLockout('DevTools opened in production');
         });
     }
+
+    // Strict navigation, popup, and webview guards
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-attach-webview', (event) => {
+        event.preventDefault();
+    });
+    win.webContents.on('will-navigate', (event, navigationUrl) => {
+        try {
+            if (navigationUrl.startsWith('data:text/html')) return; // Lockout screen fallback
+            const parsed = new URL(navigationUrl);
+            if (parsed.protocol === 'file:') return;
+            if (!app.isPackaged) {
+                const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+                const devOrigin = new URL(devServerUrl).origin;
+                if (parsed.origin === devOrigin) return;
+            }
+        } catch {}
+        event.preventDefault();
+    });
 
     if (app.isPackaged) {
         win.loadFile(path.join(__dirname, '../resource/index.html'));
@@ -600,6 +546,10 @@ app.whenReady().then(() => {
         session.defaultSession.webRequest.onBeforeSendHeaders(
             { urls: ['https://storage.lenas.me/*'] },
             (details, callback) => {
+                if (!isApprovedCloudflareTunnelUrl(details.url)) {
+                    callback({ requestHeaders: details.requestHeaders });
+                    return;
+                }
                 const cfHeaders = getCfAccessHeaders();
                 const headers = { ...details.requestHeaders, ...cfHeaders };
                 callback({ requestHeaders: headers });
@@ -616,7 +566,7 @@ app.whenReady().then(() => {
             const responseHeaders = { ...details.responseHeaders };
             if (!responseHeaders['content-security-policy'] && !responseHeaders['Content-Security-Policy']) {
                 responseHeaders['Content-Security-Policy'] = [
-                    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: app-media:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' app-media: https://*.supabase.co https://storage.lenas.me http://100.88.85.6:* ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*; frame-src 'self' app-media: blob:; media-src 'self' app-media: blob:; object-src app-media: blob:; base-uri 'self';"
+                    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: app-media:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' app-media: https://db.lenas.me https://storage.lenas.me http://100.88.85.6:* ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*; frame-src 'self' app-media: blob:; media-src 'self' app-media: blob:; object-src app-media: blob:; base-uri 'self';"
                 ];
             }
             callback({ responseHeaders });
@@ -640,9 +590,9 @@ app.whenReady().then(() => {
             // Add a timeout fallback so it doesn't hang forever implicitly
             await Promise.race([
                 initDB(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Supabase init timed out')), 15000))
+                new Promise((_, reject) => setTimeout(() => reject(new Error('NAS DB init timed out')), 15000))
             ]);
-            log('Cloud DB startup probe complete; authenticated table checks run after sign-in');
+            log('NAS DB startup probe complete; authenticated checks run after sign-in');
 
             await Promise.race([
                 initOfflineDB(),
@@ -702,22 +652,29 @@ app.on('before-quit', async (event) => {
         console.error('[App] Flush failed on quit:', e.message);
     }
 
-    // Flush offline telemetry queue before exiting (bounded 1.5s timeout)
+    // Flush and stop offline telemetry engine before exiting (bounded 1.5s timeout)
     try {
         const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
+        const telemetry = TelemetryEngine.getInstance();
         await Promise.race([
-            TelemetryEngine.getInstance().flushOfflineQueue(),
+            telemetry.flushOfflineQueue(),
             new Promise(resolve => setTimeout(resolve, 1500))
         ]);
+        telemetry.stop();
     } catch {}
 
-    // Stop NAS connection manager and watchdog
+    // Stop background managers, timers, and watchdog
     try {
+        stopHeartbeat();
         await Promise.race([
             NASConnectionManager.getInstance().stop(),
             new Promise(resolve => setTimeout(resolve, 1000))
         ]);
         WatchdogService.getInstance().stopMonitoring();
+        try { require('./services/health/ConsolidatedHealthEngine').ConsolidatedHealthEngine.getInstance().stopMonitoring(); } catch {}
+        try { require('./services/outbox/DurableOutboxService').DurableOutboxService.getInstance().stopWorker(); } catch {}
+        try { require('./services/media/DurableUploadService').DurableUploadService.getInstance().stopWorker(); } catch {}
+        try { require('./services/quota/SupabaseQuotaManager').SupabaseQuotaManager.getInstance().stopBackgroundAudit(); } catch {}
     } catch {}
 
     // Clear sensitive data from memory before exit

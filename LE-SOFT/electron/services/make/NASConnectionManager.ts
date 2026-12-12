@@ -21,6 +21,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { loadConfig, getCfAccessHeaders } from '../../supabase';
 import { isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
+import { isApprovedCloudflareHostUrl } from '../../utils/cloudflareTunnel';
 
 export type SafeConnectionStatus = 'Connected' | 'Reconnecting' | 'Degraded' | 'Offline';
 
@@ -234,10 +235,13 @@ export class NASConnectionManager {
                 const tid = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
                 const startTime = Date.now();
 
+                const isApprovedTunnelEndpoint = isApprovedCloudflareHostUrl(endpoint);
+                const tunnelHeaders = isApprovedTunnelEndpoint ? cfHeaders : {};
+
                 const response = isDedicatedService
                     ? await fetch(endpoint, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json', ...cfHeaders },
+                        headers: { 'Content-Type': 'application/json', ...tunnelHeaders },
                         body: JSON.stringify({
                             installationId: this.installationId,
                             sessionSecret: this.sessionSecret,
@@ -250,7 +254,7 @@ export class NASConnectionManager {
                     })
                     : await fetch(endpoint, {
                         method: 'GET',
-                        headers: cfHeaders,
+                        headers: tunnelHeaders,
                         signal: controller.signal
                     });
 

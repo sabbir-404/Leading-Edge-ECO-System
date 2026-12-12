@@ -21,6 +21,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { pathToFileURL } from 'url';
 import { getCfAccessHeaders, getNasStorageAuthHeaders, getNasStorageCandidates, getNasStorageUrl } from '../../supabase';
+import { isApprovedCloudflareTunnelUrl } from '../../utils/cloudflareTunnel';
 import { decodePathSegments, encodePathSegments } from '../../../src/utils/mediaPath';
 
 export interface SafeImageDiagnostic {
@@ -251,6 +252,23 @@ export class MediaProtocolService {
     }
 
     /**
+     * Resolves caller window ID strictly preferring Electron's request.webContentsId over query params.
+     */
+    public resolveRequestCallerWindowId(request: Request): number | null {
+        const rawReqWindowId = (request as any)?.webContentsId;
+        if (typeof rawReqWindowId === 'number' && Number.isInteger(rawReqWindowId)) {
+            return rawReqWindowId;
+        }
+        try {
+            const urlObj = new URL(request.url);
+            const queryW = urlObj.searchParams.get('w');
+            return queryW !== null && /^\d+$/.test(queryW) ? parseInt(queryW, 10) : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
      * Initializes the protocol handler once Electron app is ready.
      */
     public initialize(): void {
@@ -262,9 +280,7 @@ export class MediaProtocolService {
             try {
                 const urlObj = new URL(urlStr);
                 const host = urlObj.hostname.toLowerCase();
-
-                const queryW = urlObj.searchParams.get('w');
-                const callerWindowId = queryW ? parseInt(queryW, 10) : ((request as any).webContentsId ?? null);
+                const callerWindowId = this.resolveRequestCallerWindowId(request);
 
                 if (host === 'grant') {
                     const token = urlObj.pathname.replace(/^\/+/, '').split('/')[0];
@@ -304,8 +320,8 @@ export class MediaProtocolService {
             return new Response('Forbidden: Expired media grant', { status: 403 });
         }
 
-        if (grant.windowId !== null && callerWindowId !== null && callerWindowId !== undefined) {
-            if (grant.windowId !== callerWindowId) {
+        if (grant.windowId !== null) {
+            if (callerWindowId === null || callerWindowId === undefined || !Number.isInteger(callerWindowId) || grant.windowId !== callerWindowId) {
                 return new Response('Forbidden: Cross-window media access prohibited', { status: 403 });
             }
         }
@@ -335,7 +351,7 @@ export class MediaProtocolService {
         newHeaders.set('Content-Type', grant.mimeType);
         newHeaders.set('Cache-Control', 'private, max-age=3600');
         newHeaders.set('X-Content-Type-Options', 'nosniff');
-        newHeaders.set('Access-Control-Allow-Origin', '*');
+        newHeaders.delete('Access-Control-Allow-Origin');
 
         return new Response(response.body, {
             status: response.status,
@@ -511,7 +527,7 @@ export class MediaProtocolService {
 
             for (const base of candidates) {
                 const candidateUrl = `${base.replace(/\/$/, '')}/${encodedSubPath}`;
-                const isTunnel = candidateUrl.includes('storage.lenas.me');
+                const isTunnel = isApprovedCloudflareTunnelUrl(candidateUrl);
                 const fetchHeaders: Record<string, string> = { ...storageAuthHeaders, ...(isTunnel ? cfHeaders : {}) };
 
                 try {
@@ -666,7 +682,7 @@ export class MediaProtocolService {
                     for (const base of candidates) {
                         const candidateUrl = `${base.replace(/\/$/, '')}/${encodedSub}`;
                         try {
-                            const isTunnel = candidateUrl.includes('storage.lenas.me');
+                            const isTunnel = isApprovedCloudflareTunnelUrl(candidateUrl);
                             const res = await net.fetch(candidateUrl, {
                                 method: 'HEAD',
                                 headers: { ...storageAuthHeaders, ...(isTunnel ? cfHeaders : {}) }
@@ -726,9 +742,9 @@ export class MediaProtocolService {
             const safeUrl = remoteUrl.origin + remoteUrl.pathname;
 
             try {
-                // Cloudflare Access credentials are sent only to the exact trusted host.
+                // Cloudflare Access credentials are sent only to the exact trusted HTTPS tunnel host.
                 const cfHeaders =
-                    remoteUrl.hostname.toLowerCase() === 'storage.lenas.me' &&
+                    isApprovedCloudflareTunnelUrl(trimmed) &&
                     typeof getCfAccessHeaders === 'function'
                         ? getCfAccessHeaders()
                         : {};

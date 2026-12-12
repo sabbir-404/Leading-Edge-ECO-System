@@ -16,6 +16,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 import { supabase, getCfAccessHeaders, getNasStorageAuthHeaders } from '../../supabase';
+import { isApprovedCloudflareTunnelUrl } from '../../utils/cloudflareTunnel';
 import { SupabaseQuotaManager } from '../quota/SupabaseQuotaManager';
 import { DurableUploadService } from '../media/DurableUploadService';
 import { isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
@@ -215,6 +216,26 @@ export class MakeCadService {
             }
             // Allow general fallback for container formats
             return { isValid: true, detectedMime: ext === 'avif' ? 'image/avif' : 'image/heic' };
+        }
+
+        // PSD / PSB ('8BPS' + version 1 or 2, min 26-byte header)
+        if (ext === 'psd' || ext === 'psb') {
+            const isPsd =
+                buffer.length >= 26 &&
+                buffer[0] === 0x38 &&
+                buffer[1] === 0x42 &&
+                buffer[2] === 0x50 &&
+                buffer[3] === 0x53 &&
+                buffer[4] === 0x00 &&
+                (buffer[5] === 0x01 || buffer[5] === 0x02);
+            if (!isPsd) {
+                return {
+                    isValid: false,
+                    detectedMime: 'application/octet-stream',
+                    error: 'Corrupted or invalid Adobe Photoshop (PSD) file.',
+                };
+            }
+            return { isValid: true, detectedMime: 'image/vnd.adobe.photoshop' };
         }
 
         // DWG (AC10 / 0x41, 0x43, 0x31, 0x30)
@@ -540,7 +561,7 @@ export class MakeCadService {
                 const formData = new FormData();
                 formData.append('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), storageFileName);
 
-                const cfHeaders = nasStorageUrl.startsWith('https://') ? this.getCfAccessHeaders() : {};
+                const cfHeaders = isApprovedCloudflareTunnelUrl(nasStorageUrl) ? this.getCfAccessHeaders() : {};
                 const response = await fetch(`${nasStorageUrl.replace(/\/$/, '')}/upload`, {
                     method: 'POST',
                     body: formData,
@@ -567,68 +588,25 @@ export class MakeCadService {
                     }
                 }
             } catch (nasErr: any) {
-                console.warn('[MakeCadService] NAS upload failed, attempting Supabase fallback:', nasErr.message);
+                console.warn('[MakeCadService] NAS upload failed; Supabase Storage fallback is disabled:', nasErr.message);
+                return {
+                    success: false,
+                    status: 'failed',
+                    storagePath: '',
+                    isPendingUpload: false,
+                    error: `TrueNAS Storage upload failed (${nasErr.message}). Please retry when TrueNAS storage is reachable.`
+                };
             } finally {
                 clearTimeout(timeoutId);
             }
         }
 
-        // Supabase Storage Fallback (strictly gated and tracked by Quota Manager)
-        const quotaMgr = SupabaseQuotaManager.getInstance();
-        if (!quotaMgr.canAcceptStorageUpload(buffer.length)) {
-            return {
-                success: false,
-                status: 'failed',
-                storagePath: '',
-                isPendingUpload: false,
-                error: 'Supabase Storage quota limit reached (2.2 GB / 3 GB ceiling).'
-            };
-        }
-
-        const canBuffer = await quotaMgr.reserveStorageQuota(storageFileName, buffer.length);
-        if (!canBuffer) {
-            return {
-                success: false,
-                status: 'failed',
-                storagePath: '',
-                isPendingUpload: false,
-                error: 'Supabase Storage quota reservation rejected.'
-            };
-        }
-
-        const { error: sbErr } = await supabase.storage
-            .from('make-order-files')
-            .upload(storagePath, buffer, { contentType: mimeType, upsert: false });
-
-        if (sbErr) {
-            await quotaMgr.releaseStorageQuota(storageFileName, 0, 'released');
-            return {
-                success: false,
-                status: 'failed',
-                storagePath: '',
-                isPendingUpload: false,
-                error: sbErr.message
-            };
-        }
-
-        await quotaMgr.releaseStorageQuota(storageFileName, buffer.length, 'committed');
-        // Do not call getPublicUrl on private bucket! Resolve authorized signed URL on demand
-        let signedUrl: string | undefined = undefined;
-        try {
-            const storageBucket = supabase.storage.from('make-order-files');
-            if (typeof storageBucket.createSignedUrl === 'function') {
-                const { data: signedData } = await storageBucket.createSignedUrl(storagePath, 900);
-                signedUrl = signedData?.signedUrl;
-            }
-        } catch {}
-
         return {
-            success: true,
-            status: 'buffered_supabase',
-            storagePath: storagePath,
-            durableKey: storagePath,
-            publicUrl: signedUrl,
-            isPendingUpload: true
+            success: false,
+            status: 'failed',
+            storagePath: '',
+            isPendingUpload: false,
+            error: 'No TrueNAS Storage endpoints are reachable right now.'
         };
     }
 }
