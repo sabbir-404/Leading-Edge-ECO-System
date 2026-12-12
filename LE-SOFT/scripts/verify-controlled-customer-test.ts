@@ -20,9 +20,10 @@
 import { supabase, failoverEngine } from '../electron/supabase';
 import { MakeOrderService } from '../electron/services/make/MakeOrderService';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
-const ARTIFACT_DIR = path.resolve('C:/Users/sabbi/.gemini/antigravity-ide/brain/6dd30c0d-c5f2-4d57-9134-2bf42ffc0742');
+const ARTIFACT_DIR = process.env.LE_ARTIFACT_DIR || path.resolve(os.tmpdir(), 'lesoft-qa-artifacts');
 const EVIDENCE_FILE = path.join(ARTIFACT_DIR, 'controlled_customer_test_evidence.json');
 
 async function runControlledCustomerVerification() {

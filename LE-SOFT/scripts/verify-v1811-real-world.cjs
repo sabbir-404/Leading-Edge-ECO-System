@@ -18,6 +18,7 @@
  */
 
 const { app, BrowserWindow, ipcMain, Notification } = require('electron');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { spawn, execSync } = require('child_process');
@@ -26,10 +27,10 @@ const https = require('https');
 const bcrypt = require('bcryptjs');
 const jiti = require('jiti')(process.cwd());
 
-const ARTIFACT_DIR = path.resolve('C:/Users/sabbi/.gemini/antigravity-ide/brain/6dd30c0d-c5f2-4d57-9134-2bf42ffc0742');
-const NAS_URL = 'http://100.88.85.6:3001';
-const NAS_KEY = '***REDACTED_SUPABASE_ANON_JWT***';
-const SUPABASE_URL = 'https://ildkkgjrolcjijwfokek.supabase.co';
+const ARTIFACT_DIR = process.env.LE_ARTIFACT_DIR || path.resolve(os.tmpdir(), 'lesoft-qa-artifacts');
+const NAS_URL = process.env.NAS_URL || 'http://100.88.85.6:3001';
+const NAS_KEY = process.env.NAS_JWT_TOKEN || process.env.NAS_ANON_KEY || '';
+const SUPABASE_URL = process.env.SUPABASE_URL || 'http://127.0.0.1:54321';
 
 // Import real services via jiti
 const { MakeOrderService } = jiti('./electron/services/make/MakeOrderService.ts');
@@ -303,7 +304,7 @@ async function runRealWorldVerification() {
     // Direct PostgreSQL SCRAM query check
     let postgresAuthQuerySuccess = false;
     try {
-        const secretsPath = path.resolve('C:/Users/sabbi/.gemini/antigravity-ide/brain/6dd30c0d-c5f2-4d57-9134-2bf42ffc0742/scratch/.nas_service_secrets.json');
+        const secretsPath = process.env.NAS_SECRETS_FILE || path.resolve(os.homedir(), '.le-soft', 'nas-service-secrets.json');
         if (fs.existsSync(secretsPath)) {
             const secrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
             const { Client: PgClient } = require('pg');

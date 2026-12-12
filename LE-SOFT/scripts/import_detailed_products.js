@@ -1,10 +1,12 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import csv from 'csv-parser';
 import pg from 'pg';
 import axios from 'axios';
 import FormData from 'form-data';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { Pool } = pg;
 
 // Connection Pool to TrueNAS PostgreSQL using the public Tailscale address
@@ -17,7 +19,7 @@ const pool = new Pool({
   max: 10 // Safe concurrency
 });
 
-const CSV_PATH = '/Users/sabbirislam/Desktop/Code/Leading Edge/detailed_product_database.csv';
+const CSV_PATH = process.env.LE_CSV_PATH || path.resolve(__dirname, '../../detailed_product_database.csv');
 const STORAGE_SERVER = 'http://100.88.85.6:8081'; // Tailscale Storage API
 
 const ATTRIBUTES = [

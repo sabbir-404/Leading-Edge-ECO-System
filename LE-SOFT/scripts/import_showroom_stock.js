@@ -5,13 +5,19 @@
  */
 
 import { createClient } from '@supabase/supabase-js';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import XLSX from 'xlsx';
 
-const SUPABASE_URL = 'https://ildkkgjrolcjijwfokek.supabase.co';
-const SUPABASE_KEY = '***REDACTED_SUPABASE_ANON_JWT***';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SUPABASE_URL = process.env.SUPABASE_URL || 'http://127.0.0.1:54321';
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
+if (!SUPABASE_KEY) {
+  throw new Error('Set SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY before running import_showroom_stock.js');
+}
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
-const CSV_PATH = 'D:/Code/Leading Edge/Stock ss.csv';
+const CSV_PATH = process.env.LE_STOCK_CSV_PATH || path.resolve(__dirname, '../../Stock ss.csv');
 
 async function run() {
     console.log('🚀 Starting OPTIMIZED Showroom Stock Import...');

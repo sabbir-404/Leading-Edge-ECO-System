@@ -5,9 +5,9 @@ const { createClient } = require('@supabase/supabase-js');
 const fs = require('fs');
 const path = require('path');
 
-const PUBLIC_SUPABASE_URL = "https://ildkkgjrolcjijwfokek.supabase.co";
-const PUBLIC_SUPABASE_ANON_KEY = "***REDACTED_SUPABASE_ANON_JWT***";
-const NAS_URL = "http://100.88.85.6:3001";
+const PUBLIC_SUPABASE_URL = process.env.SUPABASE_URL || 'http://127.0.0.1:54321';
+const PUBLIC_SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';
+const NAS_URL = process.env.NAS_URL || 'http://100.88.85.6:3001';
 
 async function verifyAuthAndDatabaseSeparation() {
     console.log('=== REAL PRODUCTION VERIFICATION: AUTH & DATABASE TRANSPORT SEPARATION ===\n');

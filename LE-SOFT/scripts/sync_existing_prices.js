@@ -1,7 +1,13 @@
 import { createClient } from '@supabase/supabase-js';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
-const userEnvPath = '/Users/sabbirislam/Library/Application Support/le-soft/supabase-config.json';
+const userEnvPath = process.env.LE_SUPABASE_CONFIG_PATH || path.join(
+  process.env.APPDATA || (process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support') : path.join(os.homedir(), '.config')),
+  'le-soft',
+  'supabase-config.json'
+);
 const conf = JSON.parse(fs.readFileSync(userEnvPath, 'utf8'));
 const supabase = createClient(conf.url, conf.serviceRoleKey || conf.anonKey);
 

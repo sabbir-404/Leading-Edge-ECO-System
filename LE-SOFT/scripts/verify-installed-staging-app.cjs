@@ -1,9 +1,14 @@
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { execSync, spawn } = require('child_process');
 const path = require('path');
 
-const installedExePath = 'C:\\Users\\sabbi\\AppData\\Local\\LESOFT_staging\\LESOFT.exe';
+const installedExePath = path.join(
+    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+    'LESOFT_staging',
+    'LESOFT.exe'
+);
 const unpackedExePath = path.resolve('release/win-unpacked/LESOFT.exe');
 
 console.log('═══════════════════════════════════════════════════════════════════');

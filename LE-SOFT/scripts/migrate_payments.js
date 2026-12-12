@@ -1,7 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = 'https://ildkkgjrolcjijwfokek.supabase.co';
-const supabaseKey = '***REDACTED_SUPABASE_ANON_JWT***';
+const supabaseUrl = process.env.SUPABASE_URL || 'http://127.0.0.1:54321';
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || '';
+if (!supabaseKey) {
+    throw new Error('Set SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY before running migrate_payments.js');
+}
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 async function migrate() {

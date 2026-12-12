@@ -19,15 +19,16 @@
  */
 
 const { app, BrowserWindow, ipcMain } = require('electron');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { spawn, execSync } = require('child_process');
 const bcrypt = require('bcryptjs');
 const jiti = require('jiti')(process.cwd());
 
-const ARTIFACT_DIR = path.resolve('C:/Users/sabbi/.gemini/antigravity-ide/brain/6dd30c0d-c5f2-4d57-9134-2bf42ffc0742');
-const NAS_URL = "http://100.88.85.6:3001";
-const NAS_KEY = "***REDACTED_SUPABASE_ANON_JWT***";
+const ARTIFACT_DIR = process.env.LE_ARTIFACT_DIR || path.resolve(os.tmpdir(), 'lesoft-qa-artifacts');
+const NAS_URL = process.env.NAS_URL || 'http://100.88.85.6:3001';
+const NAS_KEY = process.env.NAS_JWT_TOKEN || process.env.NAS_ANON_KEY || '';
 // Authentication test credentials restored; credential material intentionally omitted.
 let dynamicOriginalYousufHash = null;
 

@@ -1,6 +1,9 @@
 import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import csv from 'csv-parser';
 import pg from 'pg';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { Pool } = pg;
 
 const pool = new Pool({
@@ -12,7 +15,7 @@ const pool = new Pool({
   max: 10
 });
 
-const CSV_PATH = '/Users/sabbirislam/Desktop/Code/Leading Edge/detailed_product_database.csv';
+const CSV_PATH = process.env.LE_CSV_PATH || path.resolve(__dirname, '../../detailed_product_database.csv');
 
 const GROUP_CODE_MAPPING = {
   'lighting': '10',

@@ -1,8 +1,8 @@
 const { createClient } = require('@supabase/supabase-js');
 const http = require('http');
 
-const SUPABASE_URL = 'https://ildkkgjrolcjijwfokek.supabase.co';
-const SUPABASE_ANON_KEY = '***REDACTED_SUPABASE_ANON_JWT***';
+const SUPABASE_URL = process.env.SUPABASE_URL || 'http://127.0.0.1:54321';
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';
 
 function queryPostgrest(path, options = {}) {
   return new Promise((resolve) => {

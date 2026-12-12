@@ -35,12 +35,23 @@ yarn-error.*
 
 # IDE / workspace metadata
 .antigravitycli/
+.claude-flow/
+.swarm/
+.vscode/*
+!.vscode/extensions.json
 
 # local env files
+.env
+.env.*
 .env*.local
+!.env.example
+!.env.*.example
 
-# typescript
+# typescript / Python caches
 *.tsbuildinfo
+__pycache__/
+*.pyc
+*.pyo
 
 # generated native folders
 /ios
@@ -50,10 +61,23 @@ Stock ss.csv
 # WordPress Plugin generated zips
 *.zip
 
-# Agent and safety backup directories
+# Agent, backup, scan, and sensitive data directories/files
 BACKUP_*
+Comapny Data/
 .agents/
 skills-lock.json
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite*
+*.db
+*.bkp
+.$*.bkp
+*.dpapi
+*.pfx
+*.p12
+*.crt
+trivy-*.json
 
 wordpress-plugin/**/*.zip
 
