@@ -1,5 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MakeCatalogImporter, parseDimensions, extractCellValue, maskCredentials } from '../../scripts/import-make-catalog.cjs';
+
+const MAKE_WORKBOOK_DIR = process.env.LE_MAKE_DATA_DIR || path.resolve(__dirname, '../../MAKE-module-data');
+const hasMakeWorkbookFixtures = fs.existsSync(MAKE_WORKBOOK_DIR);
 
 class MockStagingDatabaseClient {
     public __mockEnvironment = {
@@ -127,7 +132,7 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
         expect(masked).toContain('********');
     });
 
-    it('runs a complete dry-run on MAKE-module-data without any database mutations', async () => {
+    it.skipIf(!hasMakeWorkbookFixtures)('runs a complete dry-run on MAKE-module-data without any database mutations [requires local MAKE-module-data fixtures]', async () => {
         const importer = new MakeCatalogImporter({
             dryRun: true,
             targetEnv: 'staging'
@@ -172,7 +177,7 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
         expect(report.executionSummary.databaseWritesCommitted).toBe(0);
     });
 
-    it('executes live staging import with safe conflict handling and verifies idempotency', async () => {
+    it.skipIf(!hasMakeWorkbookFixtures)('executes live staging import with safe conflict handling and verifies idempotency [requires local MAKE-module-data fixtures]', async () => {
         const mockDb = new MockStagingDatabaseClient();
         const importer = new MakeCatalogImporter({
             dryRun: false,
@@ -230,7 +235,7 @@ describe('MAKE Catalog Importer & Dimension Parser', () => {
         expect(mockDb.products.length).toBe(72); // Exactly 72 products, no duplicates!
     });
 
-    it('quarantines conflicting product records instead of silently overwriting them', async () => {
+    it.skipIf(!hasMakeWorkbookFixtures)('quarantines conflicting product records instead of silently overwriting them [requires local MAKE-module-data fixtures]', async () => {
         const mockDb = new MockStagingDatabaseClient();
         // Seed an existing product with a manual price override and modified name
         mockDb.products.push({

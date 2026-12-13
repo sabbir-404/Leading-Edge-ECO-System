@@ -16,55 +16,57 @@ const {
     verifySigningKey
 } = require('../../tools/generate-license.cjs');
 
-// This suite exercises internal protected license-generation credentials. CI
-// never receives production signing material; key-independent cases are covered
-// by license-generation.test.ts with ephemeral keys.
-const licenseE2EDescribe = process.env.CI === 'true'
-    ? describe.skip
-    : describe;
+// Core Ed25519 cryptographic verification tests ALWAYS run using a locally
+// generated ephemeral Ed25519 test keypair — never requiring production signing
+// credentials in CI or on developer workstations.
+const hasProductionSigningKey = (() => {
+    try { return Boolean(resolveSigningPrivateKey().privateKey); } catch { return false; }
+})();
 
-licenseE2EDescribe('LE-SOFT Asymmetric License Verification & Security Architecture', () => {
-    let privateSigningKey: string;
-    let legacyGenerationSecret: string;
+describe('LE-SOFT Asymmetric License Verification & Security Architecture', () => {
+    let testPrivateKey: string;
+    let testPublicKey: string;
+    const testLegacySecret = 'test-only-legacy-generation-secret-never-production';
     const testMachineA = 'LE-4D99-8523-A984';
     const testMachineB = 'LE-8F12-3456-B789';
 
     beforeAll(() => {
-        const keyRes = resolveSigningPrivateKey();
-        expect(keyRes.privateKey, `Private signing key must be available in protected storage (Source: ${keyRes.source})`).toBeTruthy();
-        expect(verifySigningKey(keyRes.privateKey)).toBe(true);
-        privateSigningKey = keyRes.privateKey;
-
-        const secRes = resolveGenerationSecret();
-        expect(secRes.secret, 'Legacy secret must be available for compatibility path').toBeTruthy();
-        legacyGenerationSecret = secRes.secret;
+        const pair = crypto.generateKeyPairSync('ed25519', {
+            publicKeyEncoding: { type: 'spki', format: 'pem' },
+            privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        });
+        testPrivateKey = pair.privateKey;
+        testPublicKey = pair.publicKey;
     });
 
-    it('1. Valid signed license → accepted by production validateLicense()', () => {
-        const key = generateLicenseKey(testMachineA, privateSigningKey);
+    it('1. Valid signed license → accepted by real Ed25519 validateLicense() and rejected by unrelated public key', () => {
+        const key = generateLicenseKey(testMachineA, testPrivateKey);
         expect(key).toMatch(/^LE2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
 
-        const isValid = validateLicense(testMachineA, key);
+        const isValid = validateLicense(testMachineA, key, { publicKey: testPublicKey });
         expect(isValid).toBe(true);
 
-        const details = verifyLicense(testMachineA, key);
+        const details = verifyLicense(testMachineA, key, { publicKey: testPublicKey });
         expect(details.valid).toBe(true);
         expect(details.version).toBe(2);
         expect(details.payload?.mid).toBe(testMachineA);
+
+        // Must NOT validate against the production verification public key
+        expect(validateLicense(testMachineA, key)).toBe(false);
     });
 
     it('2. Wrong machine ID → rejected', () => {
-        const keyForMachineA = generateLicenseKey(testMachineA, privateSigningKey);
+        const keyForMachineA = generateLicenseKey(testMachineA, testPrivateKey);
 
         // Key generated for Machine A passed to Machine B must fail
-        expect(validateLicense(testMachineB, keyForMachineA)).toBe(false);
-        const details = verifyLicense(testMachineB, keyForMachineA);
+        expect(validateLicense(testMachineB, keyForMachineA, { publicKey: testPublicKey })).toBe(false);
+        const details = verifyLicense(testMachineB, keyForMachineA, { publicKey: testPublicKey });
         expect(details.valid).toBe(false);
         expect(details.error).toContain('different machine ID');
     });
 
     it('3. Altered machine ID in payload → rejected (Signature verification failure)', () => {
-        const validKey = generateLicenseKey(testMachineA, privateSigningKey);
+        const validKey = generateLicenseKey(testMachineA, testPrivateKey);
         const parts = validKey.split('.');
 
         // Tamper with payload: alter mid to Machine B while retaining original signature
@@ -74,25 +76,25 @@ licenseE2EDescribe('LE-SOFT Asymmetric License Verification & Security Architect
         const forgedKey = `LE2.${tamperedPayloadB64}.${parts[2]}`;
 
         // Must reject on Machine B even though payload claims mid is Machine B
-        expect(validateLicense(testMachineB, forgedKey)).toBe(false);
-        const details = verifyLicense(testMachineB, forgedKey);
+        expect(validateLicense(testMachineB, forgedKey, { publicKey: testPublicKey })).toBe(false);
+        const details = verifyLicense(testMachineB, forgedKey, { publicKey: testPublicKey });
         expect(details.valid).toBe(false);
         expect(details.error).toContain('forged license signature');
     });
 
     it('4. Altered license body → rejected', () => {
-        const validKey = generateLicenseKey(testMachineA, privateSigningKey);
+        const validKey = generateLicenseKey(testMachineA, testPrivateKey);
         const parts = validKey.split('.');
 
         // Corrupt any character in the base64url payload
         const corruptedPayload = parts[1].substring(0, 5) + (parts[1][5] === 'A' ? 'B' : 'A') + parts[1].substring(6);
         const corruptedKey = `LE2.${corruptedPayload}.${parts[2]}`;
 
-        expect(validateLicense(testMachineA, corruptedKey)).toBe(false);
+        expect(validateLicense(testMachineA, corruptedKey, { publicKey: testPublicKey })).toBe(false);
     });
 
     it('5. Altered signature → rejected', () => {
-        const validKey = generateLicenseKey(testMachineA, privateSigningKey);
+        const validKey = generateLicenseKey(testMachineA, testPrivateKey);
         const parts = validKey.split('.');
 
         // Flip a byte in the signature
@@ -101,23 +103,23 @@ licenseE2EDescribe('LE-SOFT Asymmetric License Verification & Security Architect
         const forgedSigB64 = sigBuf.toString('base64url');
         const forgedKey = `LE2.${parts[1]}.${forgedSigB64}`;
 
-        expect(validateLicense(testMachineA, forgedKey)).toBe(false);
-        const details = verifyLicense(testMachineA, forgedKey);
+        expect(validateLicense(testMachineA, forgedKey, { publicKey: testPublicKey })).toBe(false);
+        const details = verifyLicense(testMachineA, forgedKey, { publicKey: testPublicKey });
         expect(details.valid).toBe(false);
         expect(details.error).toContain('Invalid or forged license signature');
     });
 
     it('6. Truncated license → rejected', () => {
-        const validKey = generateLicenseKey(testMachineA, privateSigningKey);
+        const validKey = generateLicenseKey(testMachineA, testPrivateKey);
 
         // Missing signature part entirely
         const parts = validKey.split('.');
         const truncated1 = `${parts[0]}.${parts[1]}`;
-        expect(validateLicense(testMachineA, truncated1)).toBe(false);
+        expect(validateLicense(testMachineA, truncated1, { publicKey: testPublicKey })).toBe(false);
 
         // Truncated signature bytes
         const truncated2 = validKey.substring(0, validKey.length - 10);
-        expect(validateLicense(testMachineA, truncated2)).toBe(false);
+        expect(validateLicense(testMachineA, truncated2, { publicKey: testPublicKey })).toBe(false);
     });
 
     it('7. Malformed license → rejected', () => {
@@ -153,8 +155,8 @@ licenseE2EDescribe('LE-SOFT Asymmetric License Verification & Security Architect
     });
 
     it('10. Legacy licenses continue to follow their compatibility path', () => {
-        // Generate authentic legacy V1 key
-        const legacyKey = generateLegacyLicenseKey(testMachineA, legacyGenerationSecret);
+        // Generate authentic legacy V1 key using synthetic test secret
+        const legacyKey = generateLegacyLicenseKey(testMachineA, testLegacySecret);
 
         // In strict mode (default), legacy keys are rejected to enforce V2:
         expect(validateLicense(testMachineA, legacyKey)).toBe(false);
@@ -169,6 +171,14 @@ licenseE2EDescribe('LE-SOFT Asymmetric License Verification & Security Architect
 
         // Wrong machine still rejected even in legacy mode
         expect(validateLicense(testMachineB, legacyKey, { allowLegacy: true })).toBe(false);
+    });
+
+    it.skipIf(!hasProductionSigningKey)('12. Operator-provisioned production signing key matches canonical public key [requires LE_LICENSE_SIGNING_PRIVATE_KEY]', () => {
+        const keyRes = resolveSigningPrivateKey();
+        expect(keyRes.privateKey).toBeTruthy();
+        expect(verifySigningKey(keyRes.privateKey)).toBe(true);
+        const prodKey = generateLicenseKey(testMachineA, keyRes.privateKey);
+        expect(validateLicense(testMachineA, prodKey)).toBe(true);
     });
 
     it('11. CRITICAL: Forged license with correct old 8-char prefix NO LONGER passes the new validator', () => {

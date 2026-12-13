@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { loadConfig, getDbClients, reinitSupabaseClients } from '../../electron/supabase';
 import { isLoopbackEndpoint } from '../../electron/runtime-environment';
 
 // Only run against an explicitly configured local Supabase stack. Production
@@ -12,6 +11,7 @@ describe.skipIf(process.env.RUN_LOCAL_DB_RECONCILIATION !== '1')('Local Database
 
     beforeAll(async () => {
         // Load environment-scoped endpoints and refuse remote targets.
+        const { loadConfig } = await import('../../electron/supabase');
         const config = loadConfig();
         if (!isLoopbackEndpoint(config.url)) throw new Error('Local reconciliation requires a loopback Supabase API endpoint.');
         if (!config.anonKey) throw new Error('Local reconciliation requires a configured local Supabase anon key.');
@@ -51,7 +51,7 @@ describe.skipIf(process.env.RUN_LOCAL_DB_RECONCILIATION !== '1')('Local Database
                         }
                         return fetch(reqUrl, { ...init, headers });
                     };
-                    nasClient = createClient(url, config.nasAnonKey || config.anonKey || PUBLIC_SUPABASE_ANON_KEY, {
+                    nasClient = createClient(url, config.nasAnonKey || config.anonKey || '', {
                         global: { fetch: nasFetch }
                     });
                     break;

@@ -86,7 +86,11 @@ describe('LESOFT v1.8.4 Real-World Clean-Install & Production Validation', () =>
         try { fs.rmSync(existingUserData, { recursive: true, force: true }); } catch {}
     });
 
-    it.skipIf(process.env.CI === 'true')('1. Build Verification: Production installer and installed executable exist and are valid', () => {
+    const runWindowsInstallerCheck = process.platform === 'win32'
+        && process.env.CI !== 'true'
+        && process.env.LE_RUN_INSTALLED_PRODUCTION_TESTS === 'true';
+
+    it.skipIf(!runWindowsInstallerCheck)('1. Build Verification: Production installer and installed executable exist and are valid [Windows installed-release check]', () => {
         expect(fs.existsSync(installerPath)).toBe(true);
         const installerStat = fs.statSync(installerPath);
         expect(installerStat.size).toBeGreaterThan(100 * 1024 * 1024); // > 100 MB

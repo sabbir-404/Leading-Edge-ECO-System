@@ -1,9 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from 'pg';
-import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
 import { mergeLinkedProductAttributes } from '../../electron/services/make/CatalogAttributeResolver';
 import { MakeCatalogImporter } from '../../scripts/import-make-catalog.cjs';
-import { supabase } from '../../electron/supabase';
 
 // Connect to local disposable staging database on container truenas_db_staging
 const STAGING_CONFIG = {
@@ -14,10 +12,18 @@ const STAGING_CONFIG = {
     database: 'lesoft'
 };
 
-describe('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Suite', () => {
+// External disposable staging PostgreSQL suite (requires `truenas_db_staging` on 127.0.0.1:54333).
+// Explicitly opt in via RUN_STAGING_IMPORT_PG_TESTS=true; default offline `npm test` skips with reason.
+const runStagingImportPg = process.env.RUN_STAGING_IMPORT_PG_TESTS === 'true';
+
+describe.runIf(runStagingImportPg)('LE-SOFT 1.9.2 — Final Import Readiness & Architecture Validation Suite [requires staging Postgres on 127.0.0.1:54333]', () => {
+    let MakeOrderService: typeof import('../../electron/services/make/MakeOrderService').MakeOrderService;
+    let supabase: typeof import('../../electron/supabase').supabase;
     let lockClient: Client | null = null;
 
     beforeAll(async () => {
+        ({ MakeOrderService } = await import('../../electron/services/make/MakeOrderService'));
+        ({ supabase } = await import('../../electron/supabase'));
         lockClient = new Client(STAGING_CONFIG);
         await lockClient.connect();
         await lockClient.query('SELECT pg_advisory_lock(998877)');

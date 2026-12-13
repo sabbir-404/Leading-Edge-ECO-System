@@ -67,6 +67,51 @@ function normalizeFsPath(filePath: string): string {
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+/**
+ * Returns a filesystem-aware identity key for an existing file so duplicate
+ * spellings (macOS case-insensitive APFS, Windows case-insensitive NTFS, or
+ * symlinks on any OS) collapse to one candidate without blindly lowercasing
+ * distinct files on case-sensitive Linux filesystems.
+ */
+function getExistingFileIdentity(filePath: string): string {
+    const resolved = path.resolve(filePath);
+    let realPath = resolved;
+    try {
+        realPath = fs.realpathSync.native(resolved);
+    } catch {
+        // Fall back to resolved path if realpath is unavailable.
+    }
+    try {
+        const stat = fs.statSync(realPath, { bigint: true });
+        if (stat.ino !== BigInt(0)) {
+            return `ino:${stat.dev.toString()}:${stat.ino.toString()}`;
+        }
+    } catch {
+        // Fall back to canonical path identity when inode metadata is unavailable.
+    }
+    return `path:${normalizeFsPath(realPath)}`;
+}
+
+/**
+ * Deduplicates existing file paths using filesystem-aware identity (realpath +
+ * device/inode), optionally excluding a target path that resolves to the same file.
+ */
+export function deduplicateExistingFilePaths(candidates: string[], excludePath?: string): string[] {
+    const seen = new Set<string>();
+    if (excludePath && fs.existsSync(excludePath)) {
+        seen.add(getExistingFileIdentity(excludePath));
+    }
+    const unique: string[] = [];
+    for (const candidate of candidates) {
+        if (!fs.existsSync(candidate)) continue;
+        const identity = getExistingFileIdentity(candidate);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        unique.push(candidate);
+    }
+    return unique;
+}
+
 function isPathInsideRealUserRoaming(targetPath: string): boolean {
     if (!targetPath) return false;
     try {
@@ -145,7 +190,10 @@ function resolveConfigReadSource(): ConfigPathResolution {
         return { canonicalPath, readPath: null, conflict: false };
     }
 
-    const existingLegacy = getLegacyConfigCandidates(canonicalPath).filter(p => fs.existsSync(p));
+    const existingLegacy = deduplicateExistingFilePaths(
+        getLegacyConfigCandidates(canonicalPath),
+        canonicalPath
+    );
     if (existingLegacy.length === 0) {
         lastConfigMigrationDiagnostics = {
             status: 'none',
@@ -1020,7 +1068,7 @@ export let supabaseClient: SupabaseClient | null = null;
 export let authClient: SupabaseClient | null = null;
 let makeCloudGateway: MakeCloudGatewayClient | null = null;
 export let isNasOnline = false;
-export let connectionState: 'supabase' | 'nas_local' | 'nas_tunnel' | 'nas_public' = 'supabase';
+export let connectionState: 'supabase' | 'nas_local' | 'nas_tunnel' | 'nas_public' | 'offline' = 'supabase';
 export let activeNasUrl: string | null = null;
 
 /**
@@ -1088,7 +1136,11 @@ export const supabase = new Proxy({} as SupabaseClient, {
     }
 });
 
-export function getDbClients() {
+export function getDbClients(): {
+    nas: SupabaseClient | null;
+    supabase: SupabaseClient | null;
+    active: SupabaseClient;
+} {
     const status = failoverEngine.getStatus();
     isNasOnline = status.isNasReachable;
     connectionState = status.connectionTier;

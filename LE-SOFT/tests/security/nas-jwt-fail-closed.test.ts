@@ -459,6 +459,30 @@ describe('Phase 1C.9 Hardening Suites (R1 Path Separation, R2 Strict JWT, R3 Sto
             expect(supa.getConfigMigrationDiagnostics().status).toBe('legacy_ready');
         });
 
+        it('4b: deduplicates symlinked and case-aliased config candidates without collapsing distinct files', () => {
+            const dirA = path.join(fakeAppData, 'dedup-a');
+            const dirB = path.join(fakeAppData, 'dedup-b');
+            fs.mkdirSync(dirA, { recursive: true });
+            fs.mkdirSync(dirB, { recursive: true });
+            const fileA = path.join(dirA, 'supabase-config.json');
+            const fileB = path.join(dirB, 'supabase-config.json');
+            fs.writeFileSync(fileA, '{"a":1}', 'utf8');
+            fs.writeFileSync(fileB, '{"b":2}', 'utf8');
+
+            const candidates = [fileA, fileB];
+            const symlinkA = path.join(dirB, 'alias-a.json');
+            try {
+                fs.symlinkSync(fileA, symlinkA);
+                candidates.push(symlinkA);
+            } catch {
+                // Symlink creation may require elevated privileges on some Windows configs.
+            }
+
+            const deduped = supa.deduplicateExistingFilePaths(candidates);
+            expect(deduped).toHaveLength(2);
+            expect(supa.deduplicateExistingFilePaths(candidates, fileA)).toHaveLength(1);
+        });
+
         it('6 & R5.2: partial save preserves nasJwtToken, cfAccessClientSecret, cfAccessClientId, and geminiKey even if undecryptable, while stripping legacy serviceRoleKey', () => {
             const encJwt = `enc:v1:safeStorage:${Buffer.from(`MOCKV1:${makeValidJwt()}`, 'utf8').toString('base64')}`;
             const encSvc = `enc:v1:safeStorage:${Buffer.from('MOCKV1:svc-role-secret', 'utf8').toString('base64')}`;

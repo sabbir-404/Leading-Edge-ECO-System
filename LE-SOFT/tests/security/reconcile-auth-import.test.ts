@@ -13,8 +13,46 @@ const SYNTHETIC_HASH_A = '$2b$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXY
 const SYNTHETIC_HASH_B = '$2a$10$1234567890123456789012OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO';
 const SYNTHETIC_HASH_C = '$2y$10$zzzzzzzzzzzzzzzzzzzzzzYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY';
 
+type PythonInvocation = { command: string; prefixArgs: string[] };
+
+let cachedPython: PythonInvocation | null = null;
+
+function resolvePythonInterpreter(): PythonInvocation {
+    if (cachedPython) return cachedPython;
+    const candidates: PythonInvocation[] = process.platform === 'win32'
+        ? [
+            { command: 'python', prefixArgs: [] },
+            { command: 'py', prefixArgs: ['-3'] },
+            { command: 'python3', prefixArgs: [] },
+        ]
+        : [
+            { command: 'python3', prefixArgs: [] },
+            { command: 'python', prefixArgs: [] },
+        ];
+
+    for (const candidate of candidates) {
+        try {
+            const ver = execFileSync(candidate.command, [...candidate.prefixArgs, '--version'], {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+            }).trim();
+            if (/^Python 3\./i.test(ver)) {
+                cachedPython = candidate;
+                return candidate;
+            }
+        } catch {
+            // Try next candidate.
+        }
+    }
+
+    throw new Error(
+        `Python 3 interpreter not found on PATH (tried: ${candidates.map((c) => [c.command, ...c.prefixArgs].join(' ')).join(', ')}). Install Python 3.10+ to run reconcile-auth-import security tests.`
+    );
+}
+
 function runPython(code: string, envExtra: Record<string, string> = {}): string {
-    return execFileSync('python', ['-c', code], {
+    const py = resolvePythonInterpreter();
+    return execFileSync(py.command, [...py.prefixArgs, '-c', code], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
         env: { ...process.env, ...envExtra },
@@ -293,10 +331,17 @@ print(json.dumps({"sql": sql_text, "summary": summary}))
         try {
             const addr = srv.address();
             if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+            const py = resolvePythonInterpreter();
+            const loopbackEnv = { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
+            delete loopbackEnv.HTTP_PROXY;
+            delete loopbackEnv.http_proxy;
+            delete loopbackEnv.HTTPS_PROXY;
+            delete loopbackEnv.https_proxy;
             const out = await new Promise<string>((resolve, reject) => {
                 const child = spawn(
-                    'python',
+                    py.command,
                     [
+                        ...py.prefixArgs,
                         SCRIPT_PATH,
                         '--storage-only',
                         '--export-dir',
@@ -305,7 +350,7 @@ print(json.dumps({"sql": sql_text, "summary": summary}))
                         `http://127.0.0.1:${addr.port}`,
                         '--storage-jwt-stdin',
                     ],
-                    { cwd: REPO_ROOT, stdio: ['pipe', 'pipe', 'pipe'] },
+                    { cwd: REPO_ROOT, env: loopbackEnv, stdio: ['pipe', 'pipe', 'pipe'] },
                 );
                 let stdout = '';
                 let stderr = '';

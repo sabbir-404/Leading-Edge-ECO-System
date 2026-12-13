@@ -19,16 +19,18 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { app } from 'electron';
-import { DurableUploadService } from '../../electron/services/media/DurableUploadService';
-import { SupabaseQuotaManager } from '../../electron/services/quota/SupabaseQuotaManager';
 
 const isRealSqlite = process.env.TEST_REAL_SQLITE === 'true';
 
 describe.runIf(isRealSqlite)('DurableUploadService Real SQLite Association Recovery Integration Tests', () => {
+    let DurableUploadService: typeof import('../../electron/services/media/DurableUploadService').DurableUploadService;
+    let SupabaseQuotaManager: typeof import('../../electron/services/quota/SupabaseQuotaManager').SupabaseQuotaManager;
     let tempDir: string;
     let originalAppData: string | undefined;
 
-    beforeEach(() => {
+    beforeEach(async () => {
+        ({ DurableUploadService } = await import('../../electron/services/media/DurableUploadService'));
+        ({ SupabaseQuotaManager } = await import('../../electron/services/quota/SupabaseQuotaManager'));
         // 1. Isolated, disposable temporary directory
         tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lesoft-durable-upload-real-sqlite-'));
         originalAppData = process.env.APPDATA;

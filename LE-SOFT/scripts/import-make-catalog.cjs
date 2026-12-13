@@ -742,6 +742,10 @@ class MakeCatalogImporter {
     }
 
     async execute() {
+        // Fail closed on unapproved database targets before doing workbook I/O.
+        if (!this.isDryRun && this.dbClient) {
+            await this.verifyStagingEnvironment(this.dbClient);
+        }
         await this.readWorkbooks();
         this.validateRecords();
         this.planOperations();
