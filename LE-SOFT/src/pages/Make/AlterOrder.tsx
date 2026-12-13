@@ -29,6 +29,8 @@ interface Order {
   delivery_date: string | null;
   status: string;
   current_stage?: string | null;
+  updated_at?: string;
+  current_version?: number;
   designer_name: string;
   cost_price?: number;
   sale_price?: number;
@@ -84,11 +86,13 @@ const AlterOrder: React.FC<Props> = ({ order, onClose, onSaved }) => {
   
   const effectiveStage = (order.current_stage || order.status || '').trim().toLowerCase();
   const isPostProduction = CANONICAL_POST_PRODUCTION_STAGES.includes(effectiveStage);
+  const isCancelled = effectiveStage === 'cancelled' || effectiveStage === 'canceled';
 
   // Locked conditions:
-  // 1. Salesperson is always locked.
-  // 2. Non-admins are locked once production has reached "Production On Going" or any later stage.
-  const isBlocked = isSalesperson || (!isAdmin && isPostProduction);
+  // 1. Cancelled orders are terminal and cannot be altered.
+  // 2. Salesperson is always locked.
+  // 3. Non-admins are locked once production has reached "Production On Going" or any later stage.
+  const isBlocked = isCancelled || isSalesperson || (!isAdmin && isPostProduction);
 
   useEffect(() => {
     // Load catalog products for catalog selector
@@ -137,6 +141,8 @@ const AlterOrder: React.FC<Props> = ({ order, onClose, onSaved }) => {
       // @ts-ignore
       const res = await window.electron.makeAlterOrder({
         orderId: order.id,
+        expectedUpdatedAt: order.updated_at || null,
+        expectedVersion: order.current_version || null,
         changes: {
           furniture_name: furnitureName.trim(),
           description: description.trim(),

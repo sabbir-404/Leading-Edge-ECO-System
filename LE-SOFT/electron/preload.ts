@@ -312,6 +312,7 @@ contextBridge.exposeInMainWorld('electron', {
     getMakeOrderUpdates: (orderId: number) => ipcRenderer.invoke('get-make-order-updates', orderId),
     deleteMakeOrder: (id: number | string) => ipcRenderer.invoke('delete-make-order', id),
     makeDeleteOrder: (orderId: number | string) => ipcRenderer.invoke('make-delete-order', orderId),
+    makeCancelOrder: (data: { orderId: number | string; reason: string; expectedUpdatedAt?: string | null; expectedVersion?: number | null }) => ipcRenderer.invoke('make-cancel-order', data),
     getMakeFurnitureNames: () => ipcRenderer.invoke('get-make-furniture-names'),
     // Make — PDF Attachments & Invoice Attachments
     makeUploadPdf: (data: any) => ipcRenderer.invoke('make-upload-pdf', data),
@@ -336,7 +337,7 @@ contextBridge.exposeInMainWorld('electron', {
     makeAlterOrder: (data: any) => ipcRenderer.invoke('make-alter-order', data),
     makeGetAlterationLog: (orderId: number | string) => ipcRenderer.invoke('make-get-alteration-log', orderId),
     getSalesmen: () => ipcRenderer.invoke('get-salesmen'),
-    approveMakeOrder: (data: { orderId: number | string, approvedBy?: string, notes?: string, override?: any }) => ipcRenderer.invoke('approve-make-order', data),
+    approveMakeOrder: (data: { orderId: number | string, approvedBy?: string, notes?: string, override?: any, expectedUpdatedAt?: string | null, expectedVersion?: number | null }) => ipcRenderer.invoke('approve-make-order', data),
     setMakeOrderPrice: (data: { orderId: number | string, customPrice: number, updatedBy: string }) => ipcRenderer.invoke('set-make-order-price', data),
     markCustomizationPaid: (data: { orderId: number | string, updatedBy: string }) => ipcRenderer.invoke('mark-customization-paid', data),
     // Make — Dashboard

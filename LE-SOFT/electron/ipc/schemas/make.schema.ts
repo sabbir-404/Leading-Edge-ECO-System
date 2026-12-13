@@ -83,6 +83,9 @@ export const CreateMakeOrderSchema = z.object({
     hold_reason: z.string().nullable().optional(),
     admin_approval_status: z.string().optional(),
     reference_bill_no: z.string().nullable().optional(),
+    order_number: z.string().trim().min(3).max(80).nullable().optional(),
+    idempotency_key: z.string().trim().min(4).max(128).nullable().optional(),
+    outbox_operation_id: z.string().trim().min(4).max(128).nullable().optional(),
     invoice_attachments: z.array(z.string()).optional(),
     invoice_attachment_urls: z.array(z.string()).optional(),
     items: z.array(MakeOrderItemInputSchema).min(1, 'At least one product item must be included in the order.')
@@ -92,10 +95,17 @@ export const ApproveMakeOrderSchema = z.object({
     orderId: z.union([z.string().min(1), z.number()]),
     approvedBy: z.string().optional(),
     notes: z.string().optional(),
+    expected_updated_at: z.string().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    expected_version: z.number().int().positive().nullable().optional(),
+    expectedVersion: z.number().int().positive().nullable().optional(),
     override: z.object({
         overrideReason: z.string().min(1, 'Override reason is required'),
-        authorizedBy: z.string().min(1, 'Authorized manager name is required'),
-        timestamp: z.string().optional()
+        authorizedBy: z.string().min(1, 'Authorized manager name is required').optional(),
+        timestamp: z.string().optional(),
+        verifiedCost: z.union([z.number().positive(), z.string()]).optional(),
+        authorizedCostSnapshot: z.union([z.number().positive(), z.string()]).optional(),
+        costSnapshot: z.union([z.number().positive(), z.string()]).optional()
     }).nullable().optional()
 });
 
@@ -103,6 +113,10 @@ export const DesignerSaveSpecsAndPricingSchema = z.object({
     orderId: z.union([z.string().min(1), z.number()]),
     costPrice: z.union([z.number().nonnegative(), z.string()]).optional(),
     salePrice: z.union([z.number().nonnegative(), z.string(), z.null()]).optional(),
+    expected_updated_at: z.string().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    expected_version: z.number().int().positive().nullable().optional(),
+    expectedVersion: z.number().int().positive().nullable().optional(),
     items: z.array(z.object({
         id: z.union([z.number().int().positive(), z.string()]).optional(),
         quantity: z.number().positive(),
@@ -126,7 +140,11 @@ export const UpdateProductionStageSchema = z.object({
     note: z.string().optional(),
     photoPath: z.string().optional(),
     photoBase64: z.string().optional(),
-    photoUrl: z.string().nullable().optional()
+    photoUrl: z.string().nullable().optional(),
+    expected_updated_at: z.string().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    expected_version: z.number().int().positive().nullable().optional(),
+    expectedVersion: z.number().int().positive().nullable().optional()
 });
 
 export const AlterMakeOrderItemSchema = z.object({
@@ -162,12 +180,25 @@ export const AlterMakeOrderSchema = z.object({
     itemChanges: z.array(AlterMakeOrderItemSchema).optional(),
     items: z.array(AlterMakeOrderItemSchema).optional(),
     reason: z.string().optional(),
-    alteredBy: z.string().optional()
+    alteredBy: z.string().optional(),
+    expected_updated_at: z.string().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    expected_version: z.number().int().positive().nullable().optional(),
+    expectedVersion: z.number().int().positive().nullable().optional()
 });
 
 export const DeleteMakeOrderSchema = z.object({
     orderId: z.union([z.string().min(1), z.number()]),
     reason: z.string().optional()
+});
+
+export const CancelMakeOrderSchema = z.object({
+    orderId: z.union([z.string().min(1), z.number()]),
+    reason: z.string().trim().min(3, 'A cancellation reason (at least 3 characters) is required').max(1000),
+    expected_updated_at: z.string().nullable().optional(),
+    expectedUpdatedAt: z.string().nullable().optional(),
+    expected_version: z.number().int().positive().nullable().optional(),
+    expectedVersion: z.number().int().positive().nullable().optional()
 });
 
 export const CatalogProductSchema = z.object({

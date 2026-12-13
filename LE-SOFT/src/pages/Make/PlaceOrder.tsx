@@ -251,6 +251,18 @@ const PlaceOrder: React.FC = () => {
   } | null>(null);
   const [itemFileProgress, setItemFileProgress] = useState<number | null>(null);
   const pendingItemUploadsRef = React.useRef<Promise<void>[]>([]);
+  const submittingRef = React.useRef(false);
+  const submissionIdempotencyKeyRef = React.useRef<string | null>(null);
+
+  const getOrCreateSubmissionKey = () => {
+    if (!submissionIdempotencyKeyRef.current) {
+      const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      submissionIdempotencyKeyRef.current = `lesoft-make-${rand}`;
+    }
+    return submissionIdempotencyKeyRef.current;
+  };
 
   const handleItemFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1416,6 +1428,9 @@ const PlaceOrder: React.FC = () => {
   // ── Submit Order ───────────────────────────────────────────────────────────
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) {
+      return;
+    }
     if (isFactoryMgr) {
       setError('Factory Managers are strictly restricted from placing orders.');
       return;
@@ -1438,6 +1453,7 @@ const PlaceOrder: React.FC = () => {
       return;
     }
 
+    submittingRef.current = true;
     setLoading(true);
     setError('');
 
@@ -1445,18 +1461,17 @@ const PlaceOrder: React.FC = () => {
       if (pendingItemUploadsRef.current.length) await Promise.all(pendingItemUploadsRef.current);
       if (pricingSummary.discountValidationError) {
         alert(`Invalid discount: ${pricingSummary.discountValidationError}`);
-        setLoading(false);
         return;
       }
       if (pricingSummary.paymentValidationError) {
         alert(pricingSummary.paymentValidationError);
-        setLoading(false);
         return;
       }
 
       const totalQty = pricingSummary.totalQty;
       const totalCostPrice = pricingSummary.totalCostPrice;
       const totalSalePrice = pricingSummary.subtotal;
+      const idempotencyKey = getOrCreateSubmissionKey();
 
       const mainTitle = cartItems.length === 1 
         ? cartItems[0].product_name 
@@ -1464,6 +1479,7 @@ const PlaceOrder: React.FC = () => {
 
       // @ts-ignore
       const order = await window.electron.createMakeOrder({
+        idempotency_key: idempotencyKey,
         furniture_name: mainTitle,
         description: specialInstructions || cartItems.map(i => `${i.product_name}${i.is_customized ? ' [Customized]' : ''} (${i.quantity})`).join(', '),
         quantity: totalQty,
@@ -1578,6 +1594,7 @@ const PlaceOrder: React.FC = () => {
       }
 
       clearPlaceOrderDraft();
+      submissionIdempotencyKeyRef.current = null;
       if (activeSavedDraftId) {
         deleteSavedPlaceOrderDraft(activeSavedDraftId);
         setSavedDrafts(loadSavedPlaceOrderDrafts());
@@ -1601,6 +1618,7 @@ const PlaceOrder: React.FC = () => {
       console.error(err);
       setError('Failed to place order: ' + (err?.message || 'Please try again.'));
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

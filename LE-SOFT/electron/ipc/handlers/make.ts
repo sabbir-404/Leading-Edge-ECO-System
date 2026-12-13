@@ -35,6 +35,7 @@ import {
     UpdateProductionStageSchema,
     AlterMakeOrderSchema,
     DeleteMakeOrderSchema,
+    CancelMakeOrderSchema,
     DeleteOrderPdfSchema,
     DeleteItemPdfSchema,
     hasUnsupportedStorageScheme,
@@ -1180,6 +1181,52 @@ export function registerMakeHandlers(): void {
         return !!(session.permissions['make_production'] || session.permissions['factory_manage']);
     }
 
+    function isAuditorSession(session: UserSession): boolean {
+        const role = (session.role || '').toLowerCase().trim();
+        return role === 'auditor' || role === 'make_auditor' || role === 'viewer';
+    }
+
+    function isSalespersonSession(session: UserSession): boolean {
+        const role = (session.role || '').toLowerCase().trim();
+        return role === 'salesperson' || role === 'salesman' || role === 'sales';
+    }
+
+    /**
+     * Enforces MAKE view permission and salesperson order ownership (salespersons can only
+     * read or act on their own assigned orders). Read-only auditors can view but never mutate.
+     */
+    async function assertOrderAccess(
+        orderId: number | string,
+        session: UserSession,
+        options: { requireWrite?: boolean } = {}
+    ): Promise<{ id: number; salesman_id?: number | null; status?: string | null }> {
+        if (!canViewMakeOrders(session)) {
+            throw new Error('Forbidden: Session lacks MAKE permissions');
+        }
+        if (options.requireWrite && isAuditorSession(session)) {
+            throw new Error('Forbidden: Read-only users cannot modify MAKE orders.');
+        }
+        const numericId = Number(orderId);
+        if (!Number.isFinite(numericId) || numericId <= 0) {
+            throw new Error('Invalid order ID');
+        }
+        if (isSalespersonSession(session)) {
+            const { data: ownedOrder, error: ownerErr } = await supabase
+                .from('make_orders')
+                .select('id, salesman_id, status')
+                .eq('id', numericId)
+                .maybeSingle();
+            if (ownerErr) {
+                throw new Error(`Failed to verify order access: ${ownerErr.message}`);
+            }
+            if (!ownedOrder || Number(ownedOrder.salesman_id) !== Number(session.userId)) {
+                throw new Error('Forbidden: Salespersons can only access their own orders.');
+            }
+            return ownedOrder;
+        }
+        return { id: numericId };
+    }
+
     /**
      * Verifies if the session user has permissions to view MAKE orders and attachments.
      */
@@ -1191,7 +1238,8 @@ export function registerMakeHandlers(): void {
             role === 'furniture_designer' || role === 'furniture designer' || role === 'designer' || role === 'make_designer' ||
             role === 'salesperson' || role === 'salesman' || role === 'sales' ||
             role === 'factory_manager' || role === 'factory manager' || role === 'factory' ||
-            role === 'operator' || role === 'production'
+            role === 'operator' || role === 'production' ||
+            role === 'auditor' || role === 'make_auditor'
         ) return true;
         return !!(
             session.permissions && (
@@ -1501,7 +1549,9 @@ export function registerMakeHandlers(): void {
                 orderId: Number(parsed.orderId),
                 actorSession: session,
                 override: parsed.override as any,
-                notes: parsed.notes
+                notes: parsed.notes,
+                expectedUpdatedAt: parsed.expectedUpdatedAt ?? parsed.expected_updated_at ?? null,
+                expectedVersion: parsed.expectedVersion ?? parsed.expected_version ?? null
             });
 
             if (!result.success) {
@@ -1525,10 +1575,12 @@ export function registerMakeHandlers(): void {
                 salePrice: parsed.salePrice !== undefined && parsed.salePrice !== null ? Number(parsed.salePrice) : null,
                 items: parsed.items,
                 actorSession: session,
-                modificationReason: parsed.modificationReason
+                modificationReason: parsed.modificationReason,
+                expectedUpdatedAt: parsed.expectedUpdatedAt ?? parsed.expected_updated_at ?? null,
+                expectedVersion: parsed.expectedVersion ?? parsed.expected_version ?? null
             });
             if (!result.success) {
-                return { error: result.error };
+                return { error: result.error, conflict: result.conflict };
             }
             return result;
         } catch (err: any) {
@@ -1590,7 +1642,9 @@ export function registerMakeHandlers(): void {
                 photoUrl: finalPhotoUrl,
                 actorName: session.fullName || session.username,
                 actorRole: session.role,
-                actorUserId: session.userId
+                actorUserId: session.userId,
+                expectedUpdatedAt: parsed.expectedUpdatedAt ?? parsed.expected_updated_at ?? null,
+                expectedVersion: parsed.expectedVersion ?? parsed.expected_version ?? null
             });
 
             if (result.success && ['ready to ship', 'ready for dispatch'].includes(String(parsed.stage || '').trim().toLowerCase())) {
@@ -1644,7 +1698,9 @@ export function registerMakeHandlers(): void {
                 changes: parsed.changes,
                 itemChanges: parsed.itemChanges || parsed.items,
                 reason: parsed.reason,
-                actorSession: session
+                actorSession: session,
+                expectedUpdatedAt: parsed.expectedUpdatedAt ?? parsed.expected_updated_at ?? null,
+                expectedVersion: parsed.expectedVersion ?? parsed.expected_version ?? null
             });
             return result;
         } catch (err: any) {
@@ -1653,15 +1709,35 @@ export function registerMakeHandlers(): void {
         }
     });
 
+    // ── 5B. Safe Order Cancellation (Auditable, Non-Destructive) ─────────────
+    ipcMain.handle('make-cancel-order', async (_e, rawPayload: any) => {
+        try {
+            const session = requireSession();
+            const parsed = CancelMakeOrderSchema.parse(rawPayload);
+            return await MakeOrderService.cancelOrder({
+                orderId: Number(parsed.orderId),
+                reason: parsed.reason,
+                actorSession: session,
+                expectedUpdatedAt: parsed.expectedUpdatedAt ?? parsed.expected_updated_at ?? null,
+                expectedVersion: parsed.expectedVersion ?? parsed.expected_version ?? null
+            });
+        } catch (err: any) {
+            console.error('[MAKE IPC] make-cancel-order error:', err);
+            return { success: false, error: err.message || 'Failed to cancel order' };
+        }
+    });
+
     // ── 6. Order Versions & Diff ──────────────────────────────────────────────
     ipcMain.handle('make-get-order-versions', async (_e, orderId: number) => {
-        requireSession();
+        const session = requireSession();
+        await assertOrderAccess(orderId, session);
         return MakeVersionService.getOrderVersions(orderId);
     });
 
     ipcMain.handle('make-get-version-diff', async (_e, rawPayload: any, maybeFrom?: number, maybeTo?: number) => {
-        requireSession();
+        const session = requireSession();
         const orderId = typeof rawPayload === 'object' && rawPayload !== null ? rawPayload.orderId : rawPayload;
+        await assertOrderAccess(orderId, session);
         const fromVersion = typeof rawPayload === 'object' && rawPayload !== null ? rawPayload.fromVersion : maybeFrom;
         const toVersion = typeof rawPayload === 'object' && rawPayload !== null ? rawPayload.toVersion : maybeTo;
         return MakeVersionService.getVersionDiff(orderId, fromVersion, toVersion);
@@ -1757,7 +1833,10 @@ export function registerMakeHandlers(): void {
     // ── 8. Native Secure File Picker & Upload for Stage Photos ────────────────
     ipcMain.handle('make-pick-and-upload-stage-photo', async (_e, { orderId }: { orderId: number }) => {
         try {
-            requireSession();
+            const session = requireSession();
+            if (!canAdvanceProduction(session)) {
+                return { success: false, error: 'Forbidden: Insufficient privileges to upload production stage photos.' };
+            }
             const focusedWin = BrowserWindow.getFocusedWindow();
             const validation = await MakeCadService.pickAndValidateFile('photo', focusedWin);
             if ('canceled' in validation) {
@@ -1908,12 +1987,7 @@ export function registerMakeHandlers(): void {
     // ── 10. PDF Storage URLs and Deletion ─────────────────────────────────────
     ipcMain.handle('make-get-pdf-urls', async (_e, orderId: number) => {
         const session = requireSession();
-        if (!canViewMakeOrders(session)) {
-            throw new Error('Forbidden: Session lacks MAKE permissions');
-        }
-        if (!orderId || typeof orderId !== 'number' || orderId <= 0) {
-            throw new Error('Invalid order ID');
-        }
+        await assertOrderAccess(orderId, session);
         const { data: order } = await supabase.from('make_orders').select('pdf_urls').eq('id', orderId).maybeSingle();
         const paths: string[] = Array.isArray(order?.pdf_urls) ? order.pdf_urls : [];
 
@@ -2147,14 +2221,18 @@ export function registerMakeHandlers(): void {
 
     // ── 11. Parts & Dimensions CRUD ──────────────────────────────────────────
     ipcMain.handle('make-get-order-parts', async (_e, orderId: number) => {
-        requireSession();
+        const session = requireSession();
+        await assertOrderAccess(orderId, session);
         const { data, error } = await supabase.from('make_order_parts').select('*').eq('order_id', orderId).order('sort_order', { ascending: true });
         if (error) throw error;
         return decryptRows(data || []);
     });
 
     ipcMain.handle('make-upsert-part', async (_e, part: any) => {
-        requireSession();
+        const session = requireSession();
+        if (!canModifyMakeOrder(session)) {
+            return { error: 'Forbidden: Session lacks MAKE order modification permissions' };
+        }
         if (part.id) {
             const { data, error } = await supabase.from('make_order_parts')
                 .update({ part_name: part.part_name, length: part.length, width: part.width, height: part.height, notes: part.notes, sort_order: part.sort_order })
@@ -2171,13 +2249,17 @@ export function registerMakeHandlers(): void {
     });
 
     ipcMain.handle('make-delete-part', async (_e, partId: number) => {
-        requireSession();
+        const session = requireSession();
+        if (!canModifyMakeOrder(session)) {
+            return { error: 'Forbidden: Session lacks MAKE order modification permissions' };
+        }
         const { error } = await supabase.from('make_order_parts').delete().eq('id', partId);
         return error ? { error: error.message } : { success: true };
     });
 
     ipcMain.handle('make-get-alteration-log', async (_e, orderId: number) => {
-        requireSession();
+        const session = requireSession();
+        await assertOrderAccess(orderId, session);
         const { data } = await supabase.from('make_order_alteration_log')
             .select('*').eq('order_id', orderId).order('altered_at', { ascending: false });
         return decryptRows(data || []);
@@ -2831,9 +2913,7 @@ export function registerMakeHandlers(): void {
     // ── 13. Order Items with Drawings ─────────────────────────────────────────
     ipcMain.handle('make-get-order-items', async (_e, orderId: number) => {
         const session = requireSession();
-        if (!canViewMakeOrders(session)) {
-            throw new Error('Forbidden: Session lacks MAKE permissions');
-        }
+        await assertOrderAccess(orderId, session);
         const { data, error } = await supabase
             .from('make_order_items')
             .select('*')
@@ -3304,7 +3384,13 @@ export function registerMakeHandlers(): void {
     // ── 18. Native Secure Picker & In-Memory Upload for Invoice Attachments ───
     ipcMain.handle('make-pick-and-upload-invoice-attachment', async (_e, { orderId }: { orderId?: string | number } = {}) => {
         try {
-            requireSession();
+            const session = requireSession();
+            if (isAuditorSession(session) || (!canPlaceMakeOrder(session) && !canModifyMakeOrder(session))) {
+                return { success: false, error: 'Forbidden: Session lacks permission to upload order invoice attachments.' };
+            }
+            if (orderId) {
+                await assertOrderAccess(orderId, session, { requireWrite: true });
+            }
             const focusedWin = BrowserWindow.getFocusedWindow();
             const validation = await MakeCadService.pickAndValidateFile('invoice_attachment', focusedWin);
             if ('canceled' in validation) {
@@ -3354,7 +3440,10 @@ export function registerMakeHandlers(): void {
     // ── 18.5 Native Secure Picker & In-Memory Upload for Product Blueprint ─────
     ipcMain.handle('make-pick-and-upload-blueprint', async (_e, { productId }: { productId?: string | number } = {}) => {
         try {
-            requireSession();
+            const session = requireSession();
+            if (!canManageCatalog(session)) {
+                return { success: false, error: 'Forbidden: Only designers and administrators can upload product blueprints.' };
+            }
             const focusedWin = BrowserWindow.getFocusedWindow();
             const validation = await MakeCadService.pickAndValidateFile('cad', focusedWin);
             if ('canceled' in validation) {
@@ -3433,8 +3522,14 @@ export function registerMakeHandlers(): void {
 
     ipcMain.handle('make-upload-invoice-attachment-buffer', async (_e, payload: { fileName: string; fileBase64: string; attachmentType?: 'cad' | 'invoice_attachment'; orderId?: string | number; itemId?: string | number }) => {
         try {
-            requireSession();
+            const session = requireSession();
+            if (isAuditorSession(session) || (!canPlaceMakeOrder(session) && !canModifyMakeOrder(session))) {
+                return { success: false, error: 'Forbidden: Session lacks permission to upload order attachments.' };
+            }
             const { fileName, fileBase64, orderId, itemId, attachmentType } = payload;
+            if (orderId) {
+                await assertOrderAccess(orderId, session, { requireWrite: true });
+            }
             if (!fileBase64 || !fileName) {
                 return { success: false, error: 'File content and name are required.' };
             }
@@ -3685,6 +3780,7 @@ export function registerMakeHandlers(): void {
     ipcMain.handle('make-get-order-payments', async (_e, orderId: number | string) => {
         try {
             const session = requireSession();
+            await assertOrderAccess(orderId, session);
             if (!canViewSalePriceSession(session)) {
                 return { success: false, error: 'Forbidden: You cannot view order payment ledgers.' };
             }

@@ -770,6 +770,7 @@ const TrackOrders: React.FC = () => {
     try {
       const rawUserId = localStorage.getItem('user_id');
       const numericUserId = rawUserId ? parseInt(rawUserId, 10) : undefined;
+      const currentOrder = orders.find(o => o.id === orderId);
       // @ts-ignore
       const res = await window.electron.makeUpdateProductionStage({
         orderId,
@@ -779,7 +780,9 @@ const TrackOrders: React.FC = () => {
         photoBase64: stagePhotoPreview?.startsWith('data:') ? stagePhotoPreview : undefined,
         updatedBy: userName,
         userRole: userRole,
-        userId: numericUserId
+        userId: numericUserId,
+        expectedUpdatedAt: currentOrder?.updated_at || null,
+        expectedVersion: currentOrder?.current_version || null
       });
       if (res?.error) {
         alert('Failed to update stage: ' + res.error);
@@ -943,7 +946,9 @@ const TrackOrders: React.FC = () => {
         items: preparedItems,
         updatedBy: userName,
         userRole,
-        modificationReason: pricingNotes[orderId] || 'Individual product cost pricing & technical specifications submitted by designer'
+        modificationReason: pricingNotes[orderId] || 'Individual product cost pricing & technical specifications submitted by designer',
+        expectedUpdatedAt: order.updated_at || null,
+        expectedVersion: order.current_version || null
       });
 
       if (res?.error) {
@@ -962,11 +967,47 @@ const TrackOrders: React.FC = () => {
   };
 
   const handleApprove = async (orderId: number) => {
+    const targetOrder = orders.find(o => o.id === orderId);
     if (!confirm('Approve this order and move it to production?')) return;
     setApproving(true);
     try {
+      let overridePayload: any = undefined;
+      const isAdminActor = ['admin', 'superadmin', 'manager'].includes((userRole || '').toLowerCase());
+      const isLossMaking = targetOrder && targetOrder.sale_price != null && targetOrder.cost_price != null && Number(targetOrder.sale_price) < Number(targetOrder.cost_price);
+      const is2331Review = targetOrder && targetOrder.approval_status === 'pending_pricing_review';
+      if (isAdminActor && (isLossMaking || is2331Review)) {
+        const overrideReason = window.prompt(
+          is2331Review
+            ? 'Product 2331 requires an administrative pricing-review override reason:'
+            : `Sale price (৳${Number(targetOrder?.sale_price || 0).toLocaleString()}) is below cost price (৳${Number(targetOrder?.cost_price || 0).toLocaleString()}). Enter administrative override reason:`
+        );
+        if (!overrideReason || !overrideReason.trim()) {
+          alert('Approval cancelled: an explicit override reason is required.');
+          return;
+        }
+        overridePayload = {
+          overrideReason: overrideReason.trim(),
+          authorizedBy: userName
+        };
+        if (is2331Review && Number(targetOrder?.cost_price || 0) <= 0) {
+          const verifiedCostRaw = window.prompt('Enter verified per-order manufacturing cost snapshot (BDT, > 0) for Product 2331:');
+          const verifiedCostNum = Number(verifiedCostRaw);
+          if (!verifiedCostRaw || !Number.isFinite(verifiedCostNum) || verifiedCostNum <= 0) {
+            alert('Approval cancelled: a verified manufacturing cost (> 0) is required for Product 2331.');
+            return;
+          }
+          overridePayload.verifiedCost = verifiedCostNum;
+        }
+      }
+
       // @ts-ignore
-      const result = await window.electron.approveMakeOrder({ orderId, approvedBy: userName });
+      const result = await window.electron.approveMakeOrder({
+        orderId,
+        approvedBy: userName,
+        override: overridePayload,
+        expectedUpdatedAt: targetOrder?.updated_at || null,
+        expectedVersion: targetOrder?.current_version || null
+      });
       if (result?.error) {
         alert(result.error);
         return;
@@ -983,6 +1024,33 @@ const TrackOrders: React.FC = () => {
       alert('Order approval failed: ' + (e?.message || 'Unknown error'));
     }
     finally { setApproving(false); }
+  };
+
+  const handleCancelOrder = async (order: Order) => {
+    const reason = window.prompt(`Enter cancellation reason for Order #${order.order_number || order.id} (existing payments and linked bills will be preserved):`);
+    if (!reason || reason.trim().length < 3) {
+      if (reason !== null) alert('A cancellation reason of at least 3 characters is required.');
+      return;
+    }
+    try {
+      // @ts-ignore
+      const res = await window.electron?.makeCancelOrder?.({
+        orderId: order.id,
+        reason: reason.trim(),
+        expectedUpdatedAt: order.updated_at || null,
+        expectedVersion: order.current_version || null
+      });
+      if (!res?.success) {
+        alert(res?.error || 'Could not cancel order.');
+        return;
+      }
+      alert(res.warning || `Order #${order.order_number || order.id} has been safely cancelled.`);
+      await fetchOrders();
+      if (expandedId === order.id) await loadExpanded(order.id);
+    } catch (e: any) {
+      console.error(e);
+      alert('Error cancelling order: ' + (e?.message || 'Unknown error'));
+    }
   };
 
   const handleDelete = async (id: number | string) => {
@@ -1416,6 +1484,13 @@ const TrackOrders: React.FC = () => {
                       {canAlter(order) && (
                         <button onClick={() => setAlterOrder(order)} style={smallBtn('#f97316')}>
                           <Edit2 size={14} /> Alter
+                        </button>
+                      )}
+
+                      {!['cancelled', 'canceled', 'delivered', 'completed'].includes(String(order.status || '').trim().toLowerCase()) &&
+                        !['factory_manager', 'factory manager', 'factory', 'auditor', 'make_auditor'].includes((userRole || '').toLowerCase()) && (
+                        <button onClick={() => handleCancelOrder(order)} style={smallBtn('#b91c1c')} title="Cancel Order (Preserves Audit & Financial Records)">
+                          <X size={14} /> Cancel
                         </button>
                       )}
 

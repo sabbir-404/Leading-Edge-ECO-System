@@ -130,6 +130,16 @@ export class MakeProductionService {
     ): StageTransitionResult {
         const curIdx = this.getStageIndex(currentStatus);
         const targetIdx = this.getStageIndex(targetStage);
+        const normCurrent = String(currentStatus || '').trim().toLowerCase();
+
+        if (normCurrent === 'cancelled' || normCurrent === 'canceled') {
+            return {
+                allowed: false,
+                error: 'Cannot advance production stage: Order has been cancelled.',
+                currentStageIndex: curIdx,
+                targetStageIndex: targetIdx
+            };
+        }
 
         if (options?.productionHold && options.adminApprovalStatus !== 'approved') {
             return {
@@ -199,7 +209,9 @@ export class MakeProductionService {
         actorName: string;
         actorRole: string;
         actorUserId?: number | null;
-    }): Promise<{ success: boolean; stage: string; photo_url: string | null; error?: string }> {
+        expectedUpdatedAt?: string | null;
+        expectedVersion?: number | null;
+    }): Promise<{ success: boolean; stage: string; photo_url: string | null; conflict?: boolean; current_updated_at?: string | null; current_version?: number | null; error?: string }> {
         return this.advanceOrderStage(params);
     }
 
@@ -211,8 +223,10 @@ export class MakeProductionService {
         actorName: string;
         actorRole: string;
         actorUserId?: number | null;
-    }): Promise<{ success: boolean; stage: string; photo_url: string | null; error?: string }> {
-        const { orderId, targetStage, note, photoUrl, actorName, actorRole, actorUserId } = params;
+        expectedUpdatedAt?: string | null;
+        expectedVersion?: number | null;
+    }): Promise<{ success: boolean; stage: string; photo_url: string | null; conflict?: boolean; current_updated_at?: string | null; current_version?: number | null; error?: string }> {
+        const { orderId, targetStage, note, photoUrl, actorName, actorRole, actorUserId, expectedUpdatedAt, expectedVersion } = params;
 
         // 1. Fetch current order from primary Supabase source of truth
         let order: any = null;
@@ -293,6 +307,40 @@ export class MakeProductionService {
             };
         }
 
+        // 1.5 Terminal state & optimistic concurrency checks
+        const orderStatusNorm = String(order.status || '').trim().toLowerCase();
+        const orderApprovalNorm = String(order.approval_status || '').trim().toLowerCase();
+        if (orderStatusNorm === 'cancelled' || orderStatusNorm === 'canceled' || orderApprovalNorm === 'cancelled') {
+            return {
+                success: false,
+                stage: targetStage,
+                photo_url: null,
+                error: 'Cannot advance production stage: Order has been cancelled.'
+            };
+        }
+        if (expectedVersion !== undefined && expectedVersion !== null && Number(order.current_version || 1) !== Number(expectedVersion)) {
+            return {
+                success: false,
+                stage: targetStage,
+                photo_url: null,
+                conflict: true,
+                current_updated_at: order.updated_at || null,
+                current_version: Number(order.current_version || 1),
+                error: `Conflict: Order is now at version v${order.current_version || 1} (expected v${expectedVersion}). Refresh and retry.`
+            };
+        }
+        if (expectedUpdatedAt && order.updated_at && String(order.updated_at) !== String(expectedUpdatedAt)) {
+            return {
+                success: false,
+                stage: targetStage,
+                photo_url: null,
+                conflict: true,
+                current_updated_at: order.updated_at,
+                current_version: Number(order.current_version || 1),
+                error: 'Conflict: Order was modified by another user. Refresh and retry.'
+            };
+        }
+
         // 2. Enforce Production Hold: If order is on hold and admin has not approved, reject transition
         if (order.production_hold && order.admin_approval_status !== 'approved') {
             const dueMsg = order.amount_due ? ` (Outstanding balance: ৳${Number(order.amount_due).toLocaleString()})` : '';
@@ -361,6 +409,7 @@ export class MakeProductionService {
         }
 
         // 4. Record stage update in make_order_updates
+        const updateTimestamp = new Date().toISOString();
         const updateRow: any = {
             order_id: orderId,
             status: targetStage,
@@ -370,7 +419,15 @@ export class MakeProductionService {
             photo_urls: finalPhotoUrl ? [finalPhotoUrl] : [],
             updated_by: formattedActor
         };
-        const { error: insErr } = await supabase.from('make_order_updates').insert(updateRow);
+        const { data: insertedUpdate, error: insErr } = await (async () => {
+            const q: any = supabase.from('make_order_updates').insert(updateRow);
+            if (q && typeof q.select === 'function') {
+                const s = q.select('id');
+                if (s && typeof s.maybeSingle === 'function') return await s.maybeSingle();
+                return await s;
+            }
+            return await q;
+        })();
         if (insErr) {
             console.error('[MakeProductionService] Failed to insert update:', insErr);
             // Fail closed: propagate actual persistence failure; DO NOT update order or imply success
@@ -381,12 +438,13 @@ export class MakeProductionService {
                 error: `Failed to insert production update: ${insErr.message}`
             };
         }
+        const insertedUpdateId = Array.isArray(insertedUpdate) ? insertedUpdate[0]?.id : insertedUpdate?.id;
 
         // 5. Update make_orders table
         const baseOrderUpdates: any = {
             status: targetStage,
             current_stage: targetStage,
-            updated_at: new Date().toISOString()
+            updated_at: updateTimestamp
         };
         if (actorUserId) {
             baseOrderUpdates.factory_manager_id = actorUserId;
@@ -398,10 +456,22 @@ export class MakeProductionService {
             orderUpdates.current_stage_photo = finalPhotoUrl;
         }
 
-        let { error: updErr } = await supabase
-            .from('make_orders')
-            .update(orderUpdates)
-            .eq('id', orderId);
+        const executeOrderUpdate = async (payloadToWrite: any) => {
+            let query: any = supabase
+                .from('make_orders')
+                .update(payloadToWrite)
+                .eq('id', orderId);
+            if (expectedUpdatedAt && typeof query.eq === 'function') {
+                query = query.eq('updated_at', expectedUpdatedAt);
+                if (typeof query.select === 'function') {
+                    return await query.select('id');
+                }
+            }
+            return await query;
+        };
+
+        let updateRes: any = await executeOrderUpdate(orderUpdates);
+        let updErr = updateRes?.error;
 
         // Safe fallback: If make_orders update failed because 'current_stage_photo' column is absent in schema cache
         if (updErr && orderUpdates.current_stage_photo && MakeProductionService.isMissingColumnError(updErr, 'current_stage_photo')) {
@@ -409,16 +479,33 @@ export class MakeProductionService {
             MakeProductionService.supportsCurrentStagePhoto = false;
             delete orderUpdates.current_stage_photo;
 
-            const retryResult = await supabase
-                .from('make_orders')
-                .update(orderUpdates)
-                .eq('id', orderId);
-            updErr = retryResult.error;
+            updateRes = await executeOrderUpdate(orderUpdates);
+            updErr = updateRes?.error;
         } else if (!updErr && orderUpdates.current_stage_photo) {
             MakeProductionService.supportsCurrentStagePhoto = true;
         }
 
+        if (!updErr && expectedUpdatedAt && Array.isArray(updateRes?.data) && updateRes.data.length === 0) {
+            if (insertedUpdateId) {
+                try {
+                    await supabase.from('make_order_updates').delete().eq('id', insertedUpdateId);
+                } catch {}
+            }
+            return {
+                success: false,
+                stage: targetStage,
+                photo_url: finalPhotoUrl,
+                conflict: true,
+                error: 'Conflict: Order was modified concurrently while advancing production stage. Refresh and retry.'
+            };
+        }
+
         if (updErr) {
+            if (insertedUpdateId) {
+                try {
+                    await supabase.from('make_order_updates').delete().eq('id', insertedUpdateId);
+                } catch {}
+            }
             return {
                 success: false,
                 stage: targetStage,
