@@ -747,7 +747,31 @@ export class DurableOutboxService {
                 const d = encData as Record<string, any>;
                 const pId = Number(d.product_id);
                 const qty = Number(d.quantity || 0);
-                if (!pId || !qty) return { success: true, affectedRows: 0 };
+                if (!Number.isFinite(pId) || pId <= 0 || !Number.isFinite(qty) || qty <= 0) {
+                    return { success: true, affectedRows: 0 };
+                }
+
+                // Primary atomic, row-locked, idempotent path (Migrations 093 / 009)
+                const rpcOperationId = (typeof opId === 'string' && opId.trim())
+                    || (typeof d.operation_id === 'string' && d.operation_id.trim())
+                    || (d.invoice_number ? `stock_dec_${d.invoice_number}_${pId}` : '');
+                if (rpcOperationId && typeof (client as any).rpc === 'function') {
+                    const { data: rpcData, error: rpcErr } = await (client as any).rpc('apply_inventory_decrement', {
+                        p_operation_id: rpcOperationId,
+                        p_product_id: pId,
+                        p_quantity: Math.round(qty),
+                    });
+                    if (!rpcErr) {
+                        const applied = rpcData && typeof rpcData === 'object' && (rpcData as any).applied === false ? 0 : 1;
+                        return { success: true, resolvedId: `dec_${pId}_${qty}`, affectedRows: applied };
+                    }
+                    const rpcCode = String(rpcErr?.code || '');
+                    const rpcMsg = String(rpcErr?.message || '');
+                    const isMissingRpc = rpcCode === 'PGRST202' || rpcCode === '42883' || /Could not find the function.*apply_inventory_decrement/i.test(rpcMsg);
+                    if (!isMissingRpc) {
+                        return { success: false, error: rpcErr };
+                    }
+                }
 
                 const { data: prod, error: pErr } = await client.from('products').select('quantity').eq('id', pId).maybeSingle();
                 if (pErr) return { success: false, error: pErr };

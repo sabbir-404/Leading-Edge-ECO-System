@@ -867,21 +867,29 @@ export function registerHandlers() {
         const { data: maxRow } = await supabase.from('vouchers').select('voucher_number').eq('voucher_type', voucherType).order('id', { ascending: false }).limit(1).maybeSingle();
         const voucherNumber = String((parseInt(maxRow?.voucher_number || '0') || 0) + 1);
         const rowsList = Array.isArray(rows) ? rows : [];
+        const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
         if (rowsList.length > 0) {
             for (const r of rowsList) {
+                if (r?.type !== 'Dr' && r?.type !== 'Cr') {
+                    throw new Error('Each voucher row must specify type "Dr" or "Cr".');
+                }
                 const debitVal = Number(r?.debit || 0);
                 const creditVal = Number(r?.credit || 0);
                 if (!Number.isFinite(debitVal) || !Number.isFinite(creditVal) || debitVal < 0 || creditVal < 0) {
                     throw new Error('Voucher entry amounts must be finite non-negative numbers.');
                 }
+                if (debitVal > 0 && creditVal > 0) {
+                    throw new Error('A single voucher entry row cannot carry both debit and credit amounts.');
+                }
             }
-            const totalDebit = rowsList.reduce((s: number, r: any) => s + (r.type === 'Dr' ? (Number(r.debit) || 0) : 0), 0);
-            const totalCredit = rowsList.reduce((s: number, r: any) => s + (r.type === 'Cr' ? (Number(r.credit) || 0) : 0), 0);
+            const totalDebit = round2(rowsList.reduce((s: number, r: any) => s + (r.type === 'Dr' ? (Number(r.debit) || 0) : 0), 0));
+            const totalCredit = round2(rowsList.reduce((s: number, r: any) => s + (r.type === 'Cr' ? (Number(r.credit) || 0) : 0), 0));
             if (Math.abs(totalDebit - totalCredit) > 0.01) {
                 throw new Error(`Voucher entries are unbalanced (Debit: ${totalDebit.toFixed(2)}, Credit: ${totalCredit.toFixed(2)}).`);
             }
         }
-        const totalAmount = rowsList.reduce((s: number, r: any) => s + (Number(r.debit) || 0), 0) || Number(voucher?.total_amount) || 0;
+        const computedDebitTotal = round2(rowsList.reduce((s: number, r: any) => s + (r.type === 'Dr' ? (Number(r.debit) || 0) : 0), 0));
+        const totalAmount = rowsList.length > 0 ? computedDebitTotal : round2(Number(voucher?.total_amount) || 0);
         if (!Number.isFinite(totalAmount) || totalAmount < 0) {
             throw new Error('Voucher total_amount must be a finite non-negative number.');
         }
@@ -891,7 +899,10 @@ export function registerHandlers() {
             for (const row of rowsList) {
                 const { data: lRow, error: lErr } = await supabase.from('ledgers').select('id').eq('name', row.particulars).maybeSingle();
                 if (lErr) throw lErr;
-                const amount = row.type === 'Dr' ? Number(row.debit) : Number(row.credit);
+                if (row.particulars && !lRow?.id) {
+                    throw new Error(`Ledger "${row.particulars}" was not found. Voucher posting aborted to preserve ledger integrity.`);
+                }
+                const amount = round2(row.type === 'Dr' ? Number(row.debit) : Number(row.credit));
                 const { error: entryErr } = await supabase.from('voucher_entries').insert({ voucher_id: vData.id, ledger_id: lRow?.id || null, amount, type: row.type });
                 if (entryErr) throw entryErr;
             }
@@ -2355,11 +2366,41 @@ export function registerHandlers() {
     });
 
 
+    // Bounded idempotency registry for create-bill to prevent double-click / retry duplicates
+    const recentBillSubmissions = new Map<string, { invoice_number: string; createdAt: number }>();
+
     ipcMain.handle('create-bill', async (_e, billData) => {
         const session = requireSession();
         const actor = session.fullName || session.username || 'Admin';
         const { customer_id, items, shipping } = billData || {};
         const validatedBillFields = await buildSchemaSafeBillFields(supabase, billData || {});
+
+        // Validate item quantities up-front so invalid rows never enqueue partial graphs or bad stock decrements
+        if (Array.isArray(items)) {
+            for (const item of items) {
+                const qty = Number(item?.quantity);
+                if (!Number.isFinite(qty) || qty <= 0) {
+                    throw new Error(`Invalid item quantity for "${item?.product_name || item?.product_id || 'item'}": quantity must be a positive number.`);
+                }
+            }
+        }
+
+        const rawIdempotencyKey = typeof billData?.client_request_id === 'string' && billData.client_request_id.trim()
+            ? billData.client_request_id.trim()
+            : (typeof billData?.idempotency_key === 'string' && billData.idempotency_key.trim()
+                ? billData.idempotency_key.trim()
+                : '');
+        const scopedIdempotencyKey = rawIdempotencyKey ? `${session.userId}:${rawIdempotencyKey}` : '';
+        if (scopedIdempotencyKey) {
+            const nowMs = Date.now();
+            for (const [k, entry] of recentBillSubmissions.entries()) {
+                if (nowMs - entry.createdAt > 15 * 60 * 1000) recentBillSubmissions.delete(k);
+            }
+            const existing = recentBillSubmissions.get(scopedIdempotencyKey);
+            if (existing) {
+                return { success: true, invoice_number: existing.invoice_number, queued: true, deduplicated: true };
+            }
+        }
 
         const now = new Date();
         const dateStr = now.getFullYear().toString() +
@@ -2556,6 +2597,14 @@ export function registerHandlers() {
         // Atomically commit full bill graph into durable SQLite outbox
         enqueueGraph(billGraphOps);
 
+        if (scopedIdempotencyKey) {
+            if (recentBillSubmissions.size >= 500) {
+                const oldestKey = recentBillSubmissions.keys().next().value;
+                if (oldestKey) recentBillSubmissions.delete(oldestKey);
+            }
+            recentBillSubmissions.set(scopedIdempotencyKey, { invoice_number: invoiceNumber, createdAt: Date.now() });
+        }
+
         await writeAuditLog({
             module: 'Billing',
             action: 'CREATE',
@@ -2629,25 +2678,29 @@ export function registerHandlers() {
             changed_by: actor
         });
 
-        // 3. Restore stock
+        // 3. Delete items and bill BEFORE restoring stock so a failed deletion cannot inflate inventory
+        const { error: itemsDeleteError } = await supabase.from('bill_items').delete().eq('bill_id', billId);
+        if (itemsDeleteError) throw itemsDeleteError;
+        const { error } = await supabase.from('bills').delete().eq('id', billId);
+        if (error) throw error;
+
+        // 4. Restore stock after authoritative bill deletion succeeds
         if (items && items.length > 0) {
             for (const i of items) {
-                if (i.product_id && i.quantity) {
+                const pId = Number(i.product_id);
+                const qty = Number(i.quantity || 0);
+                if (Number.isFinite(pId) && pId > 0 && Number.isFinite(qty) && qty > 0) {
                     try {
-                        await supabase.rpc('increment_product_qty', { p_id: i.product_id, qty: i.quantity });
+                        const { error: restoreErr } = await supabase.rpc('increment_product_qty', { p_id: pId, qty });
+                        if (restoreErr) {
+                            console.error('Failed to restore stock for product', pId, restoreErr);
+                        }
                     } catch (err) {
-                        console.error('Failed to restore stock for product', i.product_id, err);
+                        console.error('Failed to restore stock for product', pId, err);
                     }
                 }
             }
         }
-
-        // 4. Delete items and bill (checking errors explicitly so partial failures surface cleanly)
-        const { error: itemsDeleteError } = await supabase.from('bill_items').delete().eq('bill_id', billId);
-        if (itemsDeleteError) throw itemsDeleteError;
-        const { error } = await supabase.from('bills').delete().eq('id', billId);
-        
-        if (error) throw error;
         await writeAuditLog({
             module: 'Billing',
             action: 'DELETE',
@@ -2690,13 +2743,15 @@ export function registerHandlers() {
         if (Math.abs(oldBill.subtotal - subtotal) > 0.01) auditRows.push({ bill_id, field_changed: 'subtotal', old_value: String(oldBill.subtotal), new_value: String(subtotal), changed_by: actor });
         if (Math.abs(oldBill.grand_total - grand_total) > 0.01) auditRows.push({ bill_id, field_changed: 'grand_total', old_value: String(oldBill.grand_total), new_value: String(grand_total), changed_by: actor });
         
-        // Restore old stock properly
-        for (const oi of (oldItems || [])) {
-            if (oi.product_id && oi.quantity) {
-                try { await supabase.rpc('increment_product_qty', { p_id: oi.product_id, qty: oi.quantity }); } catch { }
+        if (Array.isArray(items)) {
+            for (const item of items) {
+                const qty = Number(item?.quantity);
+                if (!Number.isFinite(qty) || qty <= 0) {
+                    throw new Error(`Invalid item quantity for "${item?.product_name || item?.product_id || 'item'}": quantity must be a positive number.`);
+                }
             }
         }
-        
+
         // BUG-09: Do NOT encrypt update payload — original create-bill stores bills plaintext.
         // Encrypting here would store ciphertext in columns that are read back as plain numbers.
         const updates = { 
@@ -2706,8 +2761,9 @@ export function registerHandlers() {
         const { error: updBillError } = await supabase.from('bills').update(updates).eq('id', bill_id);
         if (updBillError) throw toError(updBillError, 'Failed to update bill.');
         
-        // Replace items — also stored plaintext like original create-bill inserts
-        await supabase.from('bill_items').delete().eq('bill_id', bill_id);
+        // Replace items — check errors strictly before touching stock so failed updates never corrupt inventory
+        const { error: delItemsError } = await supabase.from('bill_items').delete().eq('bill_id', bill_id);
+        if (delItemsError) throw toError(delItemsError, 'Failed to clear existing bill items.');
         if (items && items.length) {
             const newItems = items.map((i: any) => ({ 
                 bill_id, 
@@ -2723,25 +2779,63 @@ export function registerHandlers() {
                 notes: i.notes || null,
                 customization: i.customization || {}
             }));
-            await supabase.from('bill_items').insert(newItems);
-            
-            // Adjust stock per item
-            for (const i of items) {
-                if (i.product_id && i.quantity) {
-                    try {
-                        const pId = Number(i.product_id);
-                        const qty = Number(i.quantity || 0);
-                        const { data: prod } = await supabase.from('products').select('quantity').eq('id', pId).maybeSingle();
-                        if (prod) {
-                            const currentQty = Number(prod.quantity || 0);
-                            const newQty = Math.max(0, currentQty - qty);
-                            await supabase.from('products').update({ quantity: newQty }).eq('id', pId);
+            const { error: insItemsError } = await supabase.from('bill_items').insert(newItems);
+            if (insItemsError) throw toError(insItemsError, 'Failed to save updated bill items.');
+        }
+
+        // Apply net inventory delta per product_id (newQty - oldQty) only after bill + items commit cleanly.
+        const oldQtyByProduct = new Map<number, number>();
+        for (const oi of (oldItems || [])) {
+            const pId = Number(oi.product_id);
+            const qty = Number(oi.quantity || 0);
+            if (Number.isFinite(pId) && pId > 0 && Number.isFinite(qty) && qty > 0) {
+                oldQtyByProduct.set(pId, (oldQtyByProduct.get(pId) || 0) + qty);
+            }
+        }
+        const newQtyByProduct = new Map<number, number>();
+        for (const ni of (items || [])) {
+            const pId = Number(ni.product_id);
+            const qty = Number(ni.quantity || 0);
+            if (Number.isFinite(pId) && pId > 0 && Number.isFinite(qty) && qty > 0) {
+                newQtyByProduct.set(pId, (newQtyByProduct.get(pId) || 0) + qty);
+            }
+        }
+        const affectedProducts = new Set<number>([...oldQtyByProduct.keys(), ...newQtyByProduct.keys()]);
+        const alterationBatchId = `bill_alter_${bill_id}_${Date.now()}`;
+        for (const pId of affectedProducts) {
+            const delta = (newQtyByProduct.get(pId) || 0) - (oldQtyByProduct.get(pId) || 0);
+            if (delta === 0) continue;
+            try {
+                if (delta > 0) {
+                    const { error: decErr } = await supabase.rpc('apply_inventory_decrement', {
+                        p_operation_id: `${alterationBatchId}_p${pId}`,
+                        p_product_id: pId,
+                        p_quantity: Math.round(delta),
+                    });
+                    if (decErr) {
+                        const isMissingRpc = decErr.code === 'PGRST202' || decErr.code === '42883' || /Could not find the function.*apply_inventory_decrement/i.test(String(decErr.message || ''));
+                        if (isMissingRpc) {
+                            const { data: prod } = await supabase.from('products').select('quantity').eq('id', pId).maybeSingle();
+                            if (prod) {
+                                const currentQty = Number(prod.quantity || 0);
+                                await supabase.from('products').update({ quantity: Math.max(0, currentQty - delta) }).eq('id', pId);
+                            }
+                        } else {
+                            console.error('[update-bill stock decrement failed]:', decErr);
                         }
-                        await checkLowStockForProduct(pId);
-                    } catch (e) {
-                        console.error('[update-bill stock update failed]:', e);
+                    }
+                    await checkLowStockForProduct(pId);
+                } else {
+                    const { error: incErr } = await supabase.rpc('increment_product_qty', {
+                        p_id: pId,
+                        qty: Math.abs(delta),
+                    });
+                    if (incErr) {
+                        console.error('[update-bill stock restore failed]:', incErr);
                     }
                 }
+            } catch (e) {
+                console.error('[update-bill stock update failed]:', e);
             }
         }
         
@@ -3601,9 +3695,46 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             return { success: false, error: 'Unauthorized: Administrator access required.' };
         }
-        const { data, error } = await supabase.from('users').select('id,username,full_name,role,is_online,device_type,last_active_at').eq('is_online', true);
-        if (error) return { success: false, error: error.message };
-        return { success: true, data };
+        // Migration 007 grants column-level SELECT on public.users excluding operational presence columns.
+        // Derive active sessions from device_sessions (permitted to nas_authenticated) joined with safe users columns.
+        const cutoffIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+        const [devicesRes, usersRes] = await Promise.all([
+            supabase.from('device_sessions')
+                .select('device_id,username,platform,last_seen')
+                .gte('last_seen', cutoffIso)
+                .order('last_seen', { ascending: false }),
+            supabase.from('users')
+                .select('id,username,full_name,role,email,phone,is_active'),
+        ]);
+        if (devicesRes.error) return { success: false, error: devicesRes.error.message };
+        if (usersRes.error) return { success: false, error: usersRes.error.message };
+
+        const userByUsername = new Map<string, any>();
+        for (const u of (usersRes.data || [])) {
+            if (u?.username) userByUsername.set(String(u.username).toLowerCase(), u);
+        }
+        const seenUserIds = new Set<number>();
+        const activeSessions: any[] = [];
+        for (const d of (devicesRes.data || [])) {
+            const uname = String(d?.username || '').toLowerCase();
+            if (!uname) continue;
+            const userRow = userByUsername.get(uname);
+            if (!userRow || seenUserIds.has(userRow.id)) continue;
+            seenUserIds.add(userRow.id);
+            const platform = String(d?.platform || '');
+            activeSessions.push({
+                id: userRow.id,
+                username: userRow.username,
+                full_name: userRow.full_name,
+                role: userRow.role,
+                email: userRow.email,
+                phone: userRow.phone,
+                is_active: userRow.is_active,
+                device_type: /android|ios|iphone/i.test(platform) ? 'Phone' : 'PC',
+                last_active_at: d.last_seen,
+            });
+        }
+        return { success: true, data: activeSessions };
     });
 
     ipcMain.handle('verify-admin-password', async (_e, { password }) => {

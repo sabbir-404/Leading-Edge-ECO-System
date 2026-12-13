@@ -28,13 +28,28 @@ export class AutomaticPostingEngine {
      * Validate that total debits equal total credits (Double-Entry Balanced Rule)
      */
     static validateBalance(items: PostingItem[]): { isBalanced: boolean; totalDebit: number; totalCredit: number } {
-        const totalDebit = items.reduce((sum, item) => sum + (Number(item.debit) || 0), 0);
-        const totalCredit = items.reduce((sum, item) => sum + (Number(item.credit) || 0), 0);
-        const isBalanced = Math.abs(totalDebit - totalCredit) < 0.01;
+        if (!Array.isArray(items) || items.length === 0) {
+            return { isBalanced: false, totalDebit: 0, totalCredit: 0 };
+        }
+        const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
+        let totalDebit = 0;
+        let totalCredit = 0;
+        for (const item of items) {
+            const debit = Number(item?.debit ?? 0);
+            const credit = Number(item?.credit ?? 0);
+            if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0) {
+                return { isBalanced: false, totalDebit: 0, totalCredit: 0 };
+            }
+            totalDebit += debit;
+            totalCredit += credit;
+        }
+        const roundedDebit = round2(totalDebit);
+        const roundedCredit = round2(totalCredit);
+        const isBalanced = roundedDebit > 0 && Math.abs(roundedDebit - roundedCredit) < 0.01;
         return {
             isBalanced,
-            totalDebit: Math.round(totalDebit * 100) / 100,
-            totalCredit: Math.round(totalCredit * 100) / 100,
+            totalDebit: roundedDebit,
+            totalCredit: roundedCredit,
         };
     }
 
