@@ -3582,7 +3582,9 @@ export function registerHandlers() {
             const opToken = SessionManager.getOperatorSessionToken();
             const nas = getScopedAdminNasClient();
             if (opToken && nas) {
-                await nas.rpc('erp_revoke_operator_session', { p_session_token: opToken }).catch(() => {});
+                try {
+                    await nas.rpc('erp_revoke_operator_session', { p_session_token: opToken });
+                } catch {}
             }
             SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
             clearSession();

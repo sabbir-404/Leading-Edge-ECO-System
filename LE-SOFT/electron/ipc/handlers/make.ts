@@ -51,11 +51,11 @@ import {
     RecordOrderPaymentSchema
 } from '../schemas/make.schema';
 
-function executeMakeRead<T>(
+function executeMakeRead<T = any>(
     queryFn: (client: any) => Promise<{ data: T | null; error: any }>,
     queryDescription: string,
 ) {
-    return failoverEngine.executeRead(queryFn as any, queryDescription, {
+    return failoverEngine.executeRead<T>(queryFn as any, queryDescription, {
         useServiceRoleForCloudFallback: true,
     });
 }
@@ -1612,9 +1612,10 @@ export function registerMakeHandlers(): void {
                             status: 'ready_to_ship',
                             delivery_note: 'Transferred from MAKE production; logistics to arrange dispatch.'
                         }).select('id').single(), { table: 'bill_shipping', operation: 'insert' }, 'create-make-shipment-handoff');
-                        if (handoff.error) console.warn('[MAKE Shipping] Could not create shipping handoff:', handoff.error.message);
+                        const handoffRow = handoff.data as { id?: number } | null;
+                        if (handoff.error || !handoffRow?.id) console.warn('[MAKE Shipping] Could not create shipping handoff:', handoff.error?.message || 'No shipment record returned');
                         else await failoverEngine.executeWrite(async client => await client.from('shipping_status_log').insert({
-                            shipment_id: handoff.data.id,
+                            shipment_id: handoffRow.id,
                             bill_id: order.bill_id || null,
                             make_order_id: order.id,
                             status: 'ready_to_ship',

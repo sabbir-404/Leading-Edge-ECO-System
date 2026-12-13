@@ -64,9 +64,10 @@ export function mergeLinkedProductAttributes<T extends Record<string, any>>(
 
     for (const product of products) {
         const productId = Number(product.id);
+        const mutableProduct = product as Record<AttributeRelation, any[]>;
         for (const relation of ['specifications', 'sizes', 'colors'] as const) {
-            const current = Array.isArray(product[relation]) ? product[relation] : [];
-            product[relation] = appendUnique(current, linkedByProduct[relation].get(productId) || [], VALUE_COLUMN[relation]);
+            const current = Array.isArray(mutableProduct[relation]) ? mutableProduct[relation] : [];
+            mutableProduct[relation] = appendUnique(current, linkedByProduct[relation].get(productId) || [], VALUE_COLUMN[relation]);
         }
     }
     return products;

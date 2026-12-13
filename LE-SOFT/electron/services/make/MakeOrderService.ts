@@ -1163,7 +1163,7 @@ export class MakeOrderService {
     /**
      * Recomputes authoritative order payment totals when pricing or item quantities change.
      */
-    private static computeUpdatedPaymentFields(current: any, finalSalePrice: number | null) {
+    public static computeUpdatedPaymentFields(current: any, finalSalePrice: number | null) {
         const discountType = current?.discount_type;
         const discountValue = Number(current?.discount_value || 0);
         const existingDiscountAmount = Math.max(0, Number(current?.discount_amount || 0));

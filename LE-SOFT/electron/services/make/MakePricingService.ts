@@ -73,6 +73,9 @@ export interface PricingOverride {
     overrideReason: string;
     authorizedBy: string;
     timestamp: string;
+    verifiedCost?: number;
+    authorizedCostSnapshot?: number;
+    costSnapshot?: number;
 }
 
 /** Utility for floating-point safe monetary rounding to 2 decimal places */

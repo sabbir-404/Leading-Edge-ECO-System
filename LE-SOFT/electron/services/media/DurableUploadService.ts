@@ -236,10 +236,10 @@ export class DurableUploadService {
         // digest work off Electron's main event loop so database waits/uploads do
         // not freeze typing, navigation, or progress indicators.
         await fs.promises.writeFile(targetPath, buffer);
-        const hashDigest = await crypto.webcrypto.subtle.digest(
-            'SHA-256',
-            new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-        );
+        const digestInput: Uint8Array<ArrayBuffer> = buffer.buffer instanceof ArrayBuffer
+            ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+            : Uint8Array.from(buffer);
+        const hashDigest = await crypto.webcrypto.subtle.digest('SHA-256', digestInput);
         const hash = Buffer.from(hashDigest).toString('hex').toUpperCase();
         const sizeBytes = buffer.length;
         const now = Date.now();

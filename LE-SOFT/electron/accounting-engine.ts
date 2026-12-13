@@ -98,7 +98,7 @@ export class AutomaticPostingEngine {
             });
         }
 
-        if (effectiveTaxCredit > 0) {
+        if (effectiveTaxCredit > 0 && taxAccountId !== undefined) {
             items.push({
                 accountId: taxAccountId,
                 accountName: 'Sales Tax Payable',

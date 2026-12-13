@@ -294,8 +294,8 @@ async function processEntry(entry: QueueEntry): Promise<void> {
                     primaryError = error;
                 }
             } catch (ex: any) {
-                console.error(`[WriteQueue] Exception during write to ${name}:`, ex.message);
-                if (client === active) {
+                console.error(`[WriteQueue] Exception during write to ${name}:`, ex?.message || ex);
+                if (client === nas) {
                     primaryFailed = true;
                     primaryError = ex;
                 }
@@ -384,3 +384,6 @@ export function getQueueStats() {
         oldest: queue[0]?.enqueuedAt ?? null,
     };
 }
+
+/** Internal test hook to exercise primary write exception/retry behavior directly. */
+export const _processEntryForTesting = processEntry;

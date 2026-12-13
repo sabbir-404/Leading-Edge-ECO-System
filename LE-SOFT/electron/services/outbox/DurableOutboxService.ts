@@ -898,11 +898,13 @@ export class DurableOutboxService {
                             } else if (row.bill_id && row.bill_item_id) {
                                 const sel = query.select('id');
                                 const eq1 = sel && typeof sel.eq === 'function' ? sel.eq('bill_id', row.bill_id) : null;
-                                const eq2 = eq1 && typeof eq1.eq === 'function' ? eq1.eq('bill_item_id', row.bill_item_id) : null;
+                                const eq2: (PromiseLike<{ data?: any; error?: any }> & {
+                                    maybeSingle?: () => PromiseLike<{ data?: any; error?: any }>;
+                                }) | null = eq1 && typeof eq1.eq === 'function' ? eq1.eq('bill_item_id', row.bill_item_id) : null;
                                 if (eq2 && typeof eq2.maybeSingle === 'function') {
                                     const { data: existing, error: qErr } = await eq2.maybeSingle();
                                     if (!qErr && existing?.id) return String(existing.id);
-                                } else if (eq2) {
+                                } else if (eq2 && typeof eq2.then === 'function') {
                                     const res = await eq2;
                                     const rows = Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []);
                                     if (!res?.error && rows.length > 0 && rows[0]?.id) return String(rows[0].id);
