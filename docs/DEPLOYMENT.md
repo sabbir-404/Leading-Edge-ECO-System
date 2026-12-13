@@ -25,16 +25,23 @@ Runbooks:
 
 ## 2. Hostinger WordPress Portal (`le-make-sales-portal`)
 
-Authoritative script: `LE-SOFT/scripts/wp-portal-ops.ps1`
+Authoritative site: **`https://portal.leadingedge.com.bd`** (Hostinger account `u844765482`, addon site ID `31018051`, document root `/home/u844765482/domains/portal.leadingedge.com.bd/public_html`). Never modify `leadingedge.com.bd` (`14296144`) or `dev.leadingedge.com.bd` (`30582860`) during portal operations.
+
+> [!CAUTION]
+> **Live Version Divergence (Verified `2026-12-13`):** Live `portal.leadingedge.com.bd` runs **`le-make-sales-portal` v1.8.21** + **`le-portal-core` v1.2.15** + `le-quotation-builder` v1.9.5, while repository `wordpress-plugin/le-make-sales-portal/` is based on **v1.8.15**. Never overwrite live v1.8.21 with repo v1.8.15. Forward-port the audited TrueNAS-primary writes, fail-closed `portal_authenticate_staff` (zero Supabase fallback), `erp_validate_operator_session`, optimistic concurrency (`409`), idempotent `outbox_operation_id`, `cancel_order`, and `make_auditor` role mapping onto the live v1.8.21 / `le-portal-core` v1.2.15 baseline.
+
+Authoritative script / workflow: Hostinger MCP integration (or `LE-SOFT/scripts/wp-portal-ops.ps1`) following the Stage A → Stage B → Stage C cutover sequence in [`docs/MAKE_PORTAL_SYNC_CONTRACT.md`](MAKE_PORTAL_SYNC_CONTRACT.md):
 
 Checklist:
-1. Confirm Cloudflare Access Service Auth responds HTTP `200` with valid service token and HTTP `403` for invalid/unauthenticated requests on `https://db.lenas.me/` and `https://storage.lenas.me/health`.
-2. Capture and verify a fresh live WordPress backup (`BackupLive`) before deploying plugin changes.
-3. Deploy the prepared plugin bundle via fail-closed `DeployLive` with PHP syntax checks and automatic rollback protection.
-4. Configure encrypted Cloudflare credentials (`enc:v1:`) through secure hidden input after compatible plugin code is active.
-5. Verify portal login, role isolation (`make_designer`, `make_salesperson`, `Factory Manager`, `Administrator`), quotations, MAKE orders, payments, and watermarked PDF/CAD previews.
+1. Complete TrueNAS migrations (`007 -> 008 -> 009`, `094`, `portal_authenticate_staff`), off-NAS backup restore verification (`OFF_NAS_RESTORE_VERIFIED=1`), and `authenticator` role switch **before** enabling portal cutover.
+2. Confirm Cloudflare Access Service Auth responds HTTP `200` with valid service token and HTTP `403` for invalid/unauthenticated requests on `https://db.lenas.me/` and `https://storage.lenas.me/health` (`BLK-03`).
+3. Capture and verify a fresh live WordPress file + DB backup for `portal.leadingedge.com.bd` before modifying plugin files.
+4. Deploy the reviewed forward-port bundle with PHP syntax validation (`php -l`) and documented rollback copy.
+5. Re-save encrypted Cloudflare & NAS secrets (`enc:v1:`) through WP Admin (`Settings -> LE MAKE Portal`), then purge LiteSpeed Cache on `portal.leadingedge.com.bd` only.
+6. Verify read-only live checks: portal login via `portal_authenticate_staff`, invalid/inactive `401`, role isolation (`administrator`, `make_designer`, `make_salesperson`, `factory_manager`, `make_auditor`), catalog visibility (`72` products, Product `2331` `NULL` cost), `GET /system/status`, and zero Supabase `exceed_egress_quota` errors in Hostinger logs. Do not create fake production orders or alter live stock.
 
 Runbooks:
+- [`docs/MAKE_PORTAL_SYNC_CONTRACT.md`](MAKE_PORTAL_SYNC_CONTRACT.md)
 - [`LE-SOFT/docs/release/WORDPRESS_HARDENING_DEPLOYMENT_GUIDE.md`](../LE-SOFT/docs/release/WORDPRESS_HARDENING_DEPLOYMENT_GUIDE.md)
 - [`LE-SOFT/docs/release/CLOUD_SERVICE_PREREQUISITES.md`](../LE-SOFT/docs/release/CLOUD_SERVICE_PREREQUISITES.md)
 

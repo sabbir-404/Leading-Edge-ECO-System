@@ -36,20 +36,24 @@ Must be applied strictly in ascending order:
 
 ## 3. Local PostgreSQL + PostgREST Development Profile (Offline)
 
-`LE-SOFT/docker-compose.dev.yml` and `LE-SOFT/scripts/dev-postgrest.cjs` provide a repeatable, loopback-only mirror of the production TrueNAS PostgREST contract (`authenticator` role, `PGRST_DB_ANON_ROLE=web_anon`, `nas_authenticated` JWT, and `erp_authenticate_operator` / `erp_validate_operator_session` / `erp_revoke_operator_session` / `apply_inventory_decrement` RPCs):
+`LE-SOFT/docker-compose.dev.yml` and `LE-SOFT/scripts/dev-postgrest.cjs` provide a repeatable, loopback-only mirror of the production TrueNAS PostgREST contract (`authenticator` role, `PGRST_DB_ANON_ROLE=web_anon`, `nas_authenticated` JWT, and `erp_authenticate_operator` / `erp_validate_operator_session` / `erp_revoke_operator_session` / `portal_authenticate_staff` / `apply_inventory_decrement` RPCs):
 
 ```bash
 cd LE-SOFT
-npm run dev:db:up      # Starts PG 17 + applies 000 baseline, 069..094, 007..009, 999 synthetic seed + starts PostgREST
-npm run dev:db:status  # Verifies container health, web_anon=401, nas_authenticated=200, and RPC readiness
+npm run dev:db:up      # Starts PG 17 + applies 000 baseline, 069..094, 007..009, 010 portal RPC, 999 synthetic seed + starts PostgREST
+npm run dev:db:status  # Verifies container health, web_anon=401, nas_authenticated=200, and all 5 RPC contracts
 npm run dev:db:logs    # Prints recent PostgreSQL and PostgREST container logs
 npm run dev:db:reset   # Destroys & recreates ONLY the isolated lesoft-dev Docker volume (never touches prod/staging)
 npm run dev:db:down    # Stops local dev containers (preserves local dev volume)
+npm run test:make:sync # Runs real Desktop (Electron ABI SQLite) <-> PostgREST <-> Docker PHP 8.3 Portal sync suite
 ```
 
 Local development SQL assets:
-- `LE-SOFT/database/dev/000_local_dev_roles_and_baseline.sql` — Idempotent local roles (`authenticator`, `web_anon`, `nas_authenticated`, etc.) and pre-069 baseline ERP/MAKE/HRM tables.
-- `LE-SOFT/database/dev/999_local_dev_seed.sql` — Deterministic synthetic-only fixtures (`dev_admin`, `dev_sales`, `dev_inactive`, synthetic company/ledger groups/product). Production data and production password hashes are never copied into this profile.
+- `LE-SOFT/database/dev/000_local_dev_roles_and_baseline.sql` — Idempotent local roles (`authenticator`, `web_anon`, `nas_authenticated`, etc.) and pre-069 baseline ERP/MAKE/HRM tables (including `make_orders`, `make_order_items`, `make_order_payments`, `make_order_versions`, `make_order_updates`, `make_order_alteration_log`, `notifications`).
+- `LE-SOFT/database/dev/010_local_dev_portal_rpc.sql` — `SECURITY DEFINER` (`SET search_path = ''`) `public.portal_authenticate_staff(p_login, p_password, p_client_ip, p_gateway_ip)` RPC executing bcrypt verification inside PostgreSQL, rejecting `web_anon`/`anon`, and returning safe user columns only (never `password_hash` or `auth_id`).
+- `LE-SOFT/database/dev/999_local_dev_seed.sql` — Deterministic synthetic-only fixtures (`dev_admin`, `dev_sales`, `dev_sales2`, `dev_designer`, `dev_factory`, `dev_auditor`, `dev_inactive`, synthetic company/ledger groups, `DEV-MAKE-001` with linked & unlinked attributes, unpriced `DEV-2205` with `NULL` prices, and quarantined `2331` with `NULL` cost / `14670` sale). Production data and production password hashes are never copied into this profile.
+
+See [`docs/MAKE_PORTAL_SYNC_CONTRACT.md`](MAKE_PORTAL_SYNC_CONTRACT.md) for the full MAKE/Portal synchronization contract and idempotency (`094_make_orders_outbox_idempotency.sql`) rules.
 
 ---
 
