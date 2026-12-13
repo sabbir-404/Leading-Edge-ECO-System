@@ -1,0 +1,44 @@
+# Local isolated PostgreSQL + PostgREST development profile for LE-SOFT.
+# Mirrors TrueNAS PostgreSQL + PostgREST (`authenticator` -> `web_anon` / `nas_authenticated`)
+# strictly on loopback interfaces (127.0.0.1) — NEVER exposed publicly and NEVER uses production data.
+
+services:
+  postgres-dev:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: lesoft_dev
+      POSTGRES_USER: lesoft_dev_admin
+      POSTGRES_PASSWORD: ${DEV_PG_ADMIN_PASSWORD:-lesoft-local-dev-pg-admin-only}
+    ports:
+      - "127.0.0.1:${DEV_PG_PORT:-55433}:5432"
+    volumes:
+      - lesoft_dev_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lesoft_dev_admin -d lesoft_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  postgrest-dev:
+    image: postgrest/postgrest:v12.2.0
+    depends_on:
+      postgres-dev:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DEV_POSTGREST_PORT:-3001}:3001"
+    environment:
+      PGRST_DB_URI: "postgres://authenticator:${DEV_PG_AUTHENTICATOR_PASSWORD:-lesoft-local-dev-authenticator-only}@postgres-dev:5432/lesoft_dev"
+      PGRST_DB_SCHEMAS: "public"
+      PGRST_DB_ANON_ROLE: "web_anon"
+      PGRST_JWT_SECRET: "${DEV_POSTGREST_JWT_SECRET:-lesoft-local-dev-only-jwt-signing-secret-do-not-use-in-prod-2026}"
+      PGRST_SERVER_PORT: 3001
+      PGRST_ADMIN_SERVER_PORT: 3002
+      PGRST_LOG_LEVEL: "info"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3002 && printf 'GET /ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  lesoft_dev_pgdata:

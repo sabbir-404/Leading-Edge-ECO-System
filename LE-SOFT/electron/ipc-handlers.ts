@@ -3234,6 +3234,14 @@ export function registerHandlers() {
         previousGroupName?: string;
     }): Promise<{ success: boolean; message?: string; skipped?: boolean; details?: any }> => {
         try {
+            if (isNonProductionEnvironment()) {
+                return {
+                    success: true,
+                    skipped: true,
+                    message: 'Website user sync skipped in non-production environment to protect production portal.leadingedge.com.bd.',
+                };
+            }
+
             const opToken = SessionManager.getOperatorSessionToken();
             if (!opToken) {
                 return { success: false, message: 'No active TrueNAS operator session token is available for secure website sync.' };
@@ -3502,17 +3510,9 @@ export function registerHandlers() {
                         return { success: false, error: 'Your user group has been disabled. Ask an administrator to reactivate it.' };
                     }
 
-                    let licenseWarning: string | null = null;
-                    try {
-                        const { data: lic } = await nasClient.from('app_license').select('*').maybeSingle();
-                        if (lic) {
-                            if (!lic.bound_user_id) {
-                                await nasClient.from('app_license').update({ bound_user_id: row.id }).eq('id', lic.id);
-                            } else if (lic.bound_user_id !== row.id) {
-                                licenseWarning = 'WARNING: This software is licensed to another user. Contact your Administrator.';
-                            }
-                        }
-                    } catch {}
+                    // Licensing is verified locally via Ed25519 (license-manager.ts);
+                    // migration 007 intentionally revokes direct table access to public.app_license from nas_authenticated.
+                    const licenseWarning: string | null = null;
 
                     SessionManager.setOperatorSessionToken(effectiveData.session_token);
                     SupabaseQuotaManager.getInstance().registerReconciliationClient(null);

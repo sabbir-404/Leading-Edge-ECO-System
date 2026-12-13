@@ -66,6 +66,7 @@ const allowedKeys = new Set([
     'NAS_LOCAL_STORAGE_URL', 'NAS_TUNNEL_URL', 'NAS_TUNNEL_STORAGE_URL',
     'SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'NAS_ANON_KEY',
     'NAS_JWT_TOKEN', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET',
+    'LE_FIELD_ENCRYPTION_KEY',
 ]);
 for (const [key, value] of Object.entries(localConfig)) {
     if (!allowedKeys.has(key)) continue;
@@ -223,10 +224,55 @@ function findAvailableVitePort(startPort = 5173, endPort = 5199) {
     throw new Error(`No free Vite development port is available between ${startPort} and ${endPort}.`);
 }
 
-// Start the isolated Supabase stack before Electron so the app never opens a
-// development login screen that cannot reach Auth. Capture CLI output because
-// it includes local credentials; only pass the public key to the app process.
-if (mode === 'development' && isLocalSupabaseEndpoint(env.SUPABASE_URL)) {
+const viteOnly = process.argv[3] === '--vite-only';
+const devBackend = String(process.env.LE_DEV_BACKEND || 'postgrest').trim().toLowerCase();
+
+if (mode === 'development' && !viteOnly && devBackend !== 'supabase') {
+    const devPgScript = path.join(root, 'scripts', 'dev-postgrest.cjs');
+    const devPg = require(devPgScript);
+    const localPostgrestUrl = `http://127.0.0.1:${devPg.postgrestPort}`;
+    env.NAS_URL = localPostgrestUrl;
+    env.NAS_LOCAL_URL = localPostgrestUrl;
+    env.LE_FIELD_ENCRYPTION_KEY ||= 'dev-only-field-encryption-key-replace-locally';
+
+    let postgrestHealthy = false;
+    try {
+        const probe = spawnSync(process.execPath, [devPgScript, 'status'], {
+            cwd: root,
+            env,
+            encoding: 'utf8',
+            timeout: 15_000,
+            windowsHide: true,
+        });
+        postgrestHealthy = !probe.error && probe.status === 0;
+    } catch {
+        postgrestHealthy = false;
+    }
+
+    if (!postgrestHealthy) {
+        if (!dockerEngineAvailable()) {
+            console.error('Docker Engine is not reachable. Start Docker Desktop, verify `docker info`, then run `npm run dev:db:up` and `npm run electron:dev`. No production credentials were loaded.');
+            process.exit(1);
+        }
+        console.log('Starting isolated local PostgreSQL + PostgREST development stack (migrations 069..094 + 007..009)...');
+        const up = spawnSync(process.execPath, [devPgScript, 'up'], {
+            cwd: root,
+            env,
+            stdio: 'inherit',
+            timeout: 300_000,
+            windowsHide: true,
+        });
+        if (up.error || up.status !== 0) {
+            console.error('Could not start the isolated local PostgreSQL + PostgREST development stack. No production credentials were loaded.');
+            process.exit(1);
+        }
+    }
+
+    // Mint a short-lived local-only HS256 nas_authenticated JWT in memory for Electron main process.
+    // Never written to .env and never exposed through Vite VITE_* variables.
+    env.LE_LOCAL_DEV_NAS_JWT = devPg.mintLocalDevJwt(12 * 3600);
+    console.log(`Verified isolated local PostgreSQL + PostgREST development backend at ${localPostgrestUrl}.`);
+} else if (mode === 'development' && devBackend === 'supabase' && isLocalSupabaseEndpoint(env.SUPABASE_URL)) {
     try {
         const cli = resolvePackageBin('supabase', 'supabase');
         const workdir = prepareDevelopmentSupabaseWorkdir();
@@ -294,7 +340,6 @@ if (mode === 'development' && isLocalSupabaseEndpoint(env.SUPABASE_URL)) {
 env.VITE_SUPABASE_URL = env.SUPABASE_URL;
 env.VITE_SUPABASE_ANON_KEY = env.SUPABASE_ANON_KEY;
 env.VITE_LE_SOFT_ENVIRONMENT = mode;
-const viteOnly = process.argv[3] === '--vite-only';
 const viteArgs = viteOnly ? process.argv.slice(4) : [];
 const requestedPortIndex = viteArgs.findIndex((argument) => argument === '--port');
 const port = requestedPortIndex >= 0 ? Number(viteArgs[requestedPortIndex + 1]) : findAvailableVitePort();

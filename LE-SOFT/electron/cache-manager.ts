@@ -49,7 +49,11 @@ const PRELOAD_TASKS: PreloadTask[] = [
         key: 'users',
         label: 'User accounts',
         query: async () => {
-            const { data } = await supabase.from('users').select('*').order('full_name');
+            // Migration 007 grants column-level SELECT on public.users excluding password_hash/auth_id.
+            const { data } = await supabase
+                .from('users')
+                .select('id,username,full_name,role,group_id,email,phone,is_active,created_at')
+                .order('full_name');
             return data || [];
         },
     },

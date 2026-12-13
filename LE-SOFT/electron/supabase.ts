@@ -17,7 +17,7 @@ import {
     getUserDataPath,
 } from './secure-storage';
 import { isLicensed } from './license-manager';
-import { assertNonProductionEndpoints, getRuntimeEnvironment, isAllowedNonProductionEndpoint, isNonProductionEnvironment } from './runtime-environment';
+import { assertNonProductionEndpoints, getRuntimeEnvironment, isAllowedNonProductionEndpoint, isLoopbackEndpoint, isNonProductionEnvironment } from './runtime-environment';
 import { refreshEncryptionKeyIfInitialized } from './field-encryption';
 import { isApprovedCloudflareDbTunnelUrl, isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
 
@@ -439,6 +439,22 @@ function getDevelopmentNasJwtToken(): string {
 }
 
 /**
+ * Resolves a short-lived local-development-only NAS PostgREST JWT supplied in
+ * memory by the local PostgREST dev launcher. Strictly restricted to unpackaged
+ * `LE_SOFT_ENVIRONMENT=development` targeting loopback endpoints ONLY.
+ */
+function resolveLocalDevPostgrestJwt(targetNasUrl: string): string {
+    if (app?.isPackaged || getRuntimeEnvironment() !== 'development') return '';
+    if (!isLoopbackEndpoint(targetNasUrl)) return '';
+    const candidate = typeof process.env.LE_LOCAL_DEV_NAS_JWT === 'string'
+        ? process.env.LE_LOCAL_DEV_NAS_JWT.trim()
+        : '';
+    if (!candidate) return '';
+    const diag = validateNasJwtClaims(candidate);
+    return diag.status === 'valid' ? candidate : '';
+}
+
+/**
  * Derives the AES-256 decryption key using PBKDF2.
  * Produces key only when a valid generation secret is provided in the environment.
  */
@@ -533,8 +549,12 @@ export function loadConfig(): SupabaseConfig {
         }
         if (!activeReadPath) {
             if (isNonProductionEnvironment()) {
-                lastNasJwtDiagnostics = validateNasJwtClaims(EMPTY_DEFAULTS.nasJwtToken || '');
-                return EMPTY_DEFAULTS;
+                const devJwt = resolveLocalDevPostgrestJwt(EMPTY_DEFAULTS.nasUrl || '');
+                const resolvedCfg: SupabaseConfig = devJwt
+                    ? { ...EMPTY_DEFAULTS, nasJwtToken: devJwt }
+                    : EMPTY_DEFAULTS;
+                lastNasJwtDiagnostics = validateNasJwtClaims(resolvedCfg.nasJwtToken || '');
+                return resolvedCfg;
             }
             // Option B: If machine already has an active license, auto-bootstrap public client configuration
             try {
@@ -714,12 +734,18 @@ export function loadConfig(): SupabaseConfig {
                     cfg.nasJwtToken = '';
                 }
             } else {
-                lastNasJwtDiagnostics = {
-                    status: 'missing',
-                    role: null,
-                    expiresAtIso: null,
-                    detail: 'NAS database JWT is not configured.'
-                };
+                const devJwt = resolveLocalDevPostgrestJwt(cfg.nasUrl || '');
+                if (devJwt) {
+                    cfg.nasJwtToken = devJwt;
+                    lastNasJwtDiagnostics = validateNasJwtClaims(devJwt);
+                } else {
+                    lastNasJwtDiagnostics = {
+                        status: 'missing',
+                        role: null,
+                        expiresAtIso: null,
+                        detail: 'NAS database JWT is not configured.'
+                    };
+                }
             }
 
             // Decrypt or migrate cfAccessClientId

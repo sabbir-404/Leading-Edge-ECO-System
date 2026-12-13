@@ -12,6 +12,7 @@ import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import { app } from 'electron';
+import { getRuntimeEnvironment } from './runtime-environment';
 
 // ═══════════════════════════════════════════════
 //  SECURITY: Asymmetric License Verification System
@@ -37,6 +38,8 @@ export interface LicensePayload {
     v: number;
     mid: string;
     type?: string;
+    devOnly?: boolean;
+    env?: string;
     iat?: number;
     exp?: number | null;
     [key: string]: any;
@@ -45,6 +48,7 @@ export interface LicensePayload {
 export interface LicenseValidationResult {
     valid: boolean;
     version?: 1 | 2;
+    devOnly?: boolean;
     error?: string;
     payload?: LicensePayload;
 }
@@ -52,6 +56,23 @@ export interface LicenseValidationResult {
 function getLicenseFilePath(): string {
     const userDataPath = app?.getPath ? app.getPath('userData') : path.join(process.env.APPDATA || process.cwd(), 'le-soft');
     return path.join(userDataPath, 'license.json');
+}
+
+function isLocalDevelopmentLicensingEligible(): boolean {
+    return !app?.isPackaged && getRuntimeEnvironment() === 'development';
+}
+
+function resolveDevLicensePublicKey(): string | null {
+    if (!isLocalDevelopmentLicensingEligible()) return null;
+    try {
+        const pubKeyPath = path.join(path.dirname(getLicenseFilePath()), '.dev-license-public.pem');
+        if (!fs.existsSync(pubKeyPath)) return null;
+        const pem = fs.readFileSync(pubKeyPath, 'utf-8').trim();
+        if (!pem.includes('BEGIN PUBLIC KEY') || pem.includes('PRIVATE KEY')) return null;
+        return pem;
+    } catch {
+        return null;
+    }
 }
 
 /**
@@ -112,7 +133,7 @@ export function getMachineId(): string {
 export function verifyLicense(
     machineId: string,
     licenseKey: string,
-    options?: { allowLegacy?: boolean; publicKey?: string }
+    options?: { allowLegacy?: boolean; publicKey?: string; allowDevLicense?: boolean }
 ): LicenseValidationResult {
     if (!machineId || !licenseKey || typeof licenseKey !== 'string') {
         return { valid: false, error: 'Missing machine ID or license key' };
@@ -159,6 +180,13 @@ export function verifyLicense(
                 return { valid: false, error: 'License is bound to a different machine ID' };
             }
 
+            const isDevMarked = payload.devOnly === true || payload.env === 'development' || payload.type === 'development';
+            if (isDevMarked) {
+                if (!options?.allowDevLicense || !isLocalDevelopmentLicensingEligible()) {
+                    return { valid: false, error: 'Development-only license is not valid outside local development mode.', payload };
+                }
+            }
+
             if (typeof payload.exp === 'number' && payload.exp > 0) {
                 const nowSec = Math.floor(Date.now() / 1000);
                 if (nowSec > payload.exp) {
@@ -166,7 +194,7 @@ export function verifyLicense(
                 }
             }
 
-            return { valid: true, version: 2, payload };
+            return { valid: true, version: 2, devOnly: isDevMarked || undefined, payload };
         } catch (err: any) {
             return { valid: false, error: `V2 validation error: ${err.message}` };
         }
@@ -201,7 +229,7 @@ export function verifyLicense(
 export function validateLicense(
     machineId: string,
     licenseKey: string,
-    options?: { allowLegacy?: boolean; publicKey?: string }
+    options?: { allowLegacy?: boolean; publicKey?: string; allowDevLicense?: boolean }
 ): boolean {
     return verifyLicense(machineId, licenseKey, options).valid;
 }
@@ -209,8 +237,10 @@ export function validateLicense(
 /**
  * Checks if the current machine has a valid license.
  * Automatically handles both V2 signed licenses and existing legacy V1 installations.
+ * In unpackaged local development mode only, also verifies Ed25519 development-only
+ * licenses against the workstation's local `.dev-license-public.pem`.
  */
-export function isLicensed(): { valid: boolean; machineId: string; key?: string; version?: number; legacy?: boolean } {
+export function isLicensed(): { valid: boolean; machineId: string; key?: string; version?: number; legacy?: boolean; devOnly?: boolean } {
     const machineId = getMachineId();
     const licensePath = getLicenseFilePath();
 
@@ -222,6 +252,16 @@ export function isLicensed(): { valid: boolean; machineId: string; key?: string;
                 if (typeof data.key === 'string' && data.key.startsWith('LE2.')) {
                     if (validateLicense(machineId, data.key)) {
                         return { valid: true, machineId, key: data.key, version: 2 };
+                    }
+                    const devPubKey = resolveDevLicensePublicKey();
+                    if (devPubKey) {
+                        const devRes = verifyLicense(machineId, data.key, {
+                            publicKey: devPubKey,
+                            allowDevLicense: true,
+                        });
+                        if (devRes.valid && devRes.devOnly) {
+                            return { valid: true, machineId, key: data.key, version: 2, devOnly: true };
+                        }
                     }
                 } else {
                     // Legacy key compatibility path for existing installations
@@ -242,11 +282,23 @@ export function isLicensed(): { valid: boolean; machineId: string; key?: string;
  * Saves a validated license key to disk.
  * Requires a cryptographically valid V2 signed license.
  */
-export function saveLicense(key: string): { success: boolean; error?: string } {
+export function saveLicense(key: string): { success: boolean; error?: string; devOnly?: boolean } {
     const machineId = getMachineId();
     const trimmed = key ? key.replace(/\s+/g, '') : '';
 
-    const verification = verifyLicense(machineId, trimmed);
+    let verification = verifyLicense(machineId, trimmed);
+    if (!verification.valid) {
+        const devPubKey = resolveDevLicensePublicKey();
+        if (devPubKey) {
+            const devVerification = verifyLicense(machineId, trimmed, {
+                publicKey: devPubKey,
+                allowDevLicense: true,
+            });
+            if (devVerification.valid && devVerification.devOnly) {
+                verification = devVerification;
+            }
+        }
+    }
     if (!verification.valid) {
         return { success: false, error: verification.error || 'Invalid license key for this machine' };
     }
@@ -258,11 +310,12 @@ export function saveLicense(key: string): { success: boolean; error?: string } {
             version: 2,
             machineId,
             key: trimmed,
+            ...(verification.devOnly ? { devOnly: true, env: 'development' } : {}),
             activatedAt: new Date().toISOString(),
-            appVersion: app?.getVersion ? app.getVersion() : '1.8.4',
+            appVersion: app?.getVersion ? app.getVersion() : '1.9.2',
         };
-        fs.writeFileSync(licensePath, JSON.stringify(data, null, 2), 'utf-8');
-        return { success: true };
+        fs.writeFileSync(licensePath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
+        return { success: true, ...(verification.devOnly ? { devOnly: true } : {}) };
     } catch (e: any) {
         return { success: false, error: 'Failed to save license file: ' + (e?.message || e) };
     }
