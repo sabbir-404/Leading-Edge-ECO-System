@@ -2123,10 +2123,16 @@ class LEMakeNasDbClient {
     }
 
     /**
-     * Mark single notification read
+     * Mark single notification read (scoped to recipient_id or broadcast when recipient_id provided)
      */
-    public function mark_notification_read($id) {
-        return $this->request('notifications?id=eq.' . intval($id), 'PATCH', array('is_read' => true));
+    public function mark_notification_read($id, $recipient_id = null) {
+        $filter = 'id=eq.' . intval($id);
+        if ($recipient_id !== null && intval($recipient_id) > 0) {
+            $filter .= '&or=(recipient_id.eq.' . intval($recipient_id) . ',recipient_id.is.null)';
+        } else {
+            $filter .= '&recipient_id=is.null';
+        }
+        return $this->request('notifications?' . $filter, 'PATCH', array('is_read' => true));
     }
 
     /**

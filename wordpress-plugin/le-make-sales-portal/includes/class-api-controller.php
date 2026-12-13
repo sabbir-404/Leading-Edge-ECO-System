@@ -264,7 +264,6 @@ class LEMakeApiController {
         $client = LEMakeNasDbClient::get_instance();
         $cf_secret = $client->get_cf_secret();
         $service_key = $client->get_service_key();
-        $anon_key = $client->get_anon_key();
         $publish_secret = defined('LE_MAKE_PUBLISH_SECRET') ? LE_MAKE_PUBLISH_SECRET : get_option('le_make_publish_secret', '');
 
         if (!empty($publish_secret) && hash_equals($publish_secret, $secret)) {
@@ -276,10 +275,8 @@ class LEMakeApiController {
         if (!empty($service_key) && hash_equals($service_key, $secret)) {
             return true;
         }
-        if (!empty($anon_key) && hash_equals($anon_key, $secret)) {
-            return true;
-        }
 
+        // Never accept the public/publishable anon_key for privileged user-provisioning endpoints.
         return false;
     }
 
@@ -457,13 +454,16 @@ class LEMakeApiController {
     private function build_user_payload($user) {
         $user_roles = (array)$user->roles;
         $is_admin = user_can($user, 'administrator') || user_can($user, 'manage_options');
-        $is_designer = in_array('make_designer', $user_roles, true) || user_can($user, 'set_make_pricing');
-        $is_factory_manager = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || user_can($user, 'update_production_status');
-        $is_salesperson = in_array('make_salesperson', $user_roles, true) || (!$is_admin && !$is_designer && !$is_factory_manager);
+        $is_auditor = !$is_admin && (in_array('make_auditor', $user_roles, true) || in_array('auditor', $user_roles, true));
+        $is_designer = !$is_auditor && (in_array('make_designer', $user_roles, true) || user_can($user, 'set_make_pricing'));
+        $is_factory_manager = !$is_auditor && (in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || user_can($user, 'update_production_status'));
+        $is_salesperson = !$is_auditor && (in_array('make_salesperson', $user_roles, true) || (!$is_admin && !$is_designer && !$is_factory_manager));
 
         $display_role = 'Salesman';
         if ($is_admin) {
             $display_role = 'Administrator';
+        } elseif ($is_auditor) {
+            $display_role = 'Auditor (Read-Only)';
         } elseif ($is_designer) {
             $display_role = 'Furniture Designer';
         } elseif ($is_factory_manager) {
@@ -476,25 +476,71 @@ class LEMakeApiController {
             'email'               => $user->user_email,
             'roleName'            => $display_role,
             'isAdmin'             => $is_admin,
+            'isAuditor'           => $is_auditor,
             'isDesigner'          => $is_designer,
             'isFactoryManager'    => $is_factory_manager,
             'isSalesperson'       => $is_salesperson,
-            'canApprove'          => user_can($user, 'approve_make_orders') || $is_admin,
-            'canCreate'           => user_can($user, 'create_make_orders') || $is_admin || $is_designer,
-            'canSetPricing'       => user_can($user, 'set_make_pricing') || $is_admin || $is_designer,
-            // Factory managers may see production cost but never sale price.
+            'canApprove'          => !$is_auditor && (user_can($user, 'approve_make_orders') || $is_admin),
+            'canCreate'           => !$is_auditor && (user_can($user, 'create_make_orders') || $is_admin || $is_designer),
+            'canSetPricing'       => !$is_auditor && (user_can($user, 'set_make_pricing') || $is_admin || $is_designer),
+            // Factory managers may see production cost but never sale price; auditors are read-only without cost disclosure.
             'canViewCost'         => $is_admin || $is_designer || $is_factory_manager,
             'canViewSale'         => !$is_factory_manager,
             'canEditCost'         => $is_admin || $is_designer,
             'canEditSale'         => $is_admin || $is_designer,
-            'canUpdateProduction' => $is_factory_manager || $is_admin,
-            'canReadCostingRequests' => user_can($user, 'read_make_costing_requests') || $is_admin || $is_designer || $is_factory_manager,
-            'canReadAllCostingRequests' => user_can($user, 'read_all_make_costing_requests') || $is_admin || $is_designer || $is_factory_manager,
-            'canCreateCostingRequest' => user_can($user, 'create_make_costing_request') || $is_admin,
-            'canPriceCostingRequest' => user_can($user, 'price_make_costing_request') || $is_admin || $is_designer,
-            'canDeleteCostingRequest' => user_can($user, 'delete_make_costing_request') || $is_admin || $is_designer,
-            'canOrderCostingRequest' => user_can($user, 'place_order_from_costing_request') || $is_admin,
+            'canUpdateProduction' => !$is_auditor && ($is_factory_manager || $is_admin),
+            'canReadCostingRequests' => user_can($user, 'read_make_costing_requests') || $is_admin || $is_designer || $is_factory_manager || $is_auditor,
+            'canReadAllCostingRequests' => user_can($user, 'read_all_make_costing_requests') || $is_admin || $is_designer || $is_factory_manager || $is_auditor,
+            'canCreateCostingRequest' => !$is_auditor && (user_can($user, 'create_make_costing_request') || $is_admin),
+            'canPriceCostingRequest' => !$is_auditor && (user_can($user, 'price_make_costing_request') || $is_admin || $is_designer),
+            'canDeleteCostingRequest' => !$is_auditor && (user_can($user, 'delete_make_costing_request') || $is_admin || $is_designer),
+            'canOrderCostingRequest' => !$is_auditor && (user_can($user, 'place_order_from_costing_request') || $is_admin),
         );
+    }
+
+    private function is_auditor_user($user) {
+        if (user_can($user, 'administrator') || user_can($user, 'manage_options')) {
+            return false;
+        }
+        $roles = (array)$user->roles;
+        return in_array('make_auditor', $roles, true) || in_array('auditor', $roles, true);
+    }
+
+    /**
+     * Enforces salesperson order ownership isolation across all order-scoped endpoints.
+     * Admins, Designers, Factory Managers, and Auditors may read all orders (write actions
+     * remain separately capability-gated and strictly blocked for Auditors).
+     */
+    private function assert_can_access_order($order_id, $client, $require_write = false) {
+        $current_user = wp_get_current_user();
+        if ($require_write && $this->is_auditor_user($current_user)) {
+            return new WP_REST_Response(array('error' => 'Auditor accounts have read-only access and cannot modify orders.'), 403);
+        }
+
+        $roles = (array)$current_user->roles;
+        $can_view_all = current_user_can('manage_options') || current_user_can('modify_all_make_data') ||
+            in_array('make_designer', $roles, true) || in_array('make_factory_manager', $roles, true) ||
+            in_array('factory_manager', $roles, true) || current_user_can('update_production_status') ||
+            (!$require_write && $this->is_auditor_user($current_user));
+
+        if ($can_view_all) {
+            return true;
+        }
+
+        $nas_user_id = intval(get_user_meta($current_user->ID, 'le_nas_user_id', true));
+        if ($nas_user_id < 1) {
+            return new WP_REST_Response(array('error' => 'Order not found'), 404);
+        }
+
+        $order = $client->get_order_by_id($order_id);
+        if (is_wp_error($order)) {
+            return new WP_REST_Response(array('error' => $order->get_error_message()), 500);
+        }
+        if (!$order || intval($order['salesman_id'] ?? 0) !== $nas_user_id) {
+            return new WP_REST_Response(array('error' => 'Order not found'), 404);
+        }
+
+        return true;
     }
 
     private function costing_request_actor_id($user) {
@@ -749,12 +795,13 @@ class LEMakeApiController {
         $current_user = wp_get_current_user();
         $user_roles = (array)$current_user->roles;
         $is_admin = current_user_can('administrator') || current_user_can('manage_options');
+        $is_auditor = $this->is_auditor_user($current_user);
         $is_designer = in_array('make_designer', $user_roles, true);
         $is_factory = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || current_user_can('update_production_status');
 
-        // Salesperson sees their own orders; Admin, Designer, and Factory Manager see all orders
+        // Salesperson sees their own orders; Admin, Designer, Factory Manager, and Auditor see all orders
         $nas_user_id = get_user_meta($current_user->ID, 'le_nas_user_id', true);
-        $salesperson_id = (!$is_admin && !$is_designer && !$is_factory) ? (intval($nas_user_id) ?: -1) : null;
+        $salesperson_id = (!$is_admin && !$is_designer && !$is_factory && !$is_auditor) ? (intval($nas_user_id) ?: -1) : null;
 
         $client = LEMakeNasDbClient::get_instance();
         $orders = $client->get_salesperson_orders($salesperson_id, $status);
@@ -807,7 +854,8 @@ class LEMakeApiController {
         $roles = (array)$current_user->roles;
         $can_view_all = current_user_can('manage_options') || current_user_can('modify_all_make_data') ||
             in_array('make_designer', $roles, true) || in_array('make_factory_manager', $roles, true) ||
-            in_array('factory_manager', $roles, true) || current_user_can('update_production_status');
+            in_array('factory_manager', $roles, true) || current_user_can('update_production_status') ||
+            $this->is_auditor_user($current_user);
         if (!$can_view_all) {
             $nas_user_id = intval(get_user_meta($current_user->ID, 'le_nas_user_id', true));
             if ($nas_user_id < 1 || intval($order['salesman_id'] ?? 0) !== $nas_user_id) {
@@ -859,7 +907,7 @@ class LEMakeApiController {
         $params = $request->get_json_params();
         $current_user = wp_get_current_user();
 
-        if (!user_can($current_user, 'create_make_orders') && !user_can($current_user, 'manage_options')) {
+        if ($this->is_auditor_user($current_user) || (!user_can($current_user, 'create_make_orders') && !user_can($current_user, 'manage_options'))) {
             return new WP_REST_Response(array('error' => 'You do not have permission to create production orders.'), 403);
         }
 
@@ -874,6 +922,7 @@ class LEMakeApiController {
 
         $target_delivery_days = !empty($params['target_delivery_days']) ? intval($params['target_delivery_days']) : null;
         $target_date = !empty($params['target_delivery_date']) ? sanitize_text_field($params['target_delivery_date']) : (!empty($params['delivery_date']) ? sanitize_text_field($params['delivery_date']) : null);
+        $req_date = !empty($params['requested_delivery_date']) ? sanitize_text_field($params['requested_delivery_date']) : $target_date;
 
         if (empty($target_date) && !empty($target_delivery_days)) {
             $target_date = self::calculate_working_days_date($target_delivery_days);
@@ -988,6 +1037,8 @@ class LEMakeApiController {
         $approved_by = $current_user->display_name ?: $current_user->user_login;
 
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, true);
+        if ($access !== true) return $access;
         $res = $client->approve_order_version($order_id, $version_number, $approved_by, $comments);
 
         if (is_wp_error($res)) {
@@ -1011,6 +1062,8 @@ class LEMakeApiController {
         }
 
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, true);
+        if ($access !== true) return $access;
         $res = $client->reject_order_version($order_id, $version_number, $rejected_by, $reason);
 
         if (is_wp_error($res)) {
@@ -1026,6 +1079,8 @@ class LEMakeApiController {
         $v_to = intval($request->get_param('v_to') ?: 2);
 
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, false);
+        if ($access !== true) return $access;
         $diff = $client->get_version_diff($order_id, $v_from, $v_to);
 
         if (is_wp_error($diff)) {
@@ -1038,6 +1093,8 @@ class LEMakeApiController {
     public function get_order_versions(WP_REST_Request $request) {
         $order_id = intval($request->get_param('id'));
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, false);
+        if ($access !== true) return $access;
         $versions = $client->get_order_versions($order_id);
 
         if (is_wp_error($versions)) {
@@ -1049,9 +1106,13 @@ class LEMakeApiController {
 
     public function get_stats(WP_REST_Request $request) {
         $current_user = wp_get_current_user();
+        $user_roles = (array)$current_user->roles;
         $is_admin = current_user_can('administrator') || current_user_can('manage_options');
-        $is_designer = in_array('make_designer', (array)$current_user->roles, true);
-        $salesperson_id = (!$is_admin && !$is_designer) ? $current_user->ID : null;
+        $is_auditor = $this->is_auditor_user($current_user);
+        $is_designer = in_array('make_designer', $user_roles, true);
+        $is_factory = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || current_user_can('update_production_status');
+        $nas_user_id = get_user_meta($current_user->ID, 'le_nas_user_id', true);
+        $salesperson_id = (!$is_admin && !$is_designer && !$is_factory && !$is_auditor) ? (intval($nas_user_id) ?: -1) : null;
 
         $client = LEMakeNasDbClient::get_instance();
         $orders = $client->get_salesperson_orders($salesperson_id);
@@ -1148,6 +1209,9 @@ class LEMakeApiController {
     }
 
     public function upload_attachment(WP_REST_Request $request) {
+        if ($this->is_auditor_user(wp_get_current_user())) {
+            return new WP_REST_Response(array('error' => 'Auditor accounts have read-only access and cannot upload attachments.'), 403);
+        }
         $files = $request->get_file_params();
         if (empty($files['file']) || !empty($files['file']['error'])) {
             return new WP_REST_Response(array('error' => 'No file was uploaded or upload encountered an error.'), 400);
@@ -1344,11 +1408,13 @@ class LEMakeApiController {
         $is_salesman = in_array('make_salesperson', $user_roles, true) || in_array('salesperson', $user_roles, true);
         $is_factory = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true) || current_user_can('update_production_status');
 
-        if (!$is_admin && !$is_designer && !$is_salesman && !$is_factory) {
+        if ($this->is_auditor_user($current_user) || (!$is_admin && !$is_designer && !$is_salesman && !$is_factory)) {
             return new WP_REST_Response(array('error' => 'You do not have permission to attach files to orders.'), 403);
         }
 
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, true);
+        if ($access !== true) return $access;
         $res = $client->attach_file_to_order($order_id, $file_url, $file_name, $note, $current_user);
 
         if (is_wp_error($res)) {
@@ -1447,7 +1513,8 @@ class LEMakeApiController {
         $current_user = wp_get_current_user();
         $client = LEMakeNasDbClient::get_instance();
         $limit = intval($request->get_param('limit') ?: 30);
-        $notifs = $client->get_user_notifications($current_user->ID, $limit);
+        $nas_user_id = intval(get_user_meta($current_user->ID, 'le_nas_user_id', true));
+        $notifs = $client->get_user_notifications($nas_user_id > 0 ? $nas_user_id : null, $limit);
 
         $unread = 0;
         if (is_array($notifs)) {
@@ -1469,12 +1536,14 @@ class LEMakeApiController {
     }
 
     /**
-     * Mark single notification read
+     * Mark single notification read (scoped to current user's linked NAS ID or broadcast notifications)
      */
     public function mark_notification_read(WP_REST_Request $request) {
         $id = intval($request->get_param('id'));
+        $current_user = wp_get_current_user();
+        $nas_user_id = intval(get_user_meta($current_user->ID, 'le_nas_user_id', true));
         $client = LEMakeNasDbClient::get_instance();
-        $res = $client->mark_notification_read($id);
+        $res = $client->mark_notification_read($id, $nas_user_id > 0 ? $nas_user_id : null);
         return rest_ensure_response(array('success' => true));
     }
 
@@ -1483,8 +1552,9 @@ class LEMakeApiController {
      */
     public function mark_all_notifications_read(WP_REST_Request $request) {
         $current_user = wp_get_current_user();
+        $nas_user_id = intval(get_user_meta($current_user->ID, 'le_nas_user_id', true));
         $client = LEMakeNasDbClient::get_instance();
-        $res = $client->mark_all_notifications_read($current_user->ID);
+        $res = $client->mark_all_notifications_read($nas_user_id > 0 ? $nas_user_id : null);
         return rest_ensure_response(array('success' => true));
     }
 
@@ -1669,7 +1739,6 @@ class LEMakeApiController {
                 'jpeg' => 'image/jpeg',
                 'png'  => 'image/png',
                 'gif'  => 'image/gif',
-                'svg'  => 'image/svg+xml',
                 'pdf'  => 'application/pdf',
             );
             if (isset($mime_map[$ext])) {
@@ -1702,6 +1771,8 @@ class LEMakeApiController {
         $notes = sanitize_textarea_field($body['notes'] ?? '');
 
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, true);
+        if ($access !== true) return $access;
         $res = $client->request_production_approval($order_id, $notes, wp_get_current_user());
         if (is_wp_error($res)) {
             return new WP_REST_Response(array('error' => $res->get_error_message()), 400);
@@ -1741,6 +1812,8 @@ class LEMakeApiController {
         }
 
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, true);
+        if ($access !== true) return $access;
         $res = $client->record_order_payment($order_id, $amount, $method, $ref, $notes, wp_get_current_user());
         if (is_wp_error($res)) {
             return new WP_REST_Response(array('error' => $res->get_error_message()), 400);
@@ -1751,6 +1824,8 @@ class LEMakeApiController {
     public function get_order_payments(WP_REST_Request $request) {
         $order_id = intval($request->get_param('id'));
         $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, false);
+        if ($access !== true) return $access;
         $res = $client->get_order_payments($order_id);
         return new WP_REST_Response($res, 200);
     }

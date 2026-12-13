@@ -111,9 +111,17 @@ class LEMakeSalesPortalPlugin {
         );
         add_role('make_factory_manager', __('Factory Manager', 'le-make-sales-portal'), $factory_caps);
 
+        $auditor_caps = array(
+            'read'                           => true,
+            'access_make_sales_portal'       => true,
+            'read_make_costing_requests'     => true,
+            'read_all_make_costing_requests' => true,
+        );
+        add_role('make_auditor', __('MAKE Auditor (Read-Only)', 'le-make-sales-portal'), $auditor_caps);
+
         // add_role() leaves existing role definitions untouched. Explicitly
         // update their caps on init so upgrades grant the new workflows too.
-        foreach (array('make_salesperson' => $sales_caps, 'make_designer' => $designer_caps, 'make_factory_manager' => $factory_caps) as $slug => $caps) {
+        foreach (array('make_salesperson' => $sales_caps, 'make_designer' => $designer_caps, 'make_factory_manager' => $factory_caps, 'make_auditor' => $auditor_caps) as $slug => $caps) {
             $role = get_role($slug);
             if ($role) foreach ($caps as $cap => $grant) { if ($grant) $role->add_cap($cap); }
         }
