@@ -5,7 +5,7 @@
  * as well as direct `electron scripts/verify-electron-jwt-safestorage-real.cjs`.
  */
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -13,8 +13,31 @@ const path = require('node:path');
 
 const worktreeRoot = path.resolve(__dirname, '..');
 
+function resolveElectronBinary() {
+    try {
+        const resolved = require(require.resolve('electron', { paths: [worktreeRoot] }));
+        if (typeof resolved === 'string' && fs.existsSync(resolved)) {
+            return resolved;
+        }
+    } catch {
+        // Fallback to platform-specific dist layout below.
+    }
+
+    const distDir = path.join(worktreeRoot, 'node_modules', 'electron', 'dist');
+    const platformRelative = process.platform === 'win32'
+        ? 'electron.exe'
+        : process.platform === 'darwin'
+            ? path.join('Electron.app', 'Contents', 'MacOS', 'Electron')
+            : 'electron';
+    const candidate = path.join(distDir, platformRelative);
+    if (!fs.existsSync(candidate)) {
+        throw new Error(`Electron binary not found at ${candidate}. Run \`npm ci\` or \`node node_modules/electron/install.js\` in LE-SOFT.`);
+    }
+    return candidate;
+}
+
 if (!process.versions || !process.versions.electron) {
-    const electronBin = path.join(worktreeRoot, 'node_modules', 'electron', 'dist', process.platform === 'win32' ? 'electron.exe' : 'electron');
+    const electronBin = resolveElectronBinary();
     const cleanEnv = { ...process.env };
     delete cleanEnv.ELECTRON_RUN_AS_NODE;
     const child = spawn(electronBin, [__filename, ...process.argv.slice(2)], {
@@ -29,7 +52,7 @@ if (!process.versions || !process.versions.electron) {
         console.error('Timed out waiting for Electron integration verification');
         try { child.kill('SIGTERM'); } catch {}
         process.exit(1);
-    }, 30000);
+    }, 45000);
     child.on('error', (err) => {
         clearTimeout(timer);
         console.error('Failed to launch Electron integration verification:', err);
@@ -166,22 +189,25 @@ app.whenReady().then(async () => {
     try {
         assert.equal(safeStorage.isEncryptionAvailable(), true, 'OS DPAPI safeStorage must be available');
 
-        // Bundle worktree electron/supabase.ts cleanly via Node mode (avoid recursive GUI Electron launch)
-        const esbuild = require.resolve('esbuild/bin/esbuild', { paths: [worktreeRoot] });
-        execFileSync(process.execPath, [
-            esbuild,
-            path.join(worktreeRoot, 'electron', 'supabase.ts'),
-            '--bundle',
-            '--platform=node',
-            '--target=node18',
-            '--external:electron',
-            '--external:better-sqlite3',
-            '--external:mysql2',
-            '--external:bcryptjs',
-            '--external:electron-updater',
-            '--external:sharp',
-            `--outfile=${bundlePath}`,
-        ], { cwd: worktreeRoot, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+        // Bundle worktree electron/supabase.ts cleanly via esbuild JS API (cross-platform on Windows/macOS/Linux)
+        const esbuild = require(require.resolve('esbuild', { paths: [worktreeRoot] }));
+        esbuild.buildSync({
+            entryPoints: [path.join(worktreeRoot, 'electron', 'supabase.ts')],
+            bundle: true,
+            platform: 'node',
+            target: 'node18',
+            format: 'cjs',
+            external: [
+                'electron',
+                'better-sqlite3',
+                'mysql2',
+                'bcryptjs',
+                'electron-updater',
+                'sharp',
+            ],
+            outfile: bundlePath,
+            logLevel: 'silent',
+        });
 
         server = http.createServer((req, res) => {
             if (req.headers.authorization) seenAuthHeaders.push(req.headers.authorization);

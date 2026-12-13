@@ -1,8 +1,25 @@
 const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const composeFile = path.join(root, 'docker-compose.test.yml');
+
+function buildDockerEnv() {
+    const dockerEnv = { ...process.env };
+    if (process.platform === 'darwin') {
+        const currentPath = dockerEnv.PATH || '';
+        const extraDirs = [
+            path.join(os.homedir(), '.docker', 'bin'),
+            '/Applications/Docker.app/Contents/Resources/bin',
+        ].filter((dir) => fs.existsSync(dir) && !currentPath.split(path.delimiter).includes(dir));
+        if (extraDirs.length > 0) {
+            dockerEnv.PATH = `${currentPath}${path.delimiter}${extraDirs.join(path.delimiter)}`;
+        }
+    }
+    return dockerEnv;
+}
 const external = process.env.LE_SOFT_TEST_PG_EXTERNAL === 'true';
 const projectName = `lesoft-test-${process.pid}`;
 const connectionString = external
@@ -24,6 +41,7 @@ function validateLocalTestDatabase(value) {
 function compose(args) {
     return spawnSync('docker', ['compose', '--project-name', projectName, '-f', composeFile, ...args], {
         cwd: root,
+        env: buildDockerEnv(),
         stdio: 'inherit',
         windowsHide: true,
     });

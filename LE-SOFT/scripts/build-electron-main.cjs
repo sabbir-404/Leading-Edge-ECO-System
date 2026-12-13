@@ -1,33 +1,46 @@
-const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const esbuild = require('esbuild');
 
 const root = path.resolve(__dirname, '..');
 const coreDir = path.join(root, 'core');
 fs.mkdirSync(coreDir, { recursive: true });
 
-const esbuild = require.resolve('esbuild/bin/esbuild');
-const common = ['--bundle', '--platform=node', '--target=node18', '--external:electron'];
-execFileSync(process.execPath, [
-    esbuild,
-    'electron/main.ts',
-    ...common,
-    '--external:better-sqlite3',
-    '--external:mysql2',
-    '--external:bcryptjs',
-    '--external:electron-updater',
-    '--external:sharp',
-    '--outfile=core/app-main.cjs',
-], { cwd: root, stdio: 'inherit' });
+const common = {
+    bundle: true,
+    platform: 'node',
+    target: 'node18',
+    format: 'cjs',
+    logLevel: 'info',
+};
 
-execFileSync(process.execPath, [
-    esbuild,
-    'electron/preload.ts',
-    '--bundle',
-    '--platform=node',
-    '--target=node18',
-    '--external:electron',
-    '--outfile=core/preload.cjs',
-], { cwd: root, stdio: 'inherit' });
+try {
+    esbuild.buildSync({
+        ...common,
+        entryPoints: [path.join(root, 'electron', 'main.ts')],
+        external: [
+            'electron',
+            'better-sqlite3',
+            'mysql2',
+            'bcryptjs',
+            'electron-updater',
+            'sharp',
+        ],
+        outfile: path.join(coreDir, 'app-main.cjs'),
+    });
 
-fs.copyFileSync(path.join(root, 'electron/bootstrap.cjs'), path.join(coreDir, 'main.cjs'));
+    esbuild.buildSync({
+        ...common,
+        entryPoints: [path.join(root, 'electron', 'preload.ts')],
+        external: ['electron'],
+        outfile: path.join(coreDir, 'preload.cjs'),
+    });
+
+    fs.copyFileSync(
+        path.join(root, 'electron', 'bootstrap.cjs'),
+        path.join(coreDir, 'main.cjs')
+    );
+} catch (error) {
+    console.error('[build-electron-main] Failed to bundle Electron main/preload:', error && error.message ? error.message : error);
+    process.exit(1);
+}

@@ -1,5 +1,6 @@
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
@@ -33,6 +34,19 @@ function assertSafeEndpoint(key, value) {
 }
 
 const env = { ...process.env };
+// Never allow Electron-based IDE shells (VS Code / Antigravity) to force Electron into plain-Node mode.
+delete env.ELECTRON_RUN_AS_NODE;
+// On macOS non-login shells, Docker Desktop's CLI symlink (~/.docker/bin) may not be in PATH yet.
+if (process.platform === 'darwin') {
+    const currentPath = env.PATH || '';
+    const extraDirs = [
+        path.join(os.homedir(), '.docker', 'bin'),
+        '/Applications/Docker.app/Contents/Resources/bin',
+    ].filter((dir) => fs.existsSync(dir) && !currentPath.split(path.delimiter).includes(dir));
+    if (extraDirs.length > 0) {
+        env.PATH = `${currentPath}${path.delimiter}${extraDirs.join(path.delimiter)}`;
+    }
+}
 for (const key of [
     'SUPABASE_STAGING_DB_URL', 'TEST_POSTGRES_URL', 'DATABASE_URL', 'SUPABASE_URL',
     'SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'NAS_URL', 'NAS_ANON_KEY',
@@ -299,5 +313,20 @@ const child = spawn(process.execPath, command, {
     stdio: 'inherit',
     windowsHide: true,
 });
+let shuttingDown = false;
+function forwardSignal(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try { child.kill(signal); } catch {}
+}
+process.on('SIGINT', () => forwardSignal('SIGINT'));
+process.on('SIGTERM', () => forwardSignal('SIGTERM'));
 child.on('error', (error) => { console.error('Could not start local Electron environment:', error.message); process.exitCode = 1; });
-child.on('close', (code) => { process.exitCode = code ?? 1; });
+child.on('close', (code, signal) => {
+    if (signal && !shuttingDown) {
+        console.error(`Local Electron environment terminated by signal ${signal}.`);
+        process.exitCode = 1;
+        return;
+    }
+    process.exitCode = code ?? 1;
+});
