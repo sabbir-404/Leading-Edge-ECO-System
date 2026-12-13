@@ -57,13 +57,35 @@ INSERT INTO public.user_groups (name, description, permissions, is_active) VALUE
     'Synthetic local development salesperson group (no admin/cost permissions)',
     '{"masters":false,"vouchers":false,"inventory":true,"billing":true,"quotations":true,"make":true,"shipping":false,"hrm":false,"crm":true,"users":false,"settings":false,"website":false,"reports":false,"can_approve_make_order":false,"can_edit_cost_price":false,"can_edit_sale_price":false}'::jsonb,
     TRUE
+),
+(
+    'Dev Designer Group',
+    'Synthetic local development MAKE furniture designer group',
+    '{"make":true,"read_make":true,"write_make":true,"write_make_catalog":true,"set_make_cost_price":true,"set_make_sale_price":true,"alter_make":true}'::jsonb,
+    TRUE
+),
+(
+    'Dev Factory Group',
+    'Synthetic local development MAKE factory production manager group',
+    '{"make":true,"read_make":true,"make_production":true,"update_make_production_stage":true}'::jsonb,
+    TRUE
+),
+(
+    'Dev Auditor Group',
+    'Synthetic local development read-only MAKE auditor group',
+    '{"make":true,"read_make":true,"make_view":true,"write_make":false,"alter_make":false}'::jsonb,
+    TRUE
 )
 ON CONFLICT (name) DO NOTHING;
 
 -- 4. Synthetic Development Users (local-only fixture credentials hashed via bcrypt)
 --    Test credentials (local Docker dev DB ONLY — never used in staging/production):
 --      Active admin:    dev_admin    / DevLocalAdmin!2026
---      Active staff:    dev_sales    / DevLocalSales!2026
+--      Active sales 1:  dev_sales    / DevLocalSales!2026
+--      Active sales 2:  dev_sales2   / DevLocalSales2!2026
+--      Active designer: dev_designer / DevLocalDesigner!2026
+--      Active factory:  dev_factory  / DevLocalFactory!2026
+--      Active auditor:  dev_auditor  / DevLocalAuditor!2026
 --      Inactive user:   dev_inactive / DevLocalInactive!2026
 INSERT INTO public.users (username, password_hash, full_name, role, group_id, email, is_active, force_logout)
 VALUES
@@ -84,6 +106,46 @@ VALUES
     'salesman',
     (SELECT id FROM public.user_groups WHERE name = 'Dev Sales Group' LIMIT 1),
     'dev_sales@localhost.invalid',
+    1,
+    FALSE
+),
+(
+    'dev_sales2',
+    le_portal_private.erp_hash_password('DevLocalSales2!2026'),
+    'Local Dev Salesperson Two',
+    'salesperson',
+    (SELECT id FROM public.user_groups WHERE name = 'Dev Sales Group' LIMIT 1),
+    'dev_sales2@localhost.invalid',
+    1,
+    FALSE
+),
+(
+    'dev_designer',
+    le_portal_private.erp_hash_password('DevLocalDesigner!2026'),
+    'Local Dev Designer',
+    'furniture_designer',
+    (SELECT id FROM public.user_groups WHERE name = 'Dev Designer Group' LIMIT 1),
+    'dev_designer@localhost.invalid',
+    1,
+    FALSE
+),
+(
+    'dev_factory',
+    le_portal_private.erp_hash_password('DevLocalFactory!2026'),
+    'Local Dev Factory Manager',
+    'factory_manager',
+    (SELECT id FROM public.user_groups WHERE name = 'Dev Factory Group' LIMIT 1),
+    'dev_factory@localhost.invalid',
+    1,
+    FALSE
+),
+(
+    'dev_auditor',
+    le_portal_private.erp_hash_password('DevLocalAuditor!2026'),
+    'Local Dev Auditor',
+    'make_auditor',
+    (SELECT id FROM public.user_groups WHERE name = 'Dev Auditor Group' LIMIT 1),
+    'dev_auditor@localhost.invalid',
     1,
     FALSE
 ),
@@ -125,7 +187,7 @@ INSERT INTO public.make_product_categories (name, code, description, is_active)
 VALUES ('Dev Executive Desk', 'DEV-EXEC', 'Synthetic local dev category', TRUE)
 ON CONFLICT (name) DO NOTHING;
 
-INSERT INTO public.make_products (product_code, product_name, category, category_id, cost_price, sale_price, is_active, created_by)
+INSERT INTO public.make_products (product_code, product_name, category, category_id, cost_price, sale_price, max_discount_type, max_discount_value, is_active, created_by)
 SELECT
     'DEV-MAKE-001',
     'Dev Synthetic Executive Table',
@@ -133,9 +195,69 @@ SELECT
     (SELECT id FROM public.make_product_categories WHERE name = 'Dev Executive Desk' LIMIT 1),
     15000,
     22500,
+    'percent',
+    10,
     TRUE,
     'Local Dev Administrator'
 WHERE NOT EXISTS (SELECT 1 FROM public.make_products WHERE product_code = 'DEV-MAKE-001');
+
+INSERT INTO public.make_products (product_code, product_name, category, category_id, cost_price, sale_price, is_active, created_by)
+SELECT
+    'DEV-2205',
+    'Dev Synthetic Unpriced Frame 50-4772',
+    'Dev Executive Desk',
+    (SELECT id FROM public.make_product_categories WHERE name = 'Dev Executive Desk' LIMIT 1),
+    NULL,
+    NULL,
+    TRUE,
+    'Local Dev Administrator'
+WHERE NOT EXISTS (SELECT 1 FROM public.make_products WHERE product_code = 'DEV-2205');
+
+INSERT INTO public.make_products (product_code, product_name, category, category_id, cost_price, sale_price, is_active, created_by)
+SELECT
+    '2331',
+    'Dev Synthetic Quarantined Frame 50-4773 (2331)',
+    'Dev Executive Desk',
+    (SELECT id FROM public.make_product_categories WHERE name = 'Dev Executive Desk' LIMIT 1),
+    NULL,
+    14670,
+    TRUE,
+    'Local Dev Administrator'
+WHERE NOT EXISTS (SELECT 1 FROM public.make_products WHERE product_code = '2331');
+
+INSERT INTO public.make_product_specifications (product_id, spec_code, spec_name, spec_details, is_active)
+SELECT NULL, 'DEV-SPEC-18MM', '18mm Melamine + MS Frame', 'Synthetic local dev specification', TRUE
+WHERE NOT EXISTS (SELECT 1 FROM public.make_product_specifications WHERE spec_code = 'DEV-SPEC-18MM');
+
+INSERT INTO public.make_product_sizes (product_id, size_label, length, width, height, unit, is_active)
+SELECT NULL, '1200 x 600 x 750 mm', 1200, 600, 750, 'mm', TRUE
+WHERE NOT EXISTS (SELECT 1 FROM public.make_product_sizes WHERE size_label = '1200 x 600 x 750 mm');
+
+INSERT INTO public.make_product_colors (product_id, color_name, color_code, is_active)
+SELECT NULL, 'Matte Black', '#111827', TRUE
+WHERE NOT EXISTS (SELECT 1 FROM public.make_product_colors WHERE color_name = 'Matte Black');
+
+INSERT INTO public.make_product_colors (product_id, color_name, color_code, is_active)
+SELECT NULL, 'Unlinked Walnut', '#78350F', TRUE
+WHERE NOT EXISTS (SELECT 1 FROM public.make_product_colors WHERE color_name = 'Unlinked Walnut');
+
+INSERT INTO public.make_product_specification_links (product_id, spec_id)
+SELECT p.id, s.id
+FROM public.make_products p, public.make_product_specifications s
+WHERE p.product_code = 'DEV-MAKE-001' AND s.spec_code = 'DEV-SPEC-18MM'
+ON CONFLICT (product_id, spec_id) DO NOTHING;
+
+INSERT INTO public.make_product_size_links (product_id, size_id)
+SELECT p.id, z.id
+FROM public.make_products p, public.make_product_sizes z
+WHERE p.product_code = 'DEV-MAKE-001' AND z.size_label = '1200 x 600 x 750 mm'
+ON CONFLICT (product_id, size_id) DO NOTHING;
+
+INSERT INTO public.make_product_color_links (product_id, color_id)
+SELECT p.id, c.id
+FROM public.make_products p, public.make_product_colors c
+WHERE p.product_code = 'DEV-MAKE-001' AND c.color_name = 'Matte Black'
+ON CONFLICT (product_id, color_id) DO NOTHING;
 
 COMMIT;
 

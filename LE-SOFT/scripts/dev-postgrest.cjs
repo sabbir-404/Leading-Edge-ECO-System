@@ -126,8 +126,9 @@ function collectMigrationFiles() {
         '009_complete_supabase_replacement.sql',
     ].map((f) => path.join(pgSecDir, f));
 
+    const portalRpc = path.join(root, 'database', 'dev', '010_local_dev_portal_rpc.sql');
     const seed = path.join(root, 'database', 'dev', '999_local_dev_seed.sql');
-    return [bootstrap, ...truenasFiles, ...pgSecFiles, seed];
+    return [bootstrap, ...truenasFiles, ...pgSecFiles, portalRpc, seed];
 }
 
 function mintLocalDevJwt(ttlSeconds = 12 * 3600) {
@@ -185,9 +186,9 @@ async function verifyContracts() {
     }
 
     const rpcList = runPsqlQuery(
-        "SELECT string_agg(proname, ',' ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND proname IN ('erp_authenticate_operator','erp_revoke_operator_session','erp_validate_operator_session','apply_inventory_decrement')"
+        "SELECT string_agg(proname, ',' ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND proname IN ('erp_authenticate_operator','erp_revoke_operator_session','erp_validate_operator_session','portal_authenticate_staff','apply_inventory_decrement')"
     );
-    const expected = ['apply_inventory_decrement', 'erp_authenticate_operator', 'erp_revoke_operator_session', 'erp_validate_operator_session'];
+    const expected = ['apply_inventory_decrement', 'erp_authenticate_operator', 'erp_revoke_operator_session', 'erp_validate_operator_session', 'portal_authenticate_staff'];
     for (const fn of expected) {
         if (!rpcList.split(',').includes(fn)) {
             throw new Error(`Required RPC missing in local dev database: ${fn}`);
