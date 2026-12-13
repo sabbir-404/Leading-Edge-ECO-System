@@ -51,6 +51,12 @@ Known production hosts rejected in non-production modes (`isKnownProductionEndpo
 - `NAS_STORAGE_ENCRYPTION_KEY`: Dedicated 32-byte base64 key (`openssl rand -base64 32`) for `LEF1` media encryption at rest. Never reuse the JWT signing secret.
 - `NAS_STORAGE_MAX_FILE_MB`: Max file upload size in MB (default `100`).
 
-### Testing & Helper Script Paths
+### Local Development & Test Controls
+- `LE_LOCAL_DEV_NAS_JWT`: Short-lived `nas_authenticated` JWT minted in memory by `scripts/run-electron-environment.cjs` when launching `npm run electron:dev`. Accepted **strictly** in unpackaged `development` mode against loopback (`127.0.0.1`/`localhost`) endpoints only; ignored in `staging`, `testing`, `production`, and packaged builds.
+- `LE_DEV_BACKEND`: Optional selector for `npm run electron:dev` (`postgrest` default; set `supabase` only if opting into the legacy local Supabase CLI profile).
 - `TEST_POSTGRES_URL`, `LE_SOFT_TEST_PG_EXTERNAL`: Control local Docker or external `lesoft_test` PostgreSQL connection in `npm run test:pg`.
+- `RUN_LOCAL_DEV_POSTGREST_TESTS`: Set to `true` to run opt-in auth contract tests against a running local `dev:db:up` PostgREST stack.
+- `RUN_STAGING_IMPORT_PG_TESTS`: Set to `true` to run MAKE catalog staging import tests against a disposable PostgreSQL instance on `54333`.
+- `TEST_REAL_SQLITE`: Set to `true` (under Electron ABI 143 runtime) to execute real native `better-sqlite3` outbox/upload integration tests.
+- `LE_RUN_INSTALLED_PRODUCTION_TESTS`: Set to `true` on Windows only when validating an installed production `.exe` binary (`real-world-installed.test.ts`).
 - `LE_ARTIFACT_DIR`, `NAS_SECRETS_FILE`, `LE_CSV_PATH`, `LE_STOCK_CSV_PATH`, `LE_SUPABASE_CONFIG_PATH`: Optional path overrides for verification/import helper scripts under `LE-SOFT/scripts/` (cross-machine portable defaults avoid hardcoded user folders).

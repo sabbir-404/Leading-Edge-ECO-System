@@ -1,129 +1,222 @@
-# Multi-Laptop & Offline Development Setup (Windows)
+# Multi-Laptop & Offline Development Setup (Windows & macOS)
 
-Use this guide to set up **Leading-Edge-ECO-System** on a new Windows laptop even when `le-nas-server` (`100.88.85.6`) is offline or unreachable.
+Use this guide to set up **Leading-Edge-ECO-System** on a new Windows or macOS workstation even when `le-nas-server` (`100.88.85.6`) is offline or unreachable.
 
-## 1. Install Prerequisites on the New Laptop
+---
 
-1. **Git for Windows** (with Git Credential Manager enabled)
-2. **GitHub CLI (`gh`)** — optional, useful for PRs/verification (`gh auth login`)
-3. **Node.js** — **v22 LTS** recommended (matches `.github/workflows/ci.yml`; Node `>= 20` and `v24.x` also work cleanly)
-4. **Docker Desktop for Windows** — required for `npm run test:pg` (PostgreSQL 17 test container) and `npm run electron:dev` (local Supabase stack)
-5. **Visual Studio Build Tools ("Desktop development with C++")** — needed only if prebuilt native binaries for `better-sqlite3` are unavailable for your Node/Electron version
-6. **Optional tools** (for non-JS components only):
-   - **Python 3.10+** (`LE-SOFT/scripts/reconcile-supabase-export.py`, `verify-truenas-jwt-key-compatibility.py`)
-   - **PHP 8.0+** (`php -l` syntax checks for `wordpress-plugin/le-make-sales-portal/`)
-   - **Tailscale + PostgreSQL client (`psql`, `pg_dump`, `pg_restore`)** (required later only when TrueNAS is back online)
+## 1. Prerequisites
+
+1. **Git** (Git for Windows with Git Credential Manager, or Xcode Command Line Tools on macOS)
+2. **Node.js** — **v22 LTS** recommended (matches `.github/workflows/ci.yml`; Node `>= 20` and `v24.x` are verified)
+3. **Docker Desktop** — required for:
+   - Local PostgreSQL 17 + PostgREST v12.2.0 development stack (`npm run dev:db:up`, `npm run electron:dev`)
+   - Ephemeral PostgreSQL 17 integration tests (`npm run test:pg`)
+   - Optional Docker PHP 8.3 syntax checks when native PHP is not installed
+4. **Native C++ Build Tools** (only if rebuilding `better-sqlite3` from source):
+   - Windows: Visual Studio Build Tools ("Desktop development with C++")
+   - macOS: Xcode Command Line Tools (`xcode-select --install`)
+5. **Optional tools:**
+   - **Python 3.10+** (`python3` on macOS/Linux, `python` or `py -3` on Windows) for reconciliation/verification tests
+   - **PHP 8.0+** (or Docker `php:8.3-cli-alpine`) for WordPress plugin syntax checks
+   - **Tailscale + PostgreSQL client (`psql`, `pg_dump`)** only when connecting to live TrueNAS
+
+---
 
 ## 2. Clone and Install Dependencies
 
-```powershell
+```bash
 git clone https://github.com/sabbir-404/Leading-Edge-ECO-System.git
 cd Leading-Edge-ECO-System
-git checkout chore/phase1c4-jwt-fail-closed
+git checkout fix/lesoft-production-readiness
 
+# Desktop ERP
 cd LE-SOFT
 npm ci
 ```
 
-> **If you hit native build or Electron download issues during `npm ci`:**
-> ```powershell
-> npm ci --ignore-scripts
-> node node_modules/electron/install.js
-> npm rebuild better-sqlite3
-> ```
+If native addon rebuild or Electron download hits issues during `npm ci`:
+```bash
+npm ci --ignore-scripts
+node node_modules/electron/install.js
+npm run rebuild
+```
 
-Other subprojects (install independently only if working on them):
-- `Leading-Edge-Website/` (`npm ci` or `npm install` + `Leading-Edge-Website/server/`)
-- `LE-SOFT/mobile-staff/` (`npm ci`)
-- `LE-SOFT/mobile-customer/` (`npm ci`)
+Install companion subprojects independently as needed:
+```bash
+# Mobile Staff (Expo SDK 54)
+cd LE-SOFT/mobile-staff && npm ci
+
+# Mobile Customer (Expo SDK 55)
+cd LE-SOFT/mobile-customer && npm ci
+
+# Public Website (React + Express/MySQL)
+cd Leading-Edge-Website && npm ci
+cd Leading-Edge-Website/server && npm ci
+```
+
+---
 
 ## 3. Configure Local Offline Environment Files
 
-Copy only the templates you need; never put production hosts or secrets inside `.env.development.local`:
+Copy only the templates you need. Never place production hosts (`100.88.85.6`, `db.lenas.me`, `storage.lenas.me`, `portal.leadingedge.com.bd`) or real production secrets inside local `.env` files, and never copy `.dpapi` files across machines:
 
-```powershell
+```bash
 cd LE-SOFT
-Copy-Item .env.development.example .env.development.local
+cp .env.development.example .env.development.local
 ```
 
-Optional overrides for direct unit/staging tools:
-- `LE-SOFT/.env.example` -> `LE-SOFT/.env.local` (for local MinIO or custom non-prod tooling)
-- `LE-SOFT/.env.staging.example` -> `LE-SOFT/.env.staging.local` (staging only)
+Optional subproject templates (all gitignored when copied):
+- `LE-SOFT/.env.example` -> `LE-SOFT/.env.local`
+- `LE-SOFT/.env.staging.example` -> `LE-SOFT/.env.staging.local`
 - `LE-SOFT/mobile-customer/.env.example` -> `LE-SOFT/mobile-customer/.env.local`
 - `LE-SOFT/mobile-staff/.env.example` -> `LE-SOFT/mobile-staff/.env.local`
 - `Leading-Edge-Website/.env.example` -> `Leading-Edge-Website/server/.env`
 
-## 4. Offline Verification Workflow (No NAS Required)
+---
 
-Run every check below completely offline (only Docker Desktop needed for `test:pg`):
+## 4. Local PostgreSQL + PostgREST Development Stack (Offline Authenticated Loop)
 
-```powershell
+Ensure Docker Desktop is running, then run from `LE-SOFT/`:
+
+```bash
+# Start PostgreSQL 17 (127.0.0.1:55433) + PostgREST v12.2.0 (127.0.0.1:3001),
+# apply migrations (baseline + 069..094 + 007..009), and seed synthetic dev users:
+npm run dev:db:up
+
+# Check container health, schema exposure, role separation (web_anon=401, nas_authenticated=200), and RPCs:
+npm run dev:db:status
+
+# Inspect PostgreSQL and PostgREST container logs:
+npm run dev:db:logs
+
+# Wipe and reinitialize ONLY the isolated local development Docker volume:
+npm run dev:db:reset
+
+# Stop containers cleanly (preserves local dev volume):
+npm run dev:db:down
+```
+
+Synthetic local-only development accounts are defined in [`LE-SOFT/database/dev/999_local_dev_seed.sql`](../LE-SOFT/database/dev/999_local_dev_seed.sql) (`dev_admin`, `dev_sales`, `dev_inactive`) and hashed with the real `le_portal_private.erp_hash_password` function. Never copy production user records or password hashes into the local database.
+
+---
+
+## 5. Provision a Development-Only Ed25519 License
+
+LE-SOFT enforces real Ed25519 signature verification (`electron/license-manager.ts`). To unlock the local `development` environment without bypassing verification or exposing any production signing key:
+
+```bash
 cd LE-SOFT
-
-# 1. ESLint (must pass with 0 warnings)
-npm run lint
-
-# 2. Isolated Vitest suite (uses temp APPDATA & loopback env; clears NAS/cloud env vars)
-npm test
-
-# 3. Ephemeral PostgreSQL 17 integration tests via Docker (port 55432 -> 5432)
-npm run test:pg
-
-# 4. Renderer TypeScript check + Vite production bundle (outputs to LE-SOFT/resource/)
-npm run build:check
-
-# 5. Electron main & preload TypeScript check + esbuild bundle (outputs to LE-SOFT/core/)
-npx tsc --noEmit -p tsconfig.electron.json
-npm run electron:build:main
+npm run dev:license
 ```
 
-### Real Electron DPAPI / safeStorage Check (Interactive Desktop Session)
-```powershell
-npm run test:electron:jwt
-```
-*(Runs Electron locally against temporary userData to verify DPAPI / `safeStorage` JWT persistence.)*
+This generates a workstation-local Ed25519 keypair under `<devUserData>/.dev-license-keypair/` (mode `0600`), signs a `devOnly: true, env: "development"` `LE2.*` license bound to your workstation's Machine ID, and stores `.dev-license-public.pem` + `license.json` in `<devUserData>`. Development-marked licenses are strictly rejected in `staging`, `testing`, `production`, and all packaged builds.
 
-## 5. Starting the App Locally While Offline
+---
 
-### UI-Only Development (Fastest, No Supabase CLI Needed)
-```powershell
-cd LE-SOFT
-npm run dev
-```
-This runs Vite on `127.0.0.1` via `scripts/run-electron-environment.cjs development --vite-only`.
+## 6. Start LE-SOFT Locally
 
-### Full Electron + Local Supabase Stack
-Ensure Docker Desktop is running, then run:
-```powershell
+### Full Electron + Vite + Local PostgREST (Recommended)
+```bash
 cd LE-SOFT
 npm run electron:dev
 ```
-`scripts/run-electron-environment.cjs` prepares an isolated Supabase CLI project under `%APPDATA%\LE-SOFT\development-supabase`, applies the local schema snapshot, launches Vite, and opens Electron without touching production NAS or production Supabase.
+`scripts/run-electron-environment.cjs` verifies/starts the local PostgREST profile (`dev-postgrest.cjs`), mints a short-lived local `nas_authenticated` JWT in memory (`LE_LOCAL_DEV_NAS_JWT`, accepted only in unpackaged `development` against loopback), starts Vite, and launches Electron with `ELECTRON_RUN_AS_NODE` cleared.
 
-### Local PostgreSQL Container Only (Manual Inspection / SQL Testing)
-```powershell
+### UI-Only Development (Vite Only)
+```bash
 cd LE-SOFT
-docker compose -f docker-compose.test.yml up -d
-# Connect via: postgresql://lesoft_test:test-only-password@127.0.0.1:55432/lesoft_test
-# Tear down when finished:
-docker compose -f docker-compose.test.yml down -v
+npm run dev
 ```
 
-## 6. Building a Windows Installer Locally
+*(To use the legacy Supabase CLI backend instead, set `LE_DEV_BACKEND=supabase` before running `npm run electron:dev`.)*
 
-Once `npm run build:check` and `npm run electron:build:main` succeed:
-```powershell
+---
+
+## 7. Running Tests (Unit, Integration, Security, Mobile, WordPress)
+
+### Desktop ERP (`LE-SOFT/`)
+```bash
 cd LE-SOFT
+
+# ESLint (0 warnings allowed)
+npm run lint
+
+# Renderer TypeScript + Vite production build -> LE-SOFT/resource/
+npm run build:check
+
+# Electron main/preload strict TypeScript check (must exit 0)
+npx tsc --noEmit -p tsconfig.electron.json
+
+# Electron main/preload esbuild bundle -> LE-SOFT/core/
+npm run electron:build:main
+
+# Unit & security regression suite (Vitest, isolated temp profile)
+npm test
+
+# Ephemeral Docker PostgreSQL 17 integration suite (port 55432)
+npm run test:pg
+
+# Real Electron OS safeStorage (Windows DPAPI / macOS Keychain) JWT verification
+npm run test:electron:jwt
+
+# Optional: Live local PostgREST auth contract suite (requires `npm run dev:db:up`)
+RUN_LOCAL_DEV_POSTGREST_TESTS=true npx vitest run tests/security/post-007-auth-compatibility.test.ts
+```
+
+### Real Native SQLite Integration Tests (Under Electron ABI 143)
+On macOS:
+```bash
+cd LE-SOFT
+TEST_REAL_SQLITE=true ELECTRON_RUN_AS_NODE=1 ./node_modules/electron/dist/Electron.app/Contents/MacOS/Electron ./node_modules/vitest/vitest.mjs run tests/integration/real-sqlite-outbox.integration.test.ts tests/integration/durable-upload-real-sqlite.integration.test.ts
+```
+
+### Mobile Applications
+```bash
+# Customer app
+cd LE-SOFT/mobile-customer
+npx tsc --noEmit
+npm start
+
+# Staff app
+cd LE-SOFT/mobile-staff
+npx tsc --noEmit
+npm start
+```
+
+### WordPress Plugin PHP Syntax Check
+Using native PHP or Docker PHP 8.3 (no local PHP install required):
+```bash
+docker run --rm -v "$PWD/wordpress-plugin:/plugin:ro" php:8.3-cli-alpine sh -c 'set -e; for f in $(find /plugin -name "*.php" | sort); do php -l "$f"; done'
+```
+
+---
+
+## 8. Building Desktop Packages
+
+Ensure all checks above pass first, and **never overwrite** the frozen `LE-SOFT/release/LESOFT-Setup-1.9.2.exe` baseline:
+
+```bash
+cd LE-SOFT
+
+# Windows NSIS installer (run on Windows x64; requires Authenticode cert before fleet distribution)
 npm run dist
-```
-Outputs go to `LE-SOFT/release/` (gitignored). Note that distribution outside internal testing requires organizational Authenticode code signing (`docs/DEPLOYMENT.md`).
 
-## 7. Troubleshooting Across Laptops
+# macOS arm64/x64 bundle (run on macOS)
+npm run dist:mac
+
+# macOS unpacked directory smoke verification (output outside LE-SOFT/release/)
+npm run build && npm run electron:build:main
+npx electron-builder --mac --dir --publish never --config.directories.output=/tmp/lesoft-mac-dir-check
+```
+
+---
+
+## 9. Troubleshooting Across Laptops
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `better-sqlite3` `NODE_MODULE_VERSION` mismatch (`143` vs `127`/`137`) | Native addon compiled for Electron vs Node (or vice versa) | Run `npm rebuild better-sqlite3` for Node (`npm test`), or `npx electron-rebuild -f -w better-sqlite3` / `npm run rebuild` for Electron (`electron:dev` / `dist`) |
-| Missing `core/main.cjs` or `resource/index.html` after fresh clone | Generated bundles are gitignored so laptops don't collide on hashed chunks | Run `npm run build:check` and `npm run electron:build:main` |
-| Error `Refusing non-isolated endpoint in development environment` | Production host (`100.88.85.6`, `db.lenas.me`, etc.) set while `LE_SOFT_ENVIRONMENT` != `production` | Remove production URLs from `.env.development.local` / `.env.staging.local`; use loopback or non-prod staging hosts |
-| `npm run test:pg` fails to connect | Docker Desktop not started or port `55432` busy | Start Docker Desktop cleanly or set `LE_SOFT_TEST_PG_EXTERNAL=true` with a local `lesoft_test` Postgres URL |
-| Live TrueNAS tests (`npm run test:live`) time out | `le-nas-server` is powered off / offline or Tailscale disconnected | Normal when NAS is offline; use `npm test` + `npm run test:pg` for local verification |
+| `better-sqlite3` `NODE_MODULE_VERSION` mismatch (`143` vs Node ABI) | Native addon compiled for Electron vs Node | Run `npm run rebuild` for Electron (`electron:dev` / `dist` / ABI 143 SQLite tests). Default `npm test` mocks `better-sqlite3` via `tests/setup.ts`. |
+| Missing `core/main.cjs` or `resource/index.html` after fresh clone | Generated bundles are gitignored | Run `npm run build:check && npm run electron:build:main`. |
+| `Refusing non-isolated endpoint in development environment` | Production host set while `LE_SOFT_ENVIRONMENT` != `production` | Remove production URLs from `.env.development.local`; use `127.0.0.1` loopback endpoints. |
+| Docker CLI not found in non-login macOS shell | Docker Desktop installs CLI in `~/.docker/bin` | `dev-postgrest.cjs`, `run-pg-tests.cjs`, and `run-electron-environment.cjs` automatically append `~/.docker/bin` on macOS. |
+| `npm run test:live` times out | `le-nas-server` is offline or Tailscale disconnected | Expected while NAS is offline; use `npm test`, `npm run test:pg`, and `npm run dev:db:up`. |

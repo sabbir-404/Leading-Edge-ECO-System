@@ -23,24 +23,24 @@ Monorepo for Leading Edge's internal ERP, WordPress Sales & Design Portal integr
 
 | Tool | Recommended / CI Version | Notes |
 | --- | --- | --- |
-| **OS** | Windows 10/11 (primary target) | Builds also support macOS desktop packaging; CI runs on Ubuntu 24.04 |
-| **Node.js** | v22 LTS (`ci.yml` uses Node `22`) | Tested locally on Node `v24.19.0`; Node `>= 20` supported |
-| **npm** | v10+ / v11 | Tested locally on `11.17.0`; use `npm ci` with existing `package-lock.json` |
-| **Docker Desktop** | Running local daemon | Required for isolated PostgreSQL integration tests (`npm run test:pg`) and local Supabase (`npm run electron:dev`) |
-| **Python** | 3.10+ | Needed only for TrueNAS reconciliation / verification helper scripts under `LE-SOFT/scripts/` |
-| **PHP / Composer** | PHP 8.0+ (`php -l`) | Needed only when linting or running PHPUnit against `wordpress-plugin/le-make-sales-portal/` |
+| **OS** | Windows 10/11 (primary target) & macOS Apple Silicon / Intel | Cross-platform desktop build & dev loop verified on macOS arm64 and Windows x64; CI runs on Ubuntu 24.04 |
+| **Node.js** | v22 LTS (`ci.yml` uses Node `22`) | Tested locally on Node `v24.21.0`; Node `>= 20` supported |
+| **npm** | v10+ / v11 | Tested locally on `11.19.0`; use `npm ci` with existing `package-lock.json` |
+| **Docker Desktop** | Running local daemon | Required for isolated PostgreSQL integration tests (`npm run test:pg`), local PostgreSQL/PostgREST dev (`npm run dev:db:up` / `npm run electron:dev`), and optional PHP 8.3 WordPress linting |
+| **Python** | 3.10+ (`python3` / `python` / `py -3`) | Needed for TrueNAS reconciliation / verification helper scripts under `LE-SOFT/scripts/` |
+| **PHP / Docker PHP** | PHP 8.0+ (or Docker `php:8.3-cli-alpine`) | Needed when linting or testing `wordpress-plugin/le-make-sales-portal/` |
 | **PostgreSQL Client (`psql`) / Tailscale** | Optional (production ops) | Required only when connecting directly to `le-nas-server` or Hostinger live operations |
 
 ---
 
-## Quick Start (New Windows Laptop — Offline Friendly)
+## Quick Start (Windows & macOS — Offline Friendly)
 
-All local development, linting, unit tests, isolated PostgreSQL integration tests, TypeScript checks, Vite builds, and Electron main-process bundles run **without** connectivity to `le-nas-server` (`100.88.85.6`), Hostinger, or cloud Supabase:
+All local development, authenticated desktop dashboard testing, linting, unit tests, isolated PostgreSQL integration tests, TypeScript checks, Vite builds, Electron main-process bundles, mobile TypeScript/Metro checks, and WordPress PHP linting run **without** connectivity to `le-nas-server` (`100.88.85.6`), Hostinger, or cloud Supabase:
 
-```powershell
+```bash
 git clone https://github.com/sabbir-404/Leading-Edge-ECO-System.git
 cd Leading-Edge-ECO-System
-git checkout chore/phase1c4-jwt-fail-closed
+git checkout fix/lesoft-production-readiness
 
 cd LE-SOFT
 npm ci
@@ -48,27 +48,39 @@ npm ci
 
 Copy safe local templates (never commit populated `.env.*.local` files):
 
-```powershell
-Copy-Item .env.development.example .env.development.local
+```bash
+cp .env.development.example .env.development.local
+```
+
+Start the local PostgreSQL + PostgREST dev stack, provision a dev-only Ed25519 license, and launch Electron:
+
+```bash
+npm run dev:db:up             # Local PG 17 (127.0.0.1:55433) + PostgREST v12.2 (127.0.0.1:3001) + migrations 069..094, 007..009
+npm run dev:license           # Provision dev-only Ed25519 license in local dev userData
+npm run electron:dev          # Launch Vite + Electron against local PostgREST
 ```
 
 Run core offline checks & builds:
 
-```powershell
+```bash
 npm run lint
-npm test
-npm run test:pg               # Requires Docker Desktop running locally
 npm run build:check           # Type-check + build Vite renderer -> LE-SOFT/resource/
 npx tsc --noEmit -p tsconfig.electron.json
 npm run electron:build:main   # Build core/main.cjs, core/app-main.cjs, core/preload.cjs
+npm test
+npm run test:pg               # Requires Docker Desktop running locally
+npm run test:electron:jwt     # Real OS safeStorage (DPAPI / Keychain) JWT verification
 ```
 
-Full onboarding, native module troubleshooting (`better-sqlite3`), and NAS-offline vs NAS-online workflows are documented in:
+Full onboarding, native module troubleshooting (`better-sqlite3`), mobile workflows, and NAS-offline vs NAS-online workflows are documented in:
 
 - [Architecture Overview](docs/ARCHITECTURE.md)
 - [Multi-Laptop & Offline Development Setup](docs/DEVELOPMENT_SETUP.md)
 - [Databases & Migrations](docs/DATABASE_AND_MIGRATIONS.md)
 - [Environment Variables Reference](docs/ENVIRONMENT_VARIABLES.md)
+- [Mobile Backend Audit & TrueNAS Migration Plan](docs/MOBILE_MIGRATION_PLAN.md)
+- [Release Readiness Status](docs/RELEASE_READINESS.md)
 - [Deployment & Cutover Guide](docs/DEPLOYMENT.md)
 - [Known Limitations & Offline Boundaries](docs/KNOWN_LIMITATIONS.md)
+- [Canonical Production Blocker Register](LE-SOFT/release/REMAINING_BLOCKERS.md)
 - [Contributing & Multi-Laptop Git Workflow](CONTRIBUTING.md)

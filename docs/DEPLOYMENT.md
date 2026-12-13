@@ -40,11 +40,14 @@ Runbooks:
 
 ---
 
-## 3. Windows Desktop Application Packaging & Signing
+## 3. Desktop Application Packaging & Signing (Windows & macOS)
 
 Build & staging workflow:
-1. Verify checks pass cleanly: `npm run lint`, `npm test`, `npm run test:pg`, `npm run build:check`, `npx tsc --noEmit -p tsconfig.electron.json`, `npm run electron:build:main`.
-2. Build installer (`npm run dist` inside `LE-SOFT/`) — **do not overwrite** the frozen `release/LESOFT-Setup-1.9.2.exe` baseline.
-3. Sign with the organizational Authenticode certificate via `LE-SOFT/scripts/sign-and-stage-pilot.ps1` (`docs/release/CODE_SIGNING_OPERATOR_GUIDE.md`).
-4. Complete clean VM lifecycle verification (`docs/release/WINDOWS_VM_QA_EXECUTION_GUIDE.md`).
-5. Provision `LE_FIELD_ENCRYPTION_KEY` per workstation (`docs/release/WORKSTATION_ENCRYPTION_PROVISIONING_GUIDE.md`) and mint per-workstation NAS JWTs if required (`scripts/mint-workstation-nas-jwt.cjs`).
+1. Verify all offline checks pass cleanly: `npm run lint`, `npm run build:check`, `npx tsc --noEmit -p tsconfig.electron.json`, `npm run electron:build:main`, `npm test`, `npm run test:pg`, and `npm run test:electron:jwt`.
+2. **Windows NSIS installer (must run on Windows x64):** Run `npm run dist` inside `LE-SOFT/` — **do not overwrite** the frozen `release/LESOFT-Setup-1.9.2.exe` baseline. Do not claim Windows installer validation from a macOS build.
+3. **macOS desktop packaging (runs on macOS):** Run `npm run dist:mac` (or `electron-builder --mac --dir --publish never` to an external staging directory to verify native `arm64`/`x64` `better-sqlite3` and `sharp` bundling without touching `LE-SOFT/release/`). Apple distribution requires a valid Developer ID signing/notarization identity.
+4. Sign the Windows installer with the organizational Authenticode certificate + RFC 3161 timestamp via `LE-SOFT/scripts/sign-and-stage-pilot.ps1` (`docs/release/CODE_SIGNING_OPERATOR_GUIDE.md`).
+5. Complete the 7-step clean disposable Windows VM lifecycle verification (`docs/release/WINDOWS_VM_QA_EXECUTION_GUIDE.md`, tracked as `BLK-09`).
+6. Provision `LE_FIELD_ENCRYPTION_KEY` per workstation (`docs/release/WORKSTATION_ENCRYPTION_PROVISIONING_GUIDE.md`) and mint per-workstation NAS JWTs after TrueNAS `BLK-01` cutover (`scripts/mint-workstation-nas-jwt.cjs`).
+
+See [`docs/RELEASE_READINESS.md`](RELEASE_READINESS.md) and [`LE-SOFT/release/REMAINING_BLOCKERS.md`](../LE-SOFT/release/REMAINING_BLOCKERS.md) for current gate status and remaining live external blockers.
