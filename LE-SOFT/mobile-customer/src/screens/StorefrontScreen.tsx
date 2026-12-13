@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, RefreshControl, SafeAreaView, Image } from 'react-native';
+import { View, Text, ScrollView, TouchableOpacity, RefreshControl, SafeAreaView } from 'react-native';
+import type { User } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
 import { ShoppingBag, ChevronRight, LogOut } from 'lucide-react-native';
 
 export default function StorefrontScreen() {
-  const [user, setUser] = useState<any>(null);
+  const [_user, setUser] = useState<User | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const fetchUser = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    setUser(user);
+    const { data: { user: fetchedUser } } = await supabase.auth.getUser();
+    setUser(fetchedUser);
   };
 
   useEffect(() => {

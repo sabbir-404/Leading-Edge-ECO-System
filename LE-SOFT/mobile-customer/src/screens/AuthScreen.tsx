@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, SafeAreaView, KeyboardAvoidingView, Platform, Alert, ActivityIndicator } from 'react-native';
+import type { Session } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabase';
 import { Mail, Lock } from 'lucide-react-native';
 
-export default function AuthScreen({ onAuth }: { onAuth: () => void }) {
+export default function AuthScreen({ onAuth }: { onAuth: (session: Session | null) => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -24,8 +25,8 @@ export default function AuthScreen({ onAuth }: { onAuth: () => void }) {
       const { data, error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) {
          Alert.alert('Login Failed', error.message);
-      } else if (data.user) {
-         onAuth();
+      } else if (data.session) {
+         onAuth(data.session);
       }
     }
     setLoading(false);
