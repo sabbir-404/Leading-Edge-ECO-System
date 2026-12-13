@@ -106,6 +106,13 @@ class LEMakeApiController {
             'permission_callback' => array($this, 'check_user_permission'),
         ));
 
+        // Cancel Order (Safe, Auditable, Non-Destructive)
+        register_rest_route($this->namespace, '/orders/(?P<id>\d+)/cancel', array(
+            'methods'             => 'POST',
+            'callback'            => array($this, 'cancel_order'),
+            'permission_callback' => array($this, 'check_user_permission'),
+        ));
+
         // Version Diff
         register_rest_route($this->namespace, '/orders/(?P<id>\d+)/diff', array(
             'methods'             => 'GET',
@@ -276,99 +283,76 @@ class LEMakeApiController {
             return true;
         }
 
+        // Also accept an active TrueNAS-verified ERP operator session token for admin/manager actors
+        $op_token = $request->get_header('X-LE-Operator-Session');
+        if (!empty($op_token)) {
+            $verified = $client->validate_operator_session($op_token);
+            if (!is_wp_error($verified) && !empty($verified['user']['role'])) {
+                $op_role = strtolower(trim((string) $verified['user']['role']));
+                if (in_array($op_role, array('admin', 'superadmin', 'manager'), true)) {
+                    return true;
+                }
+            }
+        }
+
         // Never accept the public/publishable anon_key for privileged user-provisioning endpoints.
         return false;
     }
 
     /**
-     * Authenticate user via in-portal login form.
-     * Enforces dual-database synchronization:
-     * 1. If user is registered on the software database (LESOFT / TrueNAS), automatically
-     *    publishes/provisions them into the website database (wp_users) upon valid login.
-     * 2. Must exist and be active in the LESOFT database.
-     * 3. Validates against either WordPress password or LESOFT bcrypt password.
+     * Authenticate staff strictly through TrueNAS PostgREST RPC:
+     *   public.portal_authenticate_staff(p_login, p_password, p_client_ip, p_gateway_ip)
+     *
+     * Security guarantees:
+     *  - Zero direct reads of public.users.password_hash.
+     *  - Zero silent fallback to Supabase or stale local WordPress passwords.
+     *  - Fails closed (HTTP 503) if TrueNAS cannot be reached or the service JWT is invalid/expired.
+     *  - Enforces active status and syncs exact ERP role (including read-only make_auditor).
      */
     public function auth_login(WP_REST_Request $request) {
         $params = $request->get_json_params() ?: $request->get_params();
         $username = sanitize_text_field($params['username'] ?? $params['log'] ?? '');
-        $password = $params['password'] ?? $params['pwd'] ?? '';
+        $password = (string) ($params['password'] ?? $params['pwd'] ?? '');
         $remember = !empty($params['remember']);
 
-        if (empty($username) || empty($password)) {
+        if ($username === '' || $password === '') {
             return new WP_REST_Response(array('error' => 'Please enter both username and password.'), 400);
         }
 
         $nas_client = LEMakeNasDbClient::get_instance();
+        $client_ip = sanitize_text_field((string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+        $nas_user = $nas_client->authenticate_user_by_login($username, $password, $client_ip, $client_ip);
 
-        // 1. Check if user already exists in the Website database (wp_users)
-        $wp_user = get_user_by('login', $username);
-        if (!$wp_user && is_email($username)) {
-            $wp_user = get_user_by('email', $username);
+        // Fail closed when TrueNAS authentication boundary is unreachable or misconfigured
+        if (is_wp_error($nas_user)) {
+            return new WP_REST_Response(array(
+                'error' => 'Authentication service is temporarily unavailable. Please retry when TrueNAS ERP connectivity is restored.',
+                'code'  => $nas_user->get_error_code()
+            ), 503);
         }
 
-        // 2. Query software database (TrueNAS / Supabase users table)
-        $nas_user = $nas_client->get_user_by_login($username);
-        if (!$nas_user && $wp_user) {
-            $nas_user = $nas_client->get_user_by_login($wp_user->user_login);
-            if (!$nas_user && !empty($wp_user->user_email)) {
-                $nas_user = $nas_client->get_user_by_login($wp_user->user_email);
-            }
-            if (!$nas_user) {
-                $meta_nas_id = get_user_meta($wp_user->ID, 'le_nas_user_id', true);
-                if ($meta_nas_id) {
-                    $nas_user = $nas_client->get_user_by_id($meta_nas_id);
-                }
-            }
-        }
-
-        // Must exist and be active in software database
+        // Invalid password, unknown user, or inactive account
         if (!$nas_user || empty($nas_user['is_active'])) {
             return new WP_REST_Response(array(
-                'error' => 'Access restricted. User account was not found or is inactive in the LESOFT database.'
-            ), 403);
+                'error' => 'Invalid username or password, or account is inactive.'
+            ), 401);
         }
 
-        // 3. If user exists in software database but is NOT yet published to the website database:
-        if (!$wp_user) {
-            // Verify password against software database bcrypt hash
-            if (empty($nas_user['password_hash']) || !password_verify($password, $nas_user['password_hash'])) {
-                return new WP_REST_Response(array(
-                    'error' => 'Invalid username or password. Please verify your credentials.'
-                ), 401);
-            }
-
-            // Automatically publish/provision into WordPress website database
-            $published = $nas_client->publish_user_to_wp($nas_user, $password);
-            if (is_wp_error($published)) {
-                return new WP_REST_Response(array(
-                    'error' => 'Failed to publish user to website database: ' . $published->get_error_message()
-                ), 500);
-            }
-            $wp_user = $published;
-        } else {
-            // User already exists in website database: validate against WP pass or LESOFT bcrypt pass
-            $is_valid = false;
-            if (wp_check_password($password, $wp_user->user_pass, $wp_user->ID)) {
-                $is_valid = true;
-            } elseif (!empty($nas_user['password_hash']) && password_verify($password, $nas_user['password_hash'])) {
-                $is_valid = true;
-                // Sync password to WordPress so both databases remain synchronized
-                wp_set_password($password, $wp_user->ID);
-            }
-
-            if (!$is_valid) {
-                return new WP_REST_Response(array(
-                    'error' => 'Invalid username or password. Please verify your credentials.'
-                ), 401);
-            }
-
-            // Synchronize role and meta from LESOFT
-            $role_slug = $nas_client->map_nas_role_to_wp($nas_user);
-            if ($role_slug !== 'administrator' || user_can($wp_user, 'administrator')) {
-                $wp_user->set_role($role_slug);
-            }
-            update_user_meta($wp_user->ID, 'le_nas_user_id', $nas_user['id']);
+        // Sync/provision WordPress session user with authoritative TrueNAS role (never exposing/storing ERP hash)
+        $published = $nas_client->publish_user_to_wp($nas_user, null);
+        if (is_wp_error($published)) {
+            return new WP_REST_Response(array(
+                'error' => 'Failed to synchronize portal user profile: ' . $published->get_error_message()
+            ), 500);
         }
+        $wp_user = $published;
+
+        // Ensure role and linked NAS user ID stay strictly synchronized
+        $role_slug = $nas_client->map_nas_role_to_wp($nas_user);
+        if ($role_slug === 'make_auditor' || $role_slug !== 'administrator' || user_can($wp_user, 'administrator')) {
+            $wp_user->set_role($role_slug);
+        }
+        update_user_meta($wp_user->ID, 'le_nas_user_id', intval($nas_user['id']));
 
         // Sign in WordPress session
         wp_set_current_user($wp_user->ID);
@@ -963,6 +947,8 @@ class LEMakeApiController {
         $salesman_id = !empty($nas_user_id) ? intval($nas_user_id) : null;
 
         $order_data = array(
+            'order_number'            => !empty($params['order_number']) ? sanitize_text_field($params['order_number']) : null,
+            'idempotency_key'         => !empty($params['idempotency_key']) ? sanitize_text_field($params['idempotency_key']) : (!empty($params['outbox_operation_id']) ? sanitize_text_field($params['outbox_operation_id']) : null),
             'reference_bill_no'       => $reference_bill_no,
             'target_delivery_days'    => $target_delivery_days,
             'furniture_name'          => $params['furniture_name'] ?? $params['items'][0]['product_name'],
@@ -1004,7 +990,9 @@ class LEMakeApiController {
         $res = $client->create_order($order_data, $params['items']);
 
         if (is_wp_error($res)) {
-            return new WP_REST_Response(array('error' => $res->get_error_message()), 500);
+            $err_code = $res->get_error_code();
+            $status = ($err_code === 'nas_unavailable') ? 503 : 500;
+            return new WP_REST_Response(array('error' => $res->get_error_message(), 'code' => $err_code, 'data' => $res->get_error_data()), $status);
         }
 
         // Mark request items once the linked order has actually persisted.
@@ -1030,19 +1018,24 @@ class LEMakeApiController {
     public function approve_order_version(WP_REST_Request $request) {
         if (!current_user_can('approve_make_orders') && !current_user_can('manage_options')) return new WP_REST_Response(array('error' => 'You do not have permission to approve order versions.'), 403);
         $order_id = intval($request->get_param('id'));
-        $params = $request->get_json_params();
+        $params = $request->get_json_params() ?: array();
         $version_number = intval($params['version_number'] ?? 1);
         $comments = $params['comments'] ?? '';
+        $expected_updated_at = !empty($params['expected_updated_at']) ? sanitize_text_field($params['expected_updated_at']) : null;
+        $expected_version = isset($params['expected_version']) ? intval($params['expected_version']) : null;
         $current_user = wp_get_current_user();
         $approved_by = $current_user->display_name ?: $current_user->user_login;
+        $is_admin = current_user_can('administrator') || current_user_can('manage_options');
 
         $client = LEMakeNasDbClient::get_instance();
         $access = $this->assert_can_access_order($order_id, $client, true);
         if ($access !== true) return $access;
-        $res = $client->approve_order_version($order_id, $version_number, $approved_by, $comments);
+        $res = $client->approve_order_version($order_id, $version_number, $approved_by, $comments, $is_admin, $expected_updated_at, $expected_version);
 
         if (is_wp_error($res)) {
-            return new WP_REST_Response(array('error' => $res->get_error_message()), 500);
+            $code = $res->get_error_code();
+            $status = ($code === 'not_found') ? 404 : (($code === 'order_conflict') ? 409 : (($code === 'order_cancelled') ? 400 : (in_array($code, array('production_hold', 'pricing_review_required'), true) ? 403 : 500)));
+            return new WP_REST_Response(array('error' => $res->get_error_message(), 'code' => $code), $status);
         }
 
         return rest_ensure_response($res);
@@ -1051,9 +1044,11 @@ class LEMakeApiController {
     public function reject_order_version(WP_REST_Request $request) {
         if (!current_user_can('approve_make_orders') && !current_user_can('manage_options')) return new WP_REST_Response(array('error' => 'You do not have permission to request order revisions.'), 403);
         $order_id = intval($request->get_param('id'));
-        $params = $request->get_json_params();
+        $params = $request->get_json_params() ?: array();
         $version_number = intval($params['version_number'] ?? 1);
         $reason = $params['reason'] ?? '';
+        $expected_updated_at = !empty($params['expected_updated_at']) ? sanitize_text_field($params['expected_updated_at']) : null;
+        $expected_version = isset($params['expected_version']) ? intval($params['expected_version']) : null;
         $current_user = wp_get_current_user();
         $rejected_by = $current_user->display_name ?: $current_user->user_login;
 
@@ -1064,10 +1059,48 @@ class LEMakeApiController {
         $client = LEMakeNasDbClient::get_instance();
         $access = $this->assert_can_access_order($order_id, $client, true);
         if ($access !== true) return $access;
-        $res = $client->reject_order_version($order_id, $version_number, $rejected_by, $reason);
+        $res = $client->reject_order_version($order_id, $version_number, $rejected_by, $reason, $expected_updated_at, $expected_version);
 
         if (is_wp_error($res)) {
-            return new WP_REST_Response(array('error' => $res->get_error_message()), 500);
+            $code = $res->get_error_code();
+            $status = ($code === 'not_found') ? 404 : (($code === 'order_conflict') ? 409 : (($code === 'order_cancelled') ? 400 : 500));
+            return new WP_REST_Response(array('error' => $res->get_error_message(), 'code' => $code), $status);
+        }
+
+        return rest_ensure_response($res);
+    }
+
+    public function cancel_order(WP_REST_Request $request) {
+        $order_id = intval($request->get_param('id'));
+        $params = $request->get_json_params() ?: $request->get_params();
+        $reason = sanitize_textarea_field($params['reason'] ?? '');
+        $expected_updated_at = !empty($params['expected_updated_at']) ? sanitize_text_field($params['expected_updated_at']) : null;
+        $expected_version = isset($params['expected_version']) ? intval($params['expected_version']) : null;
+
+        $current_user = wp_get_current_user();
+        $user_roles = (array) $current_user->roles;
+        $is_admin = current_user_can('administrator') || current_user_can('manage_options');
+        $is_factory = in_array('make_factory_manager', $user_roles, true) || in_array('factory_manager', $user_roles, true);
+
+        if ($this->is_auditor_user($current_user) || ($is_factory && !$is_admin)) {
+            return new WP_REST_Response(array('error' => 'You do not have permission to cancel MAKE orders.'), 403);
+        }
+
+        $client = LEMakeNasDbClient::get_instance();
+        $access = $this->assert_can_access_order($order_id, $client, true);
+        if ($access !== true) return $access;
+
+        $actor_name = $current_user->display_name ?: $current_user->user_login;
+        $actor_role = $is_admin ? 'administrator' : (!empty($user_roles) ? $user_roles[0] : 'make_salesperson');
+        $res = $client->cancel_order($order_id, $reason, $actor_name, $actor_role, $is_admin, $expected_updated_at, $expected_version);
+
+        if (is_wp_error($res)) {
+            $code = $res->get_error_code();
+            $status = ($code === 'not_found') ? 404
+                : (($code === 'order_conflict') ? 409
+                : (in_array($code, array('forbidden_stage', 'financial_admin_required'), true) ? 403
+                : (in_array($code, array('invalid_reason', 'already_cancelled', 'delivered_terminal'), true) ? 400 : 500)));
+            return new WP_REST_Response(array('error' => $res->get_error_message(), 'code' => $code), $status);
         }
 
         return rest_ensure_response($res);
@@ -1164,17 +1197,23 @@ class LEMakeApiController {
         $client = LEMakeNasDbClient::get_instance();
         $orders_queue = get_option('le_make_pending_orders_to_nas', array());
         $files_queue  = get_option('le_make_pending_file_transfers', array());
+        $failed_queue = get_option('le_make_durable_failed_orders', array());
+        $orders_count = is_array($orders_queue) ? count($orders_queue) : 0;
+        $files_count  = is_array($files_queue) ? count($files_queue) : 0;
+        $failed_count = is_array($failed_queue) ? count($failed_queue) : 0;
         $storage_usage = $client->get_supabase_storage_usage();
         
         return rest_ensure_response(array(
-            'nas_online'         => $client->is_nas_online(),
+            'nas_online'              => $client->is_nas_online(),
             'nas_authorization_error' => $client->get_nas_authorization_error(),
-            'active_tier'        => $client->get_connection_tier(),
-            'active_url'         => $client->get_active_url(),
-            'pending_orders'     => count($orders_queue),
-            'pending_files'      => count($files_queue),
-            'pending_sync_count' => count($orders_queue) + count($files_queue),
-            'supabase_storage'   => array(
+            'active_tier'             => $client->get_connection_tier(),
+            'active_url'              => $client->get_active_url(),
+            'last_successful_sync_at' => get_option('le_make_last_successful_sync_at', null),
+            'pending_orders'          => $orders_count,
+            'pending_failed_orders'   => $failed_count,
+            'pending_files'           => $files_count,
+            'pending_sync_count'      => $orders_count + $files_count + $failed_count,
+            'supabase_storage'        => array(
                 'used_mb'  => $storage_usage['total_mb'],
                 'limit_mb' => 1024,
                 'count'    => $storage_usage['count']
@@ -1186,25 +1225,24 @@ class LEMakeApiController {
         $client = LEMakeNasDbClient::get_instance();
         $client->resolve_active_endpoint(true);
         $orders_synced = 0;
+        $failed_recovered = 0;
         $files_synced  = 0;
-        $backfilled    = 0;
-        $pruned_mb     = 0;
 
         if ($client->is_nas_online()) {
             $orders_synced = $client->sync_pending_offline_orders_to_nas();
+            $failed_recovered = $client->sync_durable_failed_orders_to_nas();
             $files_synced  = $client->sync_pending_files_to_nas();
-            $backfilled    = $client->backfill_nas_to_supabase();
-            $prune_res     = $client->prune_supabase_storage_to_1gb();
-            $pruned_mb     = $prune_res['freed_mb'] ?? 0;
         }
 
+        $failed_queue = get_option('le_make_durable_failed_orders', array());
         return rest_ensure_response(array(
-            'nas_online'    => $client->is_nas_online(),
-            'active_tier'   => $client->get_connection_tier(),
-            'orders_synced' => $orders_synced,
-            'files_synced'  => $files_synced,
-            'backfilled'    => $backfilled,
-            'pruned_mb'     => $pruned_mb
+            'nas_online'              => $client->is_nas_online(),
+            'active_tier'             => $client->get_connection_tier(),
+            'last_successful_sync_at' => get_option('le_make_last_successful_sync_at', null),
+            'orders_synced'           => $orders_synced,
+            'failed_orders_recovered' => $failed_recovered,
+            'pending_failed_orders'   => is_array($failed_queue) ? count($failed_queue) : 0,
+            'files_synced'            => $files_synced
         ));
     }
 
@@ -1463,9 +1501,18 @@ class LEMakeApiController {
             $stage = 'Color Ongoing (oven)';
         }
 
-        // Sequential stage verification
-        $order_res = $client->request('make_orders?id=eq.' . $order_id . '&select=id,status', 'GET');
-        $current_status = (!is_wp_error($order_res) && !empty($order_res)) ? ($order_res[0]['status'] ?? '') : '';
+        // Sequential stage verification via public TrueNAS request method
+        $order_res = $client->request_portal_data('make_orders?id=eq.' . $order_id . '&select=id,status,approval_status,current_version,updated_at', 'GET');
+        if (is_wp_error($order_res)) {
+            return new WP_REST_Response(array('error' => $order_res->get_error_message()), 502);
+        }
+        if (empty($order_res) || !is_array($order_res)) {
+            return new WP_REST_Response(array('error' => 'Order not found.'), 404);
+        }
+        $current_status = $order_res[0]['status'] ?? '';
+        if (strtolower(trim((string) $current_status)) === 'cancelled' || strtolower(trim((string) ($order_res[0]['approval_status'] ?? ''))) === 'cancelled') {
+            return new WP_REST_Response(array('error' => 'Cannot advance production stage: Order has been cancelled.'), 400);
+        }
         if ($current_status === 'Color Ongoing') {
             $current_status = 'Color Ongoing (oven)';
         }
@@ -1496,11 +1543,15 @@ class LEMakeApiController {
 
         $user_role_label = $is_factory ? 'factory_manager' : ($is_admin ? 'administrator' : 'designer');
         $updated_by = $current_user->display_name ?: $current_user->user_login;
+        $expected_updated_at = !empty($params['expected_updated_at']) ? sanitize_text_field($params['expected_updated_at']) : null;
+        $expected_version = isset($params['expected_version']) ? intval($params['expected_version']) : null;
 
-        $res = $client->update_order_stage($order_id, $stage, $note, $photo_url, $updated_by, $user_role_label);
+        $res = $client->update_order_stage($order_id, $stage, $note, $photo_url, $updated_by, $user_role_label, $expected_updated_at, $expected_version);
 
         if (is_wp_error($res)) {
-            return new WP_REST_Response(array('error' => $res->get_error_message()), 500);
+            $code = $res->get_error_code();
+            $status = ($code === 'not_found') ? 404 : (($code === 'order_conflict') ? 409 : (($code === 'production_hold') ? 403 : (($code === 'order_cancelled') ? 400 : 500)));
+            return new WP_REST_Response(array('error' => $res->get_error_message(), 'code' => $code), $status);
         }
 
         return rest_ensure_response($res);

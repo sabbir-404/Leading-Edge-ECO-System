@@ -320,28 +320,106 @@ class LEMakeNasDbClient {
         return $decoded;
     }
 
+    /**
+     * Validates a PostgREST JWT structure, expiration, and non-anonymous role claim.
+     * Fails closed if the JWT is missing, malformed, expired, or carries an anon role.
+     */
+    public static function validate_nas_jwt($token) {
+        if (!is_string($token) || trim($token) === '') {
+            return new WP_Error('nas_jwt_missing', 'TrueNAS database JWT is not configured.');
+        }
+        $parts = explode('.', trim($token));
+        if (count($parts) !== 3) {
+            return new WP_Error('nas_jwt_malformed', 'TrueNAS database JWT is malformed.');
+        }
+        $payload_b64 = strtr($parts[1], '-_', '+/');
+        $pad = strlen($payload_b64) % 4;
+        if ($pad > 0) {
+            $payload_b64 .= str_repeat('=', 4 - $pad);
+        }
+        $decoded = json_decode(base64_decode($payload_b64, true), true);
+        if (!is_array($decoded)) {
+            return new WP_Error('nas_jwt_malformed', 'TrueNAS database JWT payload could not be decoded.');
+        }
+        $role = strtolower(trim((string) ($decoded['role'] ?? '')));
+        if ($role === '' || in_array($role, array('anon', 'web_anon', 'public'), true)) {
+            return new WP_Error('nas_jwt_invalid_role', 'TrueNAS database JWT must not use an anonymous role.');
+        }
+        if (isset($decoded['exp'])) {
+            $exp = intval($decoded['exp']);
+            if ($exp <= (time() - 30)) {
+                return new WP_Error('nas_jwt_expired', 'TrueNAS database JWT has expired.');
+            }
+        }
+        return $decoded;
+    }
+
+    public static function is_approved_cloudflare_tunnel_url($url, $allowed_hosts = array('db.lenas.me', 'storage.lenas.me')) {
+        if (empty($url) || !is_string($url)) return false;
+        $trimmed = trim($url);
+        if ($trimmed === '' || $trimmed !== $url) return false;
+        $parts = function_exists('wp_parse_url') ? wp_parse_url($trimmed) : parse_url($trimmed);
+        if (!is_array($parts)) return false;
+        $scheme = isset($parts['scheme']) ? strtolower($parts['scheme']) : '';
+        if ($scheme !== 'https') return false;
+        if (!empty($parts['user']) || !empty($parts['pass'])) return false;
+        $host = isset($parts['host']) ? strtolower($parts['host']) : '';
+        if ($host === '') return false;
+        if (isset($parts['port']) && intval($parts['port']) !== 443) return false;
+        $allowed_lower = array_map('strtolower', (array) $allowed_hosts);
+        return in_array($host, $allowed_lower, true);
+    }
+
+    public function get_approved_cf_headers($url, $allowed_hosts = array('db.lenas.me', 'storage.lenas.me')) {
+        if (!self::is_approved_cloudflare_tunnel_url($url, $allowed_hosts)) {
+            return array();
+        }
+        $headers = array();
+        $cf_id = trim((string) $this->get_cf_id());
+        $cf_secret = trim((string) $this->get_cf_secret());
+        if ($cf_id !== '') $headers['CF-Access-Client-Id'] = $cf_id;
+        if ($cf_secret !== '') $headers['CF-Access-Client-Secret'] = $cf_secret;
+        return $headers;
+    }
+
+    private static function is_loopback_url($url) {
+        $parts = function_exists('wp_parse_url') ? wp_parse_url((string) $url) : parse_url((string) $url);
+        $host = strtolower((string) ($parts['host'] ?? ''));
+        return in_array($host, array('127.0.0.1', 'localhost', '::1', 'host.docker.internal'), true);
+    }
+
     public function request_nas($endpoint, $method = 'GET', $body = null, $headers = array()) {
         $tunnel_url = rtrim(get_option('le_make_nas_tunnel_url', self::DEFAULT_TUNNEL_URL), '/');
         $url = $tunnel_url . '/' . ltrim($endpoint, '/');
 
-        $req_headers = array_merge(array(
-            'Accept'                  => 'application/json',
-            'Content-Type'            => 'application/json',
-            'Prefer'                  => 'return=representation',
-            'CF-Access-Client-Id'     => $this->get_cf_id(),
-            'CF-Access-Client-Secret' => $this->get_cf_secret()
-        ), $headers);
-
         $nas_jwt = $this->get_nas_token();
+        if (!isset($headers['Authorization'])) {
+            $jwt_check = self::validate_nas_jwt($nas_jwt);
+            if (is_wp_error($jwt_check)) {
+                $this->nas_authorization_error = $jwt_check->get_error_message();
+                return $jwt_check;
+            }
+        }
+
+        $req_headers = array_merge(
+            array(
+                'Accept'       => 'application/json',
+                'Content-Type' => 'application/json',
+                'Prefer'       => 'return=representation',
+            ),
+            $this->get_approved_cf_headers($url, array('db.lenas.me')),
+            $headers
+        );
+
         if (!empty($nas_jwt) && !isset($req_headers['Authorization'])) {
-            $req_headers['Authorization'] = 'Bearer ' . $nas_jwt;
+            $req_headers['Authorization'] = 'Bearer ' . trim($nas_jwt);
         }
 
         $args = array(
             'method'    => $method,
             'timeout'   => 10,
             'headers'   => $req_headers,
-            'sslverify' => true
+            'sslverify' => !self::is_loopback_url($url)
         );
 
         if ($body !== null) {
@@ -371,6 +449,7 @@ class LEMakeNasDbClient {
             $this->is_nas_online = true;
             $this->nas_authorization_error = null;
             set_transient('le_make_nas_online_status', 'online', 30);
+            update_option('le_make_last_successful_sync_at', gmdate('c'));
         }
 
         if ($status >= 400) {
@@ -382,19 +461,11 @@ class LEMakeNasDbClient {
     }
 
     /**
-     * Request app data through NAS first and fail over to Supabase service-role
-     * access only after NAS is unavailable or rejects this integration token.
-     * Callers must enforce WordPress capabilities before using this method.
+     * Request app data through TrueNAS PostgREST (authoritative ERP database).
+     * Never silently falls back to Supabase for auth or write operations.
      */
     public function request_portal_data($endpoint, $method = 'GET', $body = null, $headers = array()) {
-        if ($this->is_nas_online()) {
-            $nas = $this->request_nas($endpoint, $method, $body, $headers);
-            if (!is_wp_error($nas)) return $nas;
-            $code = $nas->get_error_code();
-            $is_auth_or_transport = in_array($code, array('nas_error_401', 'nas_error_403', 'db_connection_error'), true);
-            if (!$is_auth_or_transport) return $nas;
-        }
-        return $this->request_supabase($endpoint, $method, $body, $headers);
+        return $this->request_nas($endpoint, $method, $body, $headers);
     }
 
     private function ping_endpoint($url, $timeout = 2.5, $is_tunnel = true) {
@@ -403,15 +474,18 @@ class LEMakeNasDbClient {
             'redirection' => 1,
             'httpversion' => '1.1',
             'headers'     => array('Accept' => 'application/json'),
-            'sslverify'   => true
+            'sslverify'   => !self::is_loopback_url($url)
         );
 
         if ($is_tunnel) {
-            $args['headers']['CF-Access-Client-Id']     = $this->get_cf_id();
-            $args['headers']['CF-Access-Client-Secret'] = $this->get_cf_secret();
+            $args['headers'] = array_merge($args['headers'], $this->get_approved_cf_headers($url, array('db.lenas.me')));
+        }
+        $nas_jwt = $this->get_nas_token();
+        if (!empty($nas_jwt)) {
+            $args['headers']['Authorization'] = 'Bearer ' . trim($nas_jwt);
         }
 
-        $res = wp_remote_get($url . '/make_products?limit=1', $args);
+        $res = wp_remote_get(rtrim($url, '/') . '/make_products?select=id&limit=1', $args);
         if (is_wp_error($res)) {
             return false;
         }
@@ -422,97 +496,13 @@ class LEMakeNasDbClient {
         return ($code >= 200 && $code < 500 && !$this->is_gateway_denial($res, $code));
     }
 
+    /**
+     * Authoritative TrueNAS PostgREST request helper.
+     * Fails closed when TrueNAS is unreachable or credentials are invalid rather than
+     * silently serving or mutating stale Supabase data.
+     */
     private function request($endpoint, $method = 'GET', $body = null, $headers = array()) {
-        if (!$this->active_url) {
-            $this->resolve_active_endpoint();
-        }
-
-        $url = $this->active_url . '/' . ltrim($endpoint, '/');
-        if ($this->connection_tier === 'supabase' && strpos($url, '/rest/v1/') === false) {
-            $url = $this->active_url . '/rest/v1/' . ltrim($endpoint, '/');
-        }
-
-        $req_headers = array_merge(array(
-            'Accept'       => 'application/json',
-            'Content-Type' => 'application/json',
-            'Prefer'       => 'return=representation'
-        ), $headers);
-
-        if ($this->connection_tier === 'supabase') {
-            $anon_key = $this->get_anon_key();
-            if ($anon_key) {
-                $req_headers['apikey']        = $anon_key;
-                $req_headers['Authorization'] = 'Bearer ' . $anon_key;
-            }
-        }
-
-        if ($this->connection_tier === 'cloudflare_tunnel') {
-            $req_headers['CF-Access-Client-Id']     = $this->get_cf_id();
-            $req_headers['CF-Access-Client-Secret'] = $this->get_cf_secret();
-            $nas_jwt = $this->get_nas_token();
-            if (!empty($nas_jwt) && !isset($req_headers['Authorization'])) {
-                $req_headers['Authorization'] = 'Bearer ' . $nas_jwt;
-            }
-        }
-
-        $args = array(
-            'method'    => $method,
-            'timeout'   => 15,
-            'headers'   => $req_headers,
-            'sslverify' => true
-        );
-
-        if ($body !== null) {
-            $args['body'] = is_string($body) ? $body : json_encode($body);
-        }
-
-        $res = wp_remote_request($url, $args);
-        $status = is_wp_error($res) ? 0 : wp_remote_retrieve_response_code($res);
-
-        // Authorization failures mean NAS answered but this client is not permitted.
-        // They may safely use Supabase fallback because PostgREST rejects before executing SQL.
-        $authorization_rejected = ($status === 401 || $status === 403) && !$this->is_gateway_denial($res, $status);
-        $gateway_or_transport_failure = ($status === 0 || $status === 530 || $status >= 500 || $this->is_gateway_denial($res, $status));
-        if (($authorization_rejected || $gateway_or_transport_failure) && $this->connection_tier === 'cloudflare_tunnel') {
-            $this->is_nas_online = $authorization_rejected;
-            $this->nas_authorization_error = $authorization_rejected ? 'NAS database authorization rejected (' . intval($status) . ').' : null;
-            set_transient('le_make_nas_online_status', $authorization_rejected ? 'online' : 'offline', 30);
-            
-            $supabase_url = get_option('le_make_supabase_url', self::DEFAULT_SUPABASE_URL);
-            $this->active_url = rtrim($supabase_url, '/');
-            $this->connection_tier = 'supabase';
-
-            // Retry against Supabase
-            $fallback_url = $this->active_url . '/rest/v1/' . ltrim($endpoint, '/');
-            $anon_key = $this->get_anon_key();
-            $req_headers['apikey']        = $anon_key;
-            $req_headers['Authorization'] = 'Bearer ' . $anon_key;
-            unset($req_headers['CF-Access-Client-Id'], $req_headers['CF-Access-Client-Secret']);
-            $args['headers'] = $req_headers;
-
-            $res = wp_remote_request($fallback_url, $args);
-            $status = is_wp_error($res) ? 0 : wp_remote_retrieve_response_code($res);
-        }
-
-        if (is_wp_error($res)) {
-            return new WP_Error('db_connection_error', $res->get_error_message());
-        }
-
-        $res_body = wp_remote_retrieve_body($res);
-        $decoded = json_decode($res_body, true);
-
-        if ($this->connection_tier === 'cloudflare_tunnel' && $status < 400) {
-            $this->is_nas_online = true;
-            $this->nas_authorization_error = null;
-            set_transient('le_make_nas_online_status', 'online', 30);
-        }
-
-        if ($status >= 400) {
-            $msg = isset($decoded['message']) ? $decoded['message'] : 'Database error (' . $status . ')';
-            return new WP_Error('db_error_' . $status, $msg, $decoded);
-        }
-
-        return $decoded;
+        return $this->request_nas($endpoint, $method, $body, $headers);
     }
 
     /**
@@ -1024,17 +1014,32 @@ class LEMakeNasDbClient {
         return $this->sanitize_for_role($order);
     }
 
+    private function preserve_nullable_price($value) {
+        return ($value !== null && $value !== '' && is_numeric($value)) ? floatval($value) : null;
+    }
+
+    private function rollback_created_order_on_nas($order_id) {
+        $order_id = intval($order_id);
+        if ($order_id <= 0) return;
+        foreach (array('make_order_items', 'make_order_payments', 'make_order_updates') as $table) {
+            $this->request_nas($table . '?order_id=eq.' . $order_id, 'DELETE');
+        }
+        $this->request_nas('make_orders?id=eq.' . $order_id, 'DELETE');
+    }
+
     /**
-     * Creates an order.
-     * If NAS is online: writes to NAS, then mirrors text data to Supabase.
-     * If NAS is offline: writes directly to Supabase and queues for NAS synchronization.
+     * Creates an order directly on TrueNAS PostgreSQL (authoritative ERP database).
+     * Enforces idempotency via outbox_operation_id / idempotency_key and order_number.
+     * Fails closed with observable pending/failed queue entry if TrueNAS is unreachable.
      */
     public function create_order($order_data, $items = array()) {
+        $idempotency_key = !empty($order_data['idempotency_key'])
+            ? sanitize_text_field($order_data['idempotency_key'])
+            : (!empty($order_data['outbox_operation_id']) ? sanitize_text_field($order_data['outbox_operation_id']) : null);
+
         $order_number = !empty($order_data['order_number'])
             ? sanitize_text_field($order_data['order_number'])
-            : (!empty($order_data['idempotency_key'])
-                ? sanitize_text_field($order_data['idempotency_key'])
-                : ('MAKE-' . date('Y') . '-' . wp_rand(100000, 999999)));
+            : ('MAKE-' . date('Y') . '-' . wp_rand(100000, 999999));
 
         $target_date = !empty($order_data['target_delivery_date']) 
             ? sanitize_text_field($order_data['target_delivery_date']) 
@@ -1058,12 +1063,28 @@ class LEMakeNasDbClient {
         $pdf_attachments = !empty($order_data['pdf_urls']) ? array_values(array_filter((array)$order_data['pdf_urls'])) : $invoice_attachments;
 
         $salesman_id = !empty($order_data['salesman_id']) ? intval($order_data['salesman_id']) : null;
-        if ($salesman_id !== null && $this->connection_tier === 'cloudflare_tunnel') {
-            $user_check = $this->request('users?id=eq.' . $salesman_id . '&select=id&limit=1', 'GET');
+        if ($salesman_id !== null) {
+            $user_check = $this->request_nas('users?id=eq.' . $salesman_id . '&select=id&limit=1', 'GET');
             if (is_wp_error($user_check) || empty($user_check)) {
                 $salesman_id = null;
             }
         }
+
+        // Preserve Product 2331 quarantine if present in items
+        $contains_2331 = false;
+        if (is_array($items)) {
+            foreach ($items as $it_check) {
+                if ((string)($it_check['product_code'] ?? '') === '2331' || strpos((string)($it_check['product_name'] ?? ''), '2331') !== false) {
+                    $contains_2331 = true;
+                    break;
+                }
+            }
+        }
+
+        $sale_price_val = $this->preserve_nullable_price($order_data['sale_price'] ?? null);
+        $final_price_val = isset($order_data['final_price']) && $order_data['final_price'] !== ''
+            ? $this->preserve_nullable_price($order_data['final_price'])
+            : $sale_price_val;
 
         $payload = array(
             'order_number'            => $order_number,
@@ -1079,9 +1100,9 @@ class LEMakeNasDbClient {
             'designer_name'           => sanitize_text_field($order_data['designer_name'] ?? 'Designer Review'),
             'salesman_id'             => $salesman_id,
             'salesperson_name'        => sanitize_text_field($order_data['salesperson_name'] ?? ''),
-            'status'                  => 'Placed',
+            'status'                  => $contains_2331 ? 'Awaiting Pricing Review' : 'Placed',
             'current_stage'           => 'Work in process',
-            'approval_status'         => 'awaiting_designer',
+            'approval_status'         => $contains_2331 ? 'pending_pricing_review' : 'awaiting_designer',
             'current_version'         => 1,
             'customer_id'             => $customer_id,
             'customer_name'           => $cust_name,
@@ -1093,84 +1114,85 @@ class LEMakeNasDbClient {
             'receiver_name'           => sanitize_text_field($order_data['receiver_name'] ?? ''),
             'receiver_phone'          => sanitize_text_field($order_data['receiver_phone'] ?? ''),
             'special_instructions'    => sanitize_textarea_field($order_data['special_instructions'] ?? ''),
-            'cost_price'              => floatval($order_data['cost_price'] ?? 0),
-            'sale_price'              => !empty($order_data['sale_price']) ? floatval($order_data['sale_price']) : null,
+            'cost_price'              => $contains_2331 ? null : $this->preserve_nullable_price($order_data['cost_price'] ?? 0),
+            'sale_price'              => $sale_price_val,
             'discount_type'           => !empty($order_data['discount_type']) ? sanitize_text_field($order_data['discount_type']) : null,
             'discount_value'          => isset($order_data['discount_value']) && $order_data['discount_value'] !== '' ? floatval($order_data['discount_value']) : null,
             'discount_amount'         => floatval($order_data['discount_amount'] ?? 0),
-            'final_price'             => isset($order_data['final_price']) && $order_data['final_price'] !== '' ? floatval($order_data['final_price']) : (!empty($order_data['sale_price']) ? floatval($order_data['sale_price']) : null),
+            'final_price'             => $final_price_val,
             'money_received'          => floatval($order_data['money_received'] ?? 0),
             'amount_due'              => floatval($order_data['amount_due'] ?? 0),
             'payment_status'          => sanitize_text_field($order_data['payment_status'] ?? 'unpaid'),
-            'production_hold'         => !empty($order_data['production_hold']),
-            'hold_reason'             => !empty($order_data['hold_reason']) ? sanitize_text_field($order_data['hold_reason']) : null,
-            'admin_approval_status'   => sanitize_text_field($order_data['admin_approval_status'] ?? 'none'),
+            'production_hold'         => $contains_2331 ? true : !empty($order_data['production_hold']),
+            'hold_reason'             => $contains_2331
+                ? 'Product 2331 unverified source cost anomaly quarantined; requires administrative pricing review before approval.'
+                : (!empty($order_data['hold_reason']) ? sanitize_text_field($order_data['hold_reason']) : null),
+            'admin_approval_status'   => $contains_2331 ? 'pending_review' : sanitize_text_field($order_data['admin_approval_status'] ?? 'none'),
             'invoice_attachment_urls' => $invoice_attachments,
             'pdf_urls'                => $pdf_attachments,
-            'is_approved'             => true,
-            'created_at'              => current_time('mysql', 1)
+            'is_approved'             => false,
+            'created_at'              => current_time('mysql', 1),
+            'updated_at'              => current_time('mysql', 1)
         );
-
-        // CANONICAL PRIMARY WRITE: Attempt Supabase Cloud first
-        $sb_res = $this->create_order_on_supabase($payload, $items, false);
-        if (!is_wp_error($sb_res) && !empty($sb_res['success'])) {
-            $order_id = $sb_res['id'];
-
-            // Asynchronously / secondary mirror to TrueNAS if online (non-blocking)
-            $this->mirror_order_to_nas($payload, $items, $order_id);
-
-            return array(
-                'success'             => true,
-                'id'                  => $order_id,
-                'order_number'        => $order_number,
-                'status'              => 'persisted',
-                'canonical_authority' => 'supabase',
-                'persisted_canonical' => true,
-                'data_source'         => 'supabase_canonical'
-            );
+        if (!empty($idempotency_key)) {
+            $payload['outbox_operation_id'] = $idempotency_key;
         }
 
-        // FALLBACK BUFFER WRITE: Supabase Cloud unavailable, buffer locally to TrueNAS
+        // CANONICAL PRIMARY WRITE: TrueNAS PostgreSQL is the sole authoritative ERP database.
         $nas_res = $this->create_order_on_nas($payload, $items);
         if (!is_wp_error($nas_res) && !empty($nas_res['success'])) {
-            // Enqueue into durable WordPress retry queue for replay to Supabase
-            $queue = get_option('le_make_pending_orders_to_supabase', array());
-            $queue[] = array(
-                'payload'    => self::sanitize_log_data($payload),
-                'items'      => $items,
-                'created_at' => time()
-            );
-            update_option('le_make_pending_orders_to_supabase', $queue);
-
             return array(
                 'success'             => true,
                 'id'                  => $nas_res['id'],
-                'order_number'        => $order_number,
-                'status'              => 'buffered',
-                'canonical_authority' => 'buffered_nas',
-                'persisted_canonical' => false,
-                'data_source'         => 'nas_buffer',
-                'warning'             => 'Order buffered to local storage; canonical cloud synchronization pending.'
+                'order_number'        => $nas_res['order_number'],
+                'deduplicated'        => !empty($nas_res['deduplicated']),
+                'status'              => 'persisted',
+                'canonical_authority' => 'nas',
+                'persisted_canonical' => true,
+                'data_source'         => 'nas_primary',
+                'idempotency_key'     => $idempotency_key
             );
         }
 
-        // Both database targets failed
-        $sb_err = is_wp_error($sb_res) ? $sb_res->get_error_message() : 'Supabase write rejected';
-        $nas_err = is_wp_error($nas_res) ? $nas_res->get_error_message() : 'NAS buffer write rejected';
+        $nas_err_code = is_wp_error($nas_res) ? (string) $nas_res->get_error_code() : 'nas_write_failed';
+        $nas_err_msg = is_wp_error($nas_res) ? $nas_res->get_error_message() : 'TrueNAS rejected the order write.';
+        $is_nas_outage = in_array($nas_err_code, array('nas_error_500', 'nas_error_502', 'nas_error_503', 'nas_error_504', 'http_request_failed', 'db_connection_error'), true);
 
-        // Preserve failed order in durable dead-letter queue for administrator recovery
-        $failed_queue = get_option('le_make_durable_failed_orders', array());
-        $failed_queue[] = array(
-            'order_number' => $order_number,
-            'payload'      => self::sanitize_log_data($payload),
-            'items'        => $items,
-            'errors'       => array('supabase' => $sb_err, 'nas' => $nas_err),
-            'timestamp'    => time(),
-            'status'       => 'FAILED_ESCALATED'
-        );
-        update_option('le_make_durable_failed_orders', $failed_queue);
+        if ($is_nas_outage) {
+            // Preserve intact business payload in durable recovery queue for replay when TrueNAS returns,
+            // and fail closed so callers never mistake an unsynced order for a canonical TrueNAS save.
+            $failed_queue = get_option('le_make_durable_failed_orders', array());
+            if (!is_array($failed_queue)) $failed_queue = array();
+            $already_queued = false;
+            foreach ($failed_queue as $entry) {
+                if (is_array($entry) && (
+                    (!empty($idempotency_key) && ($entry['idempotency_key'] ?? '') === $idempotency_key) ||
+                    ($entry['order_number'] ?? '') === $order_number
+                )) {
+                    $already_queued = true;
+                    break;
+                }
+            }
+            if (!$already_queued) {
+                $failed_queue[] = array(
+                    'order_number'    => $order_number,
+                    'idempotency_key' => $idempotency_key,
+                    'payload'         => $payload,
+                    'items'           => $items,
+                    'errors'          => array('nas' => self::sanitize_log_data($nas_err_msg)),
+                    'timestamp'       => time(),
+                    'status'          => 'PENDING_NAS_RECOVERY'
+                );
+                update_option('le_make_durable_failed_orders', $failed_queue);
+            }
+            return new WP_Error(
+                'nas_unavailable',
+                'TrueNAS ERP database is currently unreachable (' . esc_html($nas_err_msg) . '). Order was NOT confirmed on the server and has been queued for retry.',
+                array('status' => 503, 'queued_for_retry' => true, 'order_number' => $order_number, 'idempotency_key' => $idempotency_key)
+            );
+        }
 
-        return new WP_Error('order_creation_failed', 'Failed to persist order: Cloud (' . esc_html($sb_err) . '), NAS (' . esc_html($nas_err) . '). Order preserved in durable recovery queue.');
+        return new WP_Error($nas_err_code, 'TrueNAS rejected order creation: ' . $nas_err_msg);
     }
 
     /**
@@ -1208,22 +1230,88 @@ class LEMakeNasDbClient {
     }
 
     /**
-     * Writes order directly to TrueNAS PostgREST container
+     * Writes order directly to TrueNAS PostgREST container with idempotency and rollback safety.
      */
     public function create_order_on_nas($payload, $items = array()) {
+        $idempotency_key = !empty($payload['outbox_operation_id']) ? (string) $payload['outbox_operation_id'] : '';
+        $order_number = (string) ($payload['order_number'] ?? '');
+
+        // 1. Idempotency lookup by outbox_operation_id (migration 094)
+        if ($idempotency_key !== '') {
+            $existing = $this->request_nas(
+                'make_orders?outbox_operation_id=eq.' . rawurlencode($idempotency_key) . '&select=id,order_number&limit=1',
+                'GET'
+            );
+            if (!is_wp_error($existing) && !empty($existing[0]['id'])) {
+                return array(
+                    'success'      => true,
+                    'id'           => intval($existing[0]['id']),
+                    'order_number' => (string) ($existing[0]['order_number'] ?? $order_number),
+                    'deduplicated' => true
+                );
+            }
+            // Strip outbox_operation_id cleanly only if database schema does not yet have migration 094
+            if (is_wp_error($existing) && stripos($existing->get_error_message(), 'outbox_operation_id') !== false) {
+                unset($payload['outbox_operation_id']);
+                $idempotency_key = '';
+            }
+        }
+
+        // 2. Stable order_number duplicate check
+        if ($order_number !== '') {
+            $by_num = $this->request_nas(
+                'make_orders?order_number=eq.' . rawurlencode($order_number) . '&select=id,order_number&limit=1',
+                'GET'
+            );
+            if (is_wp_error($by_num)) {
+                return $by_num;
+            }
+            if (!empty($by_num[0]['id'])) {
+                return array(
+                    'success'      => true,
+                    'id'           => intval($by_num[0]['id']),
+                    'order_number' => (string) $by_num[0]['order_number'],
+                    'deduplicated' => true
+                );
+            }
+        }
+
         $order_res = $this->request_nas('make_orders', 'POST', $payload);
+        if (is_wp_error($order_res) && $idempotency_key !== '' && stripos($order_res->get_error_message(), 'outbox_operation_id') !== false) {
+            unset($payload['outbox_operation_id']);
+            $order_res = $this->request_nas('make_orders', 'POST', $payload);
+        }
         if (is_wp_error($order_res)) {
+            // Recover gracefully if concurrent retry hit unique index (409 Conflict)
+            if ($idempotency_key !== '') {
+                $existing = $this->request_nas(
+                    'make_orders?outbox_operation_id=eq.' . rawurlencode($idempotency_key) . '&select=id,order_number&limit=1',
+                    'GET'
+                );
+                if (!is_wp_error($existing) && !empty($existing[0]['id'])) {
+                    return array(
+                        'success'      => true,
+                        'id'           => intval($existing[0]['id']),
+                        'order_number' => (string) ($existing[0]['order_number'] ?? $order_number),
+                        'deduplicated' => true
+                    );
+                }
+            }
             return $order_res;
         }
 
         $created_order = is_array($order_res) && !empty($order_res) ? $order_res[0] : array();
-        $order_id = $created_order['id'] ?? null;
+        $order_id = !empty($created_order['id']) ? intval($created_order['id']) : null;
+        if (!$order_id) {
+            return new WP_Error('nas_order_id_missing', 'Order insert succeeded without returning an order ID.');
+        }
 
-        if ($order_id && !empty($items) && is_array($items)) {
+        if (!empty($items) && is_array($items)) {
             $items_payload = array();
             foreach ($items as $item) {
                 $is_cust = !empty($item['is_customized']);
                 $dim_text = $item['dimensions_text'] ?? $item['size_label'] ?? null;
+                $is_2331_item = (string)($item['product_code'] ?? '') === '2331' || strpos((string)($item['product_name'] ?? ''), '2331') !== false;
                 $items_payload[] = array(
                     'order_id'          => $order_id,
                     'product_id'        => !empty($item['product_id']) ? intval($item['product_id']) : null,
@@ -1236,9 +1324,9 @@ class LEMakeNasDbClient {
                     'size_label'        => sanitize_text_field($dim_text ?? ''),
                     'color_name'        => sanitize_text_field($item['color_name'] ?? ''),
                     'quantity'          => intval($item['quantity'] ?? 1),
-                    'salesperson_note'  => sanitize_textarea_field($item['notes'] ?? ''),
-                    'item_cost_price'   => floatval($item['item_cost_price'] ?? 0),
-                    'item_sale_price'   => !empty($item['item_sale_price']) ? floatval($item['item_sale_price']) : null,
+                    'salesperson_note'  => sanitize_textarea_field($item['notes'] ?? ($item['salesperson_note'] ?? '')),
+                    'item_cost_price'   => $is_2331_item ? null : $this->preserve_nullable_price($item['item_cost_price'] ?? 0),
+                    'item_sale_price'   => $this->preserve_nullable_price($item['item_sale_price'] ?? null),
                     'discount_type'     => !empty($item['discount_type']) ? sanitize_text_field($item['discount_type']) : null,
                     'discount_value'    => isset($item['discount_value']) && $item['discount_value'] !== '' ? floatval($item['discount_value']) : null,
                     'discount_amount'   => floatval($item['discount_amount'] ?? 0),
@@ -1252,27 +1340,71 @@ class LEMakeNasDbClient {
             }
 
             if (!empty($items_payload)) {
-                $this->request_nas('make_order_items', 'POST', $items_payload);
+                $items_res = $this->request_nas('make_order_items', 'POST', $items_payload);
+                if (is_wp_error($items_res)) {
+                    $this->rollback_created_order_on_nas($order_id);
+                    return new WP_Error('nas_order_items_failed', 'Order creation rolled back because items could not be saved: ' . $items_res->get_error_message());
+                }
             }
         }
 
-        if ($order_id && !empty($payload['money_received']) && floatval($payload['money_received']) > 0) {
+        if (!empty($payload['money_received']) && floatval($payload['money_received']) > 0) {
             $pay_row = array(
                 'order_id'       => $order_id,
                 'amount'         => floatval($payload['money_received']),
                 'payment_method' => 'CASH',
-                'reference'      => $payload['reference_bill_no'] ?? null,
+                'reference'      => $payload['reference_bill_no'] ?? 'INITIAL_PAYMENT',
                 'notes'          => 'Initial payment recorded at order placement',
                 'received_by'    => sanitize_text_field($payload['salesperson_name'] ?? 'Portal')
             );
-            $this->request_nas('make_order_payments', 'POST', $pay_row);
+            $pay_res = $this->request_nas('make_order_payments', 'POST', $pay_row);
+            if (is_wp_error($pay_res)) {
+                $this->rollback_created_order_on_nas($order_id);
+                return new WP_Error('nas_initial_payment_failed', 'Order creation rolled back because initial payment failed: ' . $pay_res->get_error_message());
+            }
         }
+
+        $this->request_nas('make_order_updates', 'POST', array(
+            'order_id'   => $order_id,
+            'status'     => $payload['status'] ?? 'Placed',
+            'stage'      => $payload['current_stage'] ?? 'Work in process',
+            'note'       => 'Order created from Sales Portal',
+            'updated_by' => sanitize_text_field($payload['salesperson_name'] ?? 'Portal')
+        ));
 
         return array(
             'success'      => true,
             'id'           => $order_id,
-            'order_number' => $payload['order_number']
+            'order_number' => $payload['order_number'],
+            'deduplicated' => false
         );
+    }
+
+    /**
+     * Replays durable failed/queued orders to TrueNAS idempotently when NAS returns online.
+     */
+    public function sync_durable_failed_orders_to_nas() {
+        $queue = get_option('le_make_durable_failed_orders', array());
+        if (empty($queue) || !is_array($queue)) {
+            return 0;
+        }
+        $recovered = 0;
+        $remaining = array();
+        foreach ($queue as $entry) {
+            if (!is_array($entry) || empty($entry['payload'])) {
+                continue;
+            }
+            $payload = $entry['payload'];
+            $items = is_array($entry['items'] ?? null) ? $entry['items'] : array();
+            $res = $this->create_order_on_nas($payload, $items);
+            if (!is_wp_error($res) && !empty($res['success'])) {
+                $recovered++;
+            } else {
+                $remaining[] = $entry;
+            }
+        }
+        update_option('le_make_durable_failed_orders', $remaining);
+        return $recovered;
     }
 
     /**
@@ -1924,67 +2056,229 @@ class LEMakeNasDbClient {
         return $backfilled;
     }
 
-    public function approve_order_version($order_id, $version_number, $approved_by, $comments = '') {
+    public function approve_order_version($order_id, $version_number, $approved_by, $comments = '', $is_admin = false, $expected_updated_at = null, $expected_version = null) {
+        $order_id = intval($order_id);
+        $existing_res = $this->request_nas(
+            'make_orders?id=eq.' . $order_id . '&select=id,status,approval_status,current_version,updated_at,amount_due,production_hold,admin_approval_status,sale_price,cost_price&limit=1',
+            'GET'
+        );
+        if (is_wp_error($existing_res)) return $existing_res;
+        if (empty($existing_res[0])) return new WP_Error('not_found', 'Order not found.');
+        $order = $existing_res[0];
+
+        $status_norm = strtolower(trim((string) ($order['status'] ?? '')));
+        $approval_norm = strtolower(trim((string) ($order['approval_status'] ?? '')));
+        if ($status_norm === 'cancelled' || $status_norm === 'canceled' || $approval_norm === 'cancelled') {
+            return new WP_Error('order_cancelled', 'Cannot approve a cancelled order.');
+        }
+        if ($approval_norm === 'pending_pricing_review') {
+            return new WP_Error('pricing_review_required', 'This order is on Pricing Review Hold (Product 2331) and requires desktop administrative pricing-review override.');
+        }
+        $due_amount = floatval($order['amount_due'] ?? 0);
+        $has_admin_release = (($order['admin_approval_status'] ?? '') === 'approved');
+        if (($due_amount > 0 || !empty($order['production_hold'])) && !$is_admin && !$has_admin_release) {
+            return new WP_Error(
+                'production_hold',
+                'Cannot approve order with outstanding balance (৳' . number_format($due_amount) . '). Request Administrator approval first.',
+                array('amount_due' => $due_amount, 'production_hold' => true)
+            );
+        }
+        if ($expected_version !== null && intval($order['current_version'] ?? 1) !== intval($expected_version)) {
+            return new WP_Error('order_conflict', 'Conflict: Order version has changed since you loaded it. Refresh and retry.');
+        }
+        if (!empty($expected_updated_at) && !empty($order['updated_at']) && (string) $order['updated_at'] !== (string) $expected_updated_at) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified by another user. Refresh and retry.');
+        }
+
+        $now = gmdate('c');
         $payload = array(
             'approval_status'  => 'sales_approved',
             'approved_version' => intval($version_number),
             'approved_by'      => sanitize_text_field($approved_by),
-            'approved_at'      => current_time('mysql', 1),
+            'approved_at'      => $now,
             'status'           => 'Placed',
-            'is_approved'      => true
+            'is_approved'      => true,
+            'updated_at'       => $now
         );
 
-        $update_row = array(
-            'order_id'   => intval($order_id),
-            'status'     => 'Placed',
-            'note'       => 'Version v' . $version_number . ' approved by ' . $approved_by . '. ' . $comments,
-            'updated_by' => sanitize_text_field($approved_by)
-        );
-
-        $res = $this->request('make_orders?id=eq.' . intval($order_id), 'PATCH', $payload);
+        $filter = 'make_orders?id=eq.' . $order_id;
+        if (!empty($expected_updated_at)) {
+            $filter .= '&updated_at=eq.' . rawurlencode((string) $expected_updated_at);
+        }
+        $res = $this->request_nas($filter, 'PATCH', $payload);
         if (is_wp_error($res)) {
             return $res;
         }
-
-        $this->request('make_order_updates', 'POST', $update_row);
-
-        // Mirror to Supabase if NAS is active tier
-        if ($this->connection_tier === 'cloudflare_tunnel') {
-            $this->request_supabase('make_orders?id=eq.' . intval($order_id), 'PATCH', $payload);
-            $this->request_supabase('make_order_updates', 'POST', $update_row);
+        if (!empty($expected_updated_at) && (empty($res) || !is_array($res))) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified concurrently during approval. Refresh and retry.');
         }
 
-        return array('success' => true, 'version' => $version_number);
+        $update_row = array(
+            'order_id'   => $order_id,
+            'status'     => 'Placed',
+            'note'       => 'Version v' . intval($version_number) . ' approved by ' . sanitize_text_field($approved_by) . '. ' . sanitize_textarea_field($comments),
+            'updated_by' => sanitize_text_field($approved_by)
+        );
+        $this->request_nas('make_order_updates', 'POST', $update_row);
+        $this->request_nas('make_order_approvals', 'POST', array(
+            'order_id'        => $order_id,
+            'version_number'  => intval($version_number),
+            'action'          => 'approved',
+            'acted_by'        => sanitize_text_field($approved_by),
+            'user_role'       => $is_admin ? 'admin' : 'salesperson',
+            'notes_or_reason' => sanitize_textarea_field($comments ?: 'Approved via Sales Portal')
+        ));
+
+        return array('success' => true, 'version' => intval($version_number), 'updated_at' => $now);
     }
 
-    public function reject_order_version($order_id, $version_number, $rejected_by, $reason = '') {
+    public function reject_order_version($order_id, $version_number, $rejected_by, $reason = '', $expected_updated_at = null, $expected_version = null) {
+        $order_id = intval($order_id);
+        $existing_res = $this->request_nas('make_orders?id=eq.' . $order_id . '&select=id,status,approval_status,current_version,updated_at&limit=1', 'GET');
+        if (is_wp_error($existing_res)) return $existing_res;
+        if (empty($existing_res[0])) return new WP_Error('not_found', 'Order not found.');
+        $order = $existing_res[0];
+
+        if (strtolower(trim((string) ($order['status'] ?? ''))) === 'cancelled' || strtolower(trim((string) ($order['approval_status'] ?? ''))) === 'cancelled') {
+            return new WP_Error('order_cancelled', 'Cannot reject a cancelled order.');
+        }
+        if ($expected_version !== null && intval($order['current_version'] ?? 1) !== intval($expected_version)) {
+            return new WP_Error('order_conflict', 'Conflict: Order version changed since you loaded it. Refresh and retry.');
+        }
+        if (!empty($expected_updated_at) && !empty($order['updated_at']) && (string) $order['updated_at'] !== (string) $expected_updated_at) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified by another user. Refresh and retry.');
+        }
+
+        $now = gmdate('c');
         $payload = array(
             'approval_status'  => 'rejected',
             'rejection_reason' => sanitize_textarea_field($reason),
-            'status'           => 'Awaiting Pricing'
+            'status'           => 'Awaiting Pricing',
+            'updated_at'       => $now
         );
 
-        $update_row = array(
-            'order_id'   => intval($order_id),
-            'status'     => 'Revision Requested',
-            'note'       => 'Version v' . $version_number . ' rejected by ' . $rejected_by . '. Reason: ' . $reason,
-            'updated_by' => sanitize_text_field($rejected_by)
-        );
-
-        $res = $this->request('make_orders?id=eq.' . intval($order_id), 'PATCH', $payload);
+        $filter = 'make_orders?id=eq.' . $order_id;
+        if (!empty($expected_updated_at)) {
+            $filter .= '&updated_at=eq.' . rawurlencode((string) $expected_updated_at);
+        }
+        $res = $this->request_nas($filter, 'PATCH', $payload);
         if (is_wp_error($res)) {
             return $res;
         }
-
-        $this->request('make_order_updates', 'POST', $update_row);
-
-        // Mirror to Supabase if NAS is active tier
-        if ($this->connection_tier === 'cloudflare_tunnel') {
-            $this->request_supabase('make_orders?id=eq.' . intval($order_id), 'PATCH', $payload);
-            $this->request_supabase('make_order_updates', 'POST', $update_row);
+        if (!empty($expected_updated_at) && (empty($res) || !is_array($res))) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified concurrently. Refresh and retry.');
         }
 
-        return array('success' => true);
+        $update_row = array(
+            'order_id'   => $order_id,
+            'status'     => 'Revision Requested',
+            'note'       => 'Version v' . intval($version_number) . ' rejected by ' . sanitize_text_field($rejected_by) . '. Reason: ' . sanitize_textarea_field($reason),
+            'updated_by' => sanitize_text_field($rejected_by)
+        );
+        $this->request_nas('make_order_updates', 'POST', $update_row);
+
+        return array('success' => true, 'updated_at' => $now);
+    }
+
+    /**
+     * Safely cancels a MAKE order on TrueNAS without deleting records or corrupting financials.
+     */
+    public function cancel_order($order_id, $reason, $actor_name, $actor_role, $is_admin = false, $expected_updated_at = null, $expected_version = null) {
+        $order_id = intval($order_id);
+        $clean_reason = trim(sanitize_textarea_field($reason));
+        if (strlen($clean_reason) < 3) {
+            return new WP_Error('invalid_reason', 'A cancellation reason (at least 3 characters) is required.');
+        }
+
+        $existing_res = $this->request_nas('make_orders?id=eq.' . $order_id . '&select=*&limit=1', 'GET');
+        if (is_wp_error($existing_res)) return $existing_res;
+        if (empty($existing_res[0])) return new WP_Error('not_found', 'Order not found.');
+        $order = $existing_res[0];
+
+        $status_norm = strtolower(trim((string) ($order['status'] ?? '')));
+        $approval_norm = strtolower(trim((string) ($order['approval_status'] ?? '')));
+        if ($status_norm === 'cancelled' || $status_norm === 'canceled' || $approval_norm === 'cancelled') {
+            return new WP_Error('already_cancelled', 'Order is already cancelled.');
+        }
+        if ($status_norm === 'delivered' || $status_norm === 'completed') {
+            return new WP_Error('delivered_terminal', 'Delivered orders cannot be cancelled.');
+        }
+
+        $post_prod = array('production on going', 'in production', 'primary qc', 'color ongoing', 'color ongoing (oven)', 'qc final', 'packaging', 'ready to ship', 'delivered', 'welding', 'painting', 'ready for dispatch');
+        if (in_array($status_norm, $post_prod, true) && !$is_admin) {
+            return new WP_Error('forbidden_stage', 'Only Administrators can cancel orders after production has started.');
+        }
+        $has_posted_bill = !empty($order['bill_id']);
+        if (!$has_posted_bill && !empty($order['reference_bill_no'])) {
+            $bill_check = $this->request_nas('bills?invoice_number=eq.' . rawurlencode(trim((string) $order['reference_bill_no'])) . '&select=id&limit=1', 'GET');
+            if (!is_wp_error($bill_check) && !empty($bill_check[0]['id'])) {
+                $has_posted_bill = true;
+            }
+        }
+        if (!$is_admin && (floatval($order['money_received'] ?? 0) > 0 || $has_posted_bill)) {
+            return new WP_Error('financial_admin_required', 'Orders with recorded payments or linked bills require Administrator authorization to cancel.');
+        }
+        if ($expected_version !== null && intval($order['current_version'] ?? 1) !== intval($expected_version)) {
+            return new WP_Error('order_conflict', 'Conflict: Order version changed since you loaded it. Refresh and retry.');
+        }
+        if (!empty($expected_updated_at) && !empty($order['updated_at']) && (string) $order['updated_at'] !== (string) $expected_updated_at) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified by another user. Refresh and retry.');
+        }
+
+        $now = gmdate('c');
+        $custom_details = is_array($order['custom_details'] ?? null) ? $order['custom_details'] : array();
+        $custom_details['cancellation'] = array(
+            'actor_name'      => sanitize_text_field($actor_name),
+            'actor_role'      => sanitize_text_field($actor_role),
+            'timestamp'       => $now,
+            'reason'          => $clean_reason,
+            'previous_status' => $order['status'] ?? null,
+            'source'          => 'wordpress_portal'
+        );
+
+        $patch = array(
+            'status'           => 'Cancelled',
+            'current_stage'    => 'Cancelled',
+            'approval_status'  => 'cancelled',
+            'is_approved'      => false,
+            'production_hold'  => false,
+            'rejection_reason' => $clean_reason,
+            'custom_details'   => $custom_details,
+            'updated_at'       => $now
+        );
+        $filter = 'make_orders?id=eq.' . $order_id;
+        if (!empty($expected_updated_at)) {
+            $filter .= '&updated_at=eq.' . rawurlencode((string) $expected_updated_at);
+        }
+        $res = $this->request_nas($filter, 'PATCH', $patch);
+        if (is_wp_error($res)) return $res;
+        if (!empty($expected_updated_at) && (empty($res) || !is_array($res))) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified concurrently while cancelling. Refresh and retry.');
+        }
+
+        $this->request_nas('make_order_alteration_log', 'POST', array(
+            'order_id'    => $order_id,
+            'altered_by'  => sanitize_text_field($actor_name),
+            'user_role'   => sanitize_text_field($actor_role),
+            'field_name'  => 'status',
+            'old_value'   => (string) ($order['status'] ?? ''),
+            'new_value'   => 'Cancelled',
+            'reason'      => $clean_reason,
+            'altered_at'  => $now
+        ));
+        $this->request_nas('make_order_updates', 'POST', array(
+            'order_id'   => $order_id,
+            'status'     => 'Cancelled',
+            'stage'      => 'Cancelled',
+            'note'       => 'Order cancelled via Sales Portal by ' . sanitize_text_field($actor_name) . ' (' . sanitize_text_field($actor_role) . '). Reason: ' . $clean_reason,
+            'updated_by' => sanitize_text_field($actor_name) . ' (' . sanitize_text_field($actor_role) . ')'
+        ));
+
+        return array(
+            'success'    => true,
+            'status'     => 'Cancelled',
+            'updated_at' => $now
+        );
     }
 
     public function get_version_diff($order_id, $v_from, $v_to) {
@@ -2032,16 +2326,18 @@ class LEMakeNasDbClient {
     }
 
     /**
-     * Look up a user in TrueNAS PostgreSQL users table by username or email
+     * Look up a user profile in TrueNAS PostgreSQL users table by username or email.
+     * STRICTLY excludes password_hash and auth_id (least-privilege PostgREST column allowlist).
      */
     public function get_user_by_login($login) {
-        $login_clean = trim($login);
-        if (empty($login_clean)) {
+        $login_clean = trim((string) $login);
+        if ($login_clean === '') {
             return null;
         }
 
-        $endpoint = 'users?or=(username.eq.' . urlencode($login_clean) . ',email.eq.' . urlencode($login_clean) . ')&select=*,user_groups(*)&limit=1';
-        $res = $this->request($endpoint, 'GET');
+        $select = 'id,username,full_name,role,is_active,group_id,email,phone,user_groups(id,name,description,permissions,is_active)';
+        $endpoint = 'users?or=(username.eq.' . rawurlencode($login_clean) . ',email.eq.' . rawurlencode($login_clean) . ')&select=' . $select . '&limit=1';
+        $res = $this->request_nas($endpoint, 'GET');
         if (is_wp_error($res) || empty($res) || !is_array($res)) {
             return null;
         }
@@ -2050,7 +2346,76 @@ class LEMakeNasDbClient {
     }
 
     /**
-     * Query a single staff user by ID from TrueNAS / Supabase
+     * Authoritatively authenticate a staff user inside TrueNAS PostgreSQL via
+     * public.portal_authenticate_staff(p_login, p_password, p_client_ip, p_gateway_ip).
+     *
+     * Security guarantees:
+     *  - Password hashes never leave PostgreSQL.
+     *  - Fails closed (WP_Error) when TrueNAS is unreachable or the service JWT is invalid/expired.
+     *  - Never silently falls back to Supabase or legacy WordPress password hashes.
+     *  - Returns null when credentials are invalid or the account is inactive.
+     */
+    public function authenticate_user_by_login($login, $password, $client_ip = null, $gateway_ip = null) {
+        $login_clean = trim((string) $login);
+        $password_raw = (string) $password;
+        if ($login_clean === '' || $password_raw === '') {
+            return null;
+        }
+
+        $resolved_client_ip = $client_ip !== null && trim((string) $client_ip) !== ''
+            ? sanitize_text_field((string) $client_ip)
+            : sanitize_text_field((string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+        $resolved_gateway_ip = $gateway_ip !== null && trim((string) $gateway_ip) !== ''
+            ? sanitize_text_field((string) $gateway_ip)
+            : sanitize_text_field((string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+
+        $res = $this->request_nas('rpc/portal_authenticate_staff', 'POST', array(
+            'p_login'      => $login_clean,
+            'p_password'   => $password_raw,
+            'p_client_ip'  => $resolved_client_ip,
+            'p_gateway_ip' => $resolved_gateway_ip,
+        ));
+
+        if (is_wp_error($res)) {
+            return new WP_Error(
+                'nas_auth_unavailable',
+                'TrueNAS staff authentication boundary is unavailable: ' . $res->get_error_message(),
+                array('upstream_code' => $res->get_error_code())
+            );
+        }
+
+        if (is_array($res) && !empty($res[0]) && is_array($res[0])) {
+            // Strip any unexpected sensitive column defensively
+            unset($res[0]['password_hash'], $res[0]['auth_id']);
+            return $res[0];
+        }
+
+        return null;
+    }
+
+    /**
+     * Validate an LE-SOFT operator session token server-side via TrueNAS RPC
+     * public.erp_validate_operator_session(p_session_token).
+     */
+    public function validate_operator_session($session_token) {
+        $token = trim((string) $session_token);
+        if ($token === '') {
+            return new WP_Error('missing_operator_session', 'Operator session token is required.');
+        }
+        $res = $this->request_nas('rpc/erp_validate_operator_session', 'POST', array(
+            'p_session_token' => $token,
+        ));
+        if (is_wp_error($res)) {
+            return $res;
+        }
+        if (!is_array($res) || empty($res['valid']) || empty($res['user'])) {
+            return new WP_Error('invalid_operator_session', $res['message'] ?? 'Operator session is invalid or expired.');
+        }
+        return $res;
+    }
+
+    /**
+     * Query a single staff user profile by ID from TrueNAS (never requesting password_hash).
      */
     public function get_user_by_id($id) {
         $id = intval($id);
@@ -2058,8 +2423,9 @@ class LEMakeNasDbClient {
             return null;
         }
 
-        $endpoint = 'users?id=eq.' . $id . '&select=*,user_groups(*)&limit=1';
-        $res = $this->request($endpoint, 'GET');
+        $select = 'id,username,full_name,role,is_active,group_id,email,phone,user_groups(id,name,description,permissions,is_active)';
+        $endpoint = 'users?id=eq.' . $id . '&select=' . $select . '&limit=1';
+        $res = $this->request_nas($endpoint, 'GET');
         if (is_wp_error($res) || empty($res) || !is_array($res)) {
             return null;
         }
@@ -2068,11 +2434,12 @@ class LEMakeNasDbClient {
     }
 
     /**
-     * Query all staff members (Admins, Salespersons, Designers, Factory Managers)
+     * Query all active staff profiles from TrueNAS (never requesting password_hash).
      */
     public function get_all_staff_users() {
-        $endpoint = 'users?select=*,user_groups(*)&is_active=eq.1&order=id.asc';
-        $res = $this->request($endpoint, 'GET');
+        $select = 'id,username,full_name,role,is_active,group_id,email,phone,user_groups(id,name,description,permissions,is_active)';
+        $endpoint = 'users?select=' . $select . '&is_active=eq.1&order=id.asc';
+        $res = $this->request_nas($endpoint, 'GET');
         if (is_wp_error($res) || empty($res) || !is_array($res)) {
             return array();
         }
@@ -2146,26 +2513,67 @@ class LEMakeNasDbClient {
     /**
      * Record a production stage update with optional progress photo & notify stakeholders
      */
-    public function update_order_stage($order_id, $stage, $note, $photo_url, $updated_by, $user_role = 'factory_manager') {
+    public function update_order_stage($order_id, $stage, $note, $photo_url, $updated_by, $user_role = 'factory_manager', $expected_updated_at = null, $expected_version = null) {
         $order_id = intval($order_id);
         $clean_stage = sanitize_text_field($stage);
         $clean_note = sanitize_textarea_field($note);
         $clean_by = sanitize_text_field($updated_by);
 
-        // 1. Fetch current order to identify salesman & designer
-        $order = null;
-        $order_res = $this->request('make_orders?id=eq.' . $order_id . '&select=id,furniture_name,salesman_id,salesperson_name,designer_name,production_hold,admin_approval_status,amount_due', 'GET');
-        if (!is_wp_error($order_res) && !empty($order_res)) {
-            $order = $order_res[0];
+        // 1. Fetch current order to verify terminal state, production hold, and concurrency
+        $order_res = $this->request_nas('make_orders?id=eq.' . $order_id . '&select=id,status,approval_status,current_version,updated_at,furniture_name,salesman_id,salesperson_name,designer_name,production_hold,admin_approval_status,amount_due', 'GET');
+        if (is_wp_error($order_res)) {
+            return $order_res;
+        }
+        if (empty($order_res[0])) {
+            return new WP_Error('not_found', 'Order not found.');
+        }
+        $order = $order_res[0];
+
+        $status_norm = strtolower(trim((string) ($order['status'] ?? '')));
+        if ($status_norm === 'cancelled' || $status_norm === 'canceled' || strtolower(trim((string) ($order['approval_status'] ?? ''))) === 'cancelled') {
+            return new WP_Error('order_cancelled', 'Cannot advance production stage: Order has been cancelled.');
         }
 
         // Enforce Production Hold: If order is on hold and admin has not approved, reject transition
-        if ($order && !empty($order['production_hold']) && ($order['admin_approval_status'] ?? '') !== 'approved') {
+        if (!empty($order['production_hold']) && ($order['admin_approval_status'] ?? '') !== 'approved') {
             $due_msg = !empty($order['amount_due']) ? (' (Outstanding balance: ৳' . number_format(floatval($order['amount_due'])) . ')') : '';
             return new WP_Error('production_hold', 'Cannot advance production stage: Order is on Production Hold' . $due_msg . '. Administrator approval is required to proceed.');
         }
 
-        // 2. Insert make_order_updates
+        if ($expected_version !== null && intval($order['current_version'] ?? 1) !== intval($expected_version)) {
+            return new WP_Error('order_conflict', 'Conflict: Order version changed since you loaded it. Refresh and retry.');
+        }
+        if (!empty($expected_updated_at) && !empty($order['updated_at']) && (string) $order['updated_at'] !== (string) $expected_updated_at) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified by another user. Refresh and retry.');
+        }
+
+        $now = gmdate('c');
+
+        // 2. Update make_orders atomically first (with optimistic concurrency predicate if provided)
+        $order_update = array(
+            'status'        => $clean_stage,
+            'current_stage' => $clean_stage,
+            'updated_at'    => $now
+        );
+        if ($photo_url) {
+            $order_update['current_stage_photo'] = $photo_url;
+        }
+        if ($user_role === 'factory_manager' || strpos(strtolower($user_role), 'factory') !== false) {
+            $order_update['factory_manager_name'] = $clean_by;
+        }
+        $filter = 'make_orders?id=eq.' . $order_id;
+        if (!empty($expected_updated_at)) {
+            $filter .= '&updated_at=eq.' . rawurlencode((string) $expected_updated_at);
+        }
+        $upd_res = $this->request_nas($filter, 'PATCH', $order_update);
+        if (is_wp_error($upd_res)) {
+            return $upd_res;
+        }
+        if (!empty($expected_updated_at) && (empty($upd_res) || !is_array($upd_res))) {
+            return new WP_Error('order_conflict', 'Conflict: Order was modified concurrently while advancing stage. Refresh and retry.');
+        }
+
+        // 3. Insert make_order_updates timeline record
         $update_payload = array(
             'order_id'   => $order_id,
             'status'     => $clean_stage,
@@ -2175,29 +2583,9 @@ class LEMakeNasDbClient {
             'photo_urls' => $photo_url ? array($photo_url) : array(),
             'updated_by' => $clean_by . ' (' . ucwords(str_replace('_', ' ', $user_role)) . ')'
         );
-        $this->request('make_order_updates', 'POST', $update_payload);
+        $this->request_nas('make_order_updates', 'POST', $update_payload);
 
-        // 3. Update make_orders
-        $order_update = array(
-            'status'        => $clean_stage,
-            'current_stage' => $clean_stage,
-            'updated_at'    => current_time('mysql', 1)
-        );
-        if ($photo_url) {
-            $order_update['current_stage_photo'] = $photo_url;
-        }
-        if ($user_role === 'factory_manager' || strpos(strtolower($user_role), 'factory') !== false) {
-            $order_update['factory_manager_name'] = $clean_by;
-        }
-        $this->request('make_orders?id=eq.' . $order_id, 'PATCH', $order_update);
-
-        // 4. Mirror to Supabase if NAS is active tier
-        if ($this->connection_tier === 'cloudflare_tunnel') {
-            $this->request_supabase('make_order_updates', 'POST', $update_payload);
-            $this->request_supabase('make_orders?id=eq.' . $order_id, 'PATCH', $order_update);
-        }
-
-        // 5. Send Notifications to Salesman, Designer, and Admins
+        // 4. Send Notifications to Salesman, Designer, and Admins
         $furniture_name = $order ? $order['furniture_name'] : ('Order #' . $order_id);
         $notif_title = 'Stage Update: ' . $furniture_name . ' → ' . $clean_stage;
         $notif_msg = $clean_by . ' updated order #' . $order_id . ' to "' . $clean_stage . '".' . ($clean_note ? (' Note: ' . $clean_note) : '') . ($photo_url ? ' [Photo Attached]' : '');
@@ -2220,9 +2608,10 @@ class LEMakeNasDbClient {
         );
 
         return array(
-            'success'   => true,
-            'stage'     => $clean_stage,
-            'photo_url' => $photo_url
+            'success'    => true,
+            'stage'      => $clean_stage,
+            'photo_url'  => $photo_url,
+            'updated_at' => $now
         );
     }
 
@@ -2520,13 +2909,16 @@ class LEMakeNasDbClient {
             }
         }
 
+        if ($nas_role === 'auditor' || $nas_role === 'make_auditor' || stripos($group_name, 'auditor') !== false) {
+            return 'make_auditor';
+        }
         if ($nas_role === 'superadmin' || $nas_role === 'admin' || stripos($group_name, 'admin') !== false) {
             return 'administrator';
         }
-        if (stripos($group_name, 'designer') !== false || !empty($group_perms['set_make_cost_price']) || !empty($group_perms['set_make_sale_price'])) {
+        if (in_array($nas_role, array('furniture_designer', 'furniture designer', 'designer', 'make_designer'), true) || stripos($group_name, 'designer') !== false || !empty($group_perms['set_make_cost_price']) || !empty($group_perms['set_make_sale_price'])) {
             return 'make_designer';
         }
-        if (stripos($group_name, 'factory') !== false || !empty($group_perms['update_production_status']) || !empty($group_perms['upload_production_photos'])) {
+        if (in_array($nas_role, array('factory_manager', 'factory manager', 'make_factory_manager', 'factory'), true) || stripos($group_name, 'factory') !== false || !empty($group_perms['update_production_status']) || !empty($group_perms['upload_production_photos'])) {
             return 'make_factory_manager';
         }
         return 'make_salesperson';

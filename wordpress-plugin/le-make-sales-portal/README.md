@@ -1,6 +1,9 @@
 # LE-SOFT MAKE — WordPress Sales & Furniture Design Portal Plugin
 
-A fully featured, high-performance WordPress plugin for **LE-SOFT (Leading Edge ERP)** providing an interactive production and sales portal connected directly through **Cloudflare Tunnel (`https://db.lenas.me`)** to the TrueNAS PostgreSQL container with automatic Supabase Cloud failover backup.
+A fully featured, high-performance WordPress plugin for **LE-SOFT (Leading Edge ERP)** providing an interactive production and sales portal connected directly through **Cloudflare Tunnel (`https://db.lenas.me`)** to the authoritative **TrueNAS PostgreSQL / PostgREST** ERP database.
+
+> [!IMPORTANT]
+> **Live Hostinger Production Divergence (`portal.leadingedge.com.bd`):** Live production runs **`le-make-sales-portal` v1.8.21** alongside **`le-portal-core` v1.2.15**, whereas this repository tree is based on **v1.8.15** with full TrueNAS-primary & `portal_authenticate_staff` hardening applied and locally verified. **Never overwrite live v1.8.21 directly with this v1.8.15 package** — forward-port the verified auth/sync/concurrency changes onto live v1.8.21 + `le-portal-core` v1.2.15 during Stage C deployment (see [`docs/MAKE_PORTAL_SYNC_CONTRACT.md`](../../docs/MAKE_PORTAL_SYNC_CONTRACT.md)).
 
 ---
 
@@ -45,10 +48,15 @@ A fully featured, high-performance WordPress plugin for **LE-SOFT (Leading Edge 
    - Side-by-Side Version Diff Viewer highlighting modified dimensions, specifications, and prices.
    - One-click **Approve Version** or **Request Revision** with feedback.
 
-8. **Direct Cloudflare Tunnel Connection**:
-   - **Primary Routing**: `https://db.lenas.me` (Cloudflare Tunnel to TrueNAS PostgREST).
-   - Supports Cloudflare Access Service Tokens (`CF-Access-Client-Id` & `CF-Access-Client-Secret`).
-   - **Failover Backup**: Supabase Cloud PostgreSQL.
+8. **Authoritative TrueNAS PostgREST Integration & Fail-Closed Auth**:
+   - **Authoritative ERP Endpoint**: `https://db.lenas.me` (Cloudflare Tunnel to TrueNAS PostgREST). TrueNAS PostgreSQL is the sole authoritative MAKE database; Hostinger MySQL holds only WordPress settings, sessions, and temporary offline failure buffers (`le_make_failed_orders`).
+   - **Authentication (`portal_authenticate_staff`)**: Staff login delegates password verification to the PostgreSQL `SECURITY DEFINER` RPC `portal_authenticate_staff(...)` — zero direct `users.password_hash` reads and zero fallback to legacy WordPress passwords or Supabase Auth. Returns HTTP `503` if TrueNAS is unreachable or the NAS JWT fails validation.
+   - **Operator Publish Verification**: `X-LE-Operator-Session` requests verify sessions server-side via `rpc/erp_validate_operator_session` (public `anon` keys are never accepted as authorization proof).
+   - **Cloudflare Access Allowlist**: `CF-Access-Client-Id` / `CF-Access-Client-Secret` (stored encrypted as `enc:v1:`) are sent strictly to approved tunnel hostnames (`db.lenas.me`, `storage.lenas.me`).
+   - **Idempotency, Concurrency & Outage Recovery**: Order creation enforces `outbox_operation_id` deduplication with atomic header rollback on child insert failure; mutations (`approve-version`, `reject-version`, `stage`, `cancel`) enforce `expected_updated_at` / `expected_version` (`409 Conflict` on stale writes) and terminal `Cancelled` guards; NAS outages return HTTP `503` (`queued: true`) and drain safely without duplicates on reconnect via `POST /sync/check`.
+   - **Read-Only Auditor Role (`make_auditor`)**: Maps ERP `make_auditor`/`auditor` strictly to read-only WordPress role `make_auditor` (never `make_salesperson`), blocking all write endpoints (`403`).
+
+See [`docs/MAKE_PORTAL_SYNC_CONTRACT.md`](../../docs/MAKE_PORTAL_SYNC_CONTRACT.md) for the complete synchronization contract, role matrix, and cross-system verification suite (`cd LE-SOFT && npm run test:make:sync`).
 
 ---
 
