@@ -229,6 +229,18 @@ app.whenReady().then(async () => {
         const loopbackUrl = `http://127.0.0.1:${server.address().port}`;
         const cfgPath = path.join(userDataDir, 'supabase-config.json');
 
+        // Seed loopback endpoints BEFORE requiring supabase.ts so an already-running
+        // local PostgREST dev container on 127.0.0.1:3001 is never cached as lastWorkingNasUrl.
+        process.env.NAS_URL = loopbackUrl;
+        process.env.NAS_LOCAL_URL = loopbackUrl;
+        fs.writeFileSync(cfgPath, JSON.stringify({
+            url: loopbackUrl,
+            anonKey: 'fixture-supabase-anon-key',
+            nasUrl: loopbackUrl,
+            nasAnonKey: 'fixture-nas-anon-key',
+            nasLocalUrl: loopbackUrl,
+        }), 'utf8');
+
         const supa = require(bundlePath);
         await supa.dbReadyPromise;
 
@@ -238,13 +250,6 @@ app.whenReady().then(async () => {
             iat: Math.floor(Date.now() / 1000) - 60,
             exp: Math.floor(Date.now() / 1000) + 3600,
         });
-        fs.writeFileSync(cfgPath, JSON.stringify({
-            url: loopbackUrl,
-            anonKey: 'fixture-supabase-anon-key',
-            nasUrl: loopbackUrl,
-            nasAnonKey: 'fixture-nas-anon-key',
-            nasLocalUrl: loopbackUrl,
-        }), 'utf8');
 
         supa.saveSupabaseConfig({ nasJwtToken: validJwt });
         await supa.dbReadyPromise;
