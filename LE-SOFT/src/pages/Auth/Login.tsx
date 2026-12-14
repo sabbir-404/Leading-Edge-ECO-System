@@ -25,6 +25,10 @@ interface PreloginConnectionStatus {
   cfAccessClientIdConfigured: boolean;
   nasTunnelUrl: string;
   nasUrl: string;
+  enrollmentServiceReachable?: boolean;
+  enrollmentEnabled?: boolean;
+  hasStoredEnrollment?: boolean;
+  autoProvisioningReady?: boolean;
   canBootstrapConnection: boolean;
 }
 
@@ -178,7 +182,8 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   };
 
   const isDevSandbox = connStatus?.environment === 'development';
-  const needsSetup = Boolean(connStatus && !isDevSandbox && connStatus.canBootstrapConnection);
+  const isAutoReady = Boolean(connStatus && !isDevSandbox && (connStatus.autoProvisioningReady || (connStatus.hasValidNasJwt && !connStatus.nasAuthorizationError)));
+  const showAdminDiagnosticsLink = Boolean(connStatus && !isDevSandbox && connStatus.canBootstrapConnection && !isAutoReady);
 
   return (
     <div className={`login-container ${theme}`}>
@@ -208,35 +213,27 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         </div>
 
         {connStatus && (
-          <div className={`login-env-banner ${isDevSandbox ? 'env-dev' : needsSetup ? 'env-warn' : 'env-prod'}`}>
+          <div className={`login-env-banner ${isDevSandbox ? 'env-dev' : isAutoReady ? 'env-prod' : 'env-neutral'}`}>
             <div className="login-env-banner-row">
               {isDevSandbox ? (
                 <ShieldAlert size={15} />
-              ) : needsSetup ? (
-                <Server size={15} />
-              ) : (
+              ) : isAutoReady ? (
                 <CheckCircle2 size={15} />
+              ) : (
+                <Server size={15} />
               )}
               <span>
                 {isDevSandbox
                   ? `Development Sandbox (${connStatus.activeNasUrl || 'http://127.0.0.1:3001'}) — synthetic dev accounts only`
-                  : needsSetup
-                  ? `TrueNAS Setup Required (${connStatus.nasJwtStatus === 'valid' ? 'check server / Cloudflare Access' : `NAS JWT ${connStatus.nasJwtStatus}`})`
-                  : `TrueNAS Production (${connStatus.isNasReachable ? 'Connected' : 'Offline Mode Ready'})`}
+                  : connStatus.hasValidNasJwt && connStatus.isNasReachable && !connStatus.nasAuthorizationError
+                  ? 'TrueNAS Production — Connected'
+                  : connStatus.enrollmentEnabled
+                  ? 'TrueNAS Production — Ready (Automatic Enrollment)'
+                  : connStatus.hasValidNasJwt
+                  ? 'TrueNAS Production — Offline Mode Ready'
+                  : 'TrueNAS Production — Automatic Enrollment Pending'}
               </span>
             </div>
-            {needsSetup && (
-              <button
-                type="button"
-                className="login-conn-trigger"
-                onClick={() => {
-                  setConnError('');
-                  setShowConnSetup(true);
-                }}
-              >
-                <Server size={13} /> Configure Server Connection
-              </button>
-            )}
           </div>
         )}
 
@@ -286,6 +283,18 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         <div className="login-footer">
           <p>Protected by <strong>Leading Edge Security</strong></p>
           <p className="version">v{appVersion}</p>
+          {showAdminDiagnosticsLink && (
+            <button
+              type="button"
+              className="login-admin-diag-link"
+              onClick={() => {
+                setConnError('');
+                setShowConnSetup(true);
+              }}
+            >
+              Server Connection Diagnostics (Admin)
+            </button>
+          )}
         </div>
       </motion.div>
 

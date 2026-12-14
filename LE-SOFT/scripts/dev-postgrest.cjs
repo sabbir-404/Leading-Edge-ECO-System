@@ -124,6 +124,7 @@ function collectMigrationFiles() {
         '007_transitional_postgrest_security.sql',
         '008_scoped_admin_rpcs.sql',
         '009_complete_supabase_replacement.sql',
+        '010_workstation_enrollment_and_device_tokens.sql',
     ].map((f) => path.join(pgSecDir, f));
 
     const portalRpc = path.join(root, 'database', 'dev', '010_local_dev_portal_rpc.sql');

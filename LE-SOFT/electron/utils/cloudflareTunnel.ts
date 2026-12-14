@@ -6,15 +6,17 @@
 
 export const APPROVED_CLOUDFLARE_STORAGE_HOSTS = ['storage.lenas.me'] as const;
 export const APPROVED_CLOUDFLARE_DB_HOSTS = ['db.lenas.me'] as const;
+export const APPROVED_CLOUDFLARE_ENROLLMENT_HOSTS = ['auth.lenas.me'] as const;
 export const APPROVED_CLOUDFLARE_HOSTS = ['storage.lenas.me', 'db.lenas.me'] as const;
 
-export type CloudflareTunnelKind = 'storage' | 'db' | 'any';
+export type CloudflareTunnelKind = 'storage' | 'db' | 'enrollment' | 'any';
 
 function resolveAllowedHosts(kindOrHosts?: CloudflareTunnelKind | readonly string[]): readonly string[] {
     if (Array.isArray(kindOrHosts)) {
         return kindOrHosts;
     }
     if (kindOrHosts === 'db') return APPROVED_CLOUDFLARE_DB_HOSTS;
+    if (kindOrHosts === 'enrollment') return APPROVED_CLOUDFLARE_ENROLLMENT_HOSTS;
     if (kindOrHosts === 'any') return APPROVED_CLOUDFLARE_HOSTS;
     return APPROVED_CLOUDFLARE_STORAGE_HOSTS;
 }

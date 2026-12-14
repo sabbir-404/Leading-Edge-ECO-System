@@ -20,6 +20,7 @@ import { isLicensed } from './license-manager';
 import { assertNonProductionEndpoints, getRuntimeEnvironment, isAllowedNonProductionEndpoint, isLoopbackEndpoint, isNonProductionEnvironment } from './runtime-environment';
 import { refreshEncryptionKeyIfInitialized } from './field-encryption';
 import { isApprovedCloudflareDbTunnelUrl, isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
+import { PRODUCTION_TRUENAS_ENDPOINTS } from './config/production-endpoints';
 
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -500,6 +501,7 @@ interface SupabaseConfig {
     nasLocalStorageUrl?: string; // LAN: http://192.168.1.14:8081
     nasTunnelUrl?: string;       // Cloudflare Tunnel: https://db.lenas.me
     nasTunnelStorageUrl?: string;// Cloudflare Tunnel: https://storage.lenas.me
+    nasEnrollmentUrl?: string;   // Workstation auto-enrollment endpoint (LAN/Tailscale :8085 or https://auth.lenas.me)
     cfAccessClientId?: string;   // Cloudflare Access Service Token — Client ID
     cfAccessClientSecret?: string; // Cloudflare Access Service Token — Client Secret
 }
@@ -519,14 +521,15 @@ const safeConfiguredNasUrl = process.env.NAS_URL && isAllowedNonProductionEndpoi
 const EMPTY_DEFAULTS: SupabaseConfig = {
     url: '',
     anonKey: '',
-    nasUrl: NON_PRODUCTION ? (safeConfiguredNasUrl || localNasUrl) : (process.env.NAS_URL || 'http://100.88.85.6:3001'),
+    nasUrl: NON_PRODUCTION ? (safeConfiguredNasUrl || localNasUrl) : (process.env.NAS_URL || PRODUCTION_TRUENAS_ENDPOINTS.dbDirectUrl),
     nasAnonKey: process.env.NAS_ANON_KEY || 'lesoft-nas',
     nasJwtToken: NON_PRODUCTION && getRuntimeEnvironment() !== 'staging' ? '' : (process.env.NAS_JWT_TOKEN || ''),
-    nasStorageUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_STORAGE_URL, 'http://127.0.0.1:8081') : (process.env.NAS_STORAGE_URL || 'http://100.88.85.6:8081'),
-    nasLocalUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_LOCAL_URL, localNasUrl) : (process.env.NAS_LOCAL_URL || 'http://192.168.1.14:3001'),
-    nasLocalStorageUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_LOCAL_STORAGE_URL, 'http://127.0.0.1:8081') : (process.env.NAS_LOCAL_STORAGE_URL || 'http://192.168.1.14:8081'),
-    nasTunnelUrl: NON_PRODUCTION ? (getRuntimeEnvironment() === 'staging' ? endpointFromEnvironment(process.env.NAS_TUNNEL_URL, '') : '') : (process.env.NAS_TUNNEL_URL || 'https://db.lenas.me'),
-    nasTunnelStorageUrl: NON_PRODUCTION ? (getRuntimeEnvironment() === 'staging' ? endpointFromEnvironment(process.env.NAS_TUNNEL_STORAGE_URL, '') : '') : (process.env.NAS_TUNNEL_STORAGE_URL || 'https://storage.lenas.me'),
+    nasStorageUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_STORAGE_URL, 'http://127.0.0.1:8081') : (process.env.NAS_STORAGE_URL || PRODUCTION_TRUENAS_ENDPOINTS.storageDirectUrl),
+    nasLocalUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_LOCAL_URL, localNasUrl) : (process.env.NAS_LOCAL_URL || PRODUCTION_TRUENAS_ENDPOINTS.dbLocalUrl),
+    nasLocalStorageUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.NAS_LOCAL_STORAGE_URL, 'http://127.0.0.1:8081') : (process.env.NAS_LOCAL_STORAGE_URL || PRODUCTION_TRUENAS_ENDPOINTS.storageLocalUrl),
+    nasTunnelUrl: NON_PRODUCTION ? (getRuntimeEnvironment() === 'staging' ? endpointFromEnvironment(process.env.NAS_TUNNEL_URL, '') : '') : (process.env.NAS_TUNNEL_URL || PRODUCTION_TRUENAS_ENDPOINTS.dbTunnelUrl),
+    nasTunnelStorageUrl: NON_PRODUCTION ? (getRuntimeEnvironment() === 'staging' ? endpointFromEnvironment(process.env.NAS_TUNNEL_STORAGE_URL, '') : '') : (process.env.NAS_TUNNEL_STORAGE_URL || PRODUCTION_TRUENAS_ENDPOINTS.storageTunnelUrl),
+    nasEnrollmentUrl: NON_PRODUCTION ? endpointFromEnvironment(process.env.LE_WORKSTATION_ENROLLMENT_URL, '') : (process.env.LE_WORKSTATION_ENROLLMENT_URL || ''),
     fieldEncryptionKey: process.env.LE_FIELD_ENCRYPTION_KEY || '',
     cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID || '',
     cfAccessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET || ''

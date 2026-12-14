@@ -86,6 +86,170 @@ const INSTALLATION_ID_REGEX = /^[a-zA-Z0-9_\-\.:]{5,128}$/;
 const rateLimitMap = new Map();
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 const MAX_REQUESTS_PER_WINDOW = 120;    // Max 2 requests/sec average
+const ENROLLMENT_RATE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_ENROLLMENT_REQUESTS_PER_WINDOW = 20;
+const WORKSTATION_JWT_TTL_SECONDS = Math.min(
+    24 * 3600,
+    Math.max(300, Number(process.env.WORKSTATION_JWT_TTL_SECONDS || 12 * 3600))
+);
+const WORKSTATION_REFRESH_TTL_SECONDS = Math.min(
+    30 * 86400,
+    Math.max(3600, Number(process.env.WORKSTATION_REFRESH_TTL_SECONDS || 14 * 86400))
+);
+const REFRESH_SIGNATURE_WINDOW_MS = 5 * 60 * 1000;
+
+// Authorized Ed25519 V2 license issuer public keys (matches electron/license-manager.ts)
+const AUTHORIZED_LICENSE_PUBLIC_KEYS = [
+    `-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAN1VUr6FWOFsJI5xKtlVlLJg167CVtx8d7+tgebClPxI=\n-----END PUBLIC KEY-----`,
+    `-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAZu9pE/NMiUuR0Z4ewmNiZjpyZ4W0fWBDXEfjhcQq9mM=\n-----END PUBLIC KEY-----`
+];
+
+const enrollmentRateLimitMap = new Map();
+const usedRefreshNonces = new Map();
+
+function checkEnrollmentRateLimit(key) {
+    const now = Date.now();
+    let entry = enrollmentRateLimitMap.get(key);
+    if (!entry || now - entry.windowStart > ENROLLMENT_RATE_WINDOW_MS) {
+        entry = { windowStart: now, count: 1 };
+        enrollmentRateLimitMap.set(key, entry);
+        return true;
+    }
+    entry.count++;
+    return entry.count <= MAX_ENROLLMENT_REQUESTS_PER_WINDOW;
+}
+
+function consumeRefreshNonce(nonceKey) {
+    const now = Date.now();
+    for (const [k, exp] of usedRefreshNonces.entries()) {
+        if (exp <= now) usedRefreshNonces.delete(k);
+    }
+    if (usedRefreshNonces.has(nonceKey)) return false;
+    usedRefreshNonces.set(nonceKey, now + REFRESH_SIGNATURE_WINDOW_MS * 2);
+    return true;
+}
+
+function decodePgrstJwtSigningKeyBytes() {
+    const raw = String(process.env.PGRST_JWT_SECRET || process.env.NAS_JWT_SECRET || '').replace(/[\r\n]+$/, '');
+    if (!raw) return null;
+    if (raw.trim().startsWith('{')) {
+        try {
+            const parsed = JSON.parse(raw);
+            const keyObj = Array.isArray(parsed?.keys) ? parsed.keys[0] : parsed;
+            if (!keyObj || keyObj.kty !== 'oct' || typeof keyObj.k !== 'string') return null;
+            const bytes = Buffer.from(keyObj.k, 'base64url');
+            return bytes.length >= 32 ? bytes : null;
+        } catch {
+            return null;
+        }
+    }
+    if (raw.startsWith('base64:')) {
+        const bytes = Buffer.from(raw.slice(7).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+        return bytes.length >= 32 ? bytes : null;
+    }
+    const bytes = Buffer.from(raw, 'utf8');
+    return bytes.length >= 32 ? bytes : null;
+}
+
+function isWorkstationEnrollmentEnabled() {
+    if (String(process.env.WORKSTATION_ENROLLMENT_ENABLED || '').toLowerCase() !== 'true') return false;
+    return Boolean(pgPool && decodePgrstJwtSigningKeyBytes());
+}
+
+function getAllowedLicenseVerificationKeys() {
+    const keys = [...AUTHORIZED_LICENSE_PUBLIC_KEYS];
+    const devPub = String(process.env.LE_ENROLLMENT_EXTRA_LICENSE_PUBLIC_KEY || '').trim();
+    if (isTestEnv && devPub.includes('BEGIN PUBLIC KEY') && !devPub.includes('PRIVATE KEY')) {
+        keys.push(devPub);
+    }
+    return keys;
+}
+
+function verifyWorkstationV2License(machineId, licenseKey) {
+    if (!machineId || !licenseKey || typeof licenseKey !== 'string') {
+        return { valid: false, error: 'Missing machine ID or license key.' };
+    }
+    const trimmed = licenseKey.replace(/\s+/g, '');
+    if (!trimmed.startsWith('LE2.')) {
+        return { valid: false, error: 'Valid Ed25519 V2 license key is required for automatic enrollment.' };
+    }
+    const parts = trimmed.split('.');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) {
+        return { valid: false, error: 'Malformed V2 license key.' };
+    }
+    try {
+        const dataToVerify = Buffer.from(`LE2.${parts[1]}`, 'utf8');
+        const signature = Buffer.from(parts[2], 'base64url');
+        if (signature.length !== 64) {
+            return { valid: false, error: 'Invalid license signature length.' };
+        }
+        const sigOk = getAllowedLicenseVerificationKeys().some((pubKey) => {
+            try {
+                return crypto.verify(null, dataToVerify, pubKey, signature);
+            } catch {
+                return false;
+            }
+        });
+        if (!sigOk) {
+            return { valid: false, error: 'Invalid or unrecognized license signature.' };
+        }
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        if (payload.v !== 2) {
+            return { valid: false, error: 'Unsupported license version.' };
+        }
+        if (!payload.mid || String(payload.mid).trim().toUpperCase() !== String(machineId).trim().toUpperCase()) {
+            return { valid: false, error: 'License key is bound to a different machine ID.' };
+        }
+        if (!isTestEnv && (payload.devOnly === true || payload.env === 'development' || payload.type === 'development')) {
+            return { valid: false, error: 'Development-only license keys cannot enroll against production TrueNAS.' };
+        }
+        if (typeof payload.exp === 'number' && payload.exp > 0 && Math.floor(Date.now() / 1000) > payload.exp) {
+            return { valid: false, error: 'License key has expired.' };
+        }
+        return { valid: true, payload };
+    } catch {
+        return { valid: false, error: 'License verification failed.' };
+    }
+}
+
+function validateEd25519PublicKeyPem(pem) {
+    if (!pem || typeof pem !== 'string') return false;
+    const trimmed = pem.trim();
+    if (!trimmed.includes('BEGIN PUBLIC KEY') || trimmed.includes('PRIVATE KEY')) return false;
+    try {
+        const keyObj = crypto.createPublicKey(trimmed);
+        return keyObj.asymmetricKeyType === 'ed25519';
+    } catch {
+        return false;
+    }
+}
+
+function mintDeviceScopedNasJwt(machineId, installationId, jti, ttlSeconds = WORKSTATION_JWT_TTL_SECONDS) {
+    const keyBytes = decodePgrstJwtSigningKeyBytes();
+    if (!keyBytes) {
+        throw new Error('Server JWT signing key is unavailable.');
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const exp = nowSec + ttlSeconds;
+    const header = { alg: 'HS256', typ: 'JWT' };
+    const claims = {
+        role: 'nas_authenticated',
+        sub: `ws:${String(machineId).trim().toUpperCase()}:${String(installationId).trim()}`,
+        jti,
+        iss: 'lesoft-nas-auth',
+        aud: 'lesoft-postgrest-storage',
+        iat: nowSec,
+        nbf: nowSec - 30,
+        exp
+    };
+    const hSeg = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const pSeg = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const sigSeg = crypto.createHmac('sha256', keyBytes).update(`${hSeg}.${pSeg}`).digest('base64url');
+    return {
+        token: `${hSeg}.${pSeg}.${sigSeg}`,
+        expiresAtIso: new Date(exp * 1000).toISOString()
+    };
+}
 
 function checkRateLimit(clientIp) {
     const now = Date.now();
@@ -313,14 +477,15 @@ function resolveClientIp(req) {
     return req.socket?.remoteAddress || 'unknown';
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
     const body = JSON.stringify(payload);
     res.writeHead(statusCode, {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body),
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-admin-key'
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-admin-key',
+        ...extraHeaders
     });
     res.end(body);
 }
@@ -426,6 +591,251 @@ async function handleRequest(req, res) {
             dbDiagnostics,
             serverTime: now
         });
+    }
+
+    // GET /api/workstation/status — Non-secret capability discovery for desktop auto-provisioning
+    if (req.method === 'GET' && pathname === '/api/workstation/status') {
+        const enabled = isWorkstationEnrollmentEnabled();
+        return sendJson(res, 200, {
+            enrollmentEnabled: enabled,
+            protocolVersion: 1,
+            jwtTtlSeconds: WORKSTATION_JWT_TTL_SECONDS,
+            refreshTtlSeconds: WORKSTATION_REFRESH_TTL_SECONDS,
+            dbStatus: dbDiagnostics.status
+        }, { 'Cache-Control': 'no-store' });
+    }
+
+    // POST /api/workstation/login-enroll — Authenticated zero-manual-JWT workstation enrollment
+    if (req.method === 'POST' && pathname === '/api/workstation/login-enroll') {
+        if (!isWorkstationEnrollmentEnabled()) {
+            return sendJson(res, 503, {
+                authenticated: false,
+                error_code: 'ENROLLMENT_DISABLED',
+                message: 'Automatic workstation enrollment is not enabled on this TrueNAS host.'
+            }, { 'Cache-Control': 'no-store' });
+        }
+
+        let body;
+        try {
+            body = await readJsonBody(req, 32768);
+        } catch {
+            return sendJson(res, 400, { authenticated: false, error_code: 'INVALID_BODY', message: 'Invalid JSON body.' }, { 'Cache-Control': 'no-store' });
+        }
+
+        const username = typeof body.username === 'string' ? body.username.trim() : '';
+        const password = typeof body.password === 'string' ? body.password : '';
+        const machineId = typeof body.machineId === 'string' ? body.machineId.trim().toUpperCase() : '';
+        const installationId = typeof body.installationId === 'string' ? body.installationId.trim() : '';
+        const licenseKey = typeof body.licenseKey === 'string' ? body.licenseKey.trim() : '';
+        const devicePublicKeyPem = typeof body.devicePublicKeyPem === 'string' ? body.devicePublicKeyPem.trim() : '';
+        const appVersion = typeof body.appVersion === 'string' ? body.appVersion.trim().slice(0, 64) : 'unknown';
+        const platform = typeof body.platform === 'string' ? body.platform.trim().slice(0, 64) : 'desktop';
+
+        if (!checkEnrollmentRateLimit(`enroll:${clientIp}:${machineId || 'unknown'}`)) {
+            return sendJson(res, 429, {
+                authenticated: false,
+                error_code: 'AUTH_RATE_LIMITED',
+                message: 'Too many enrollment attempts from this device. Please try again shortly.'
+            }, { 'Cache-Control': 'no-store' });
+        }
+
+        if (!username || !password) {
+            return sendJson(res, 400, { authenticated: false, error_code: 'INVALID_CREDENTIALS', message: 'Username and password are required.' }, { 'Cache-Control': 'no-store' });
+        }
+        if (!INSTALLATION_ID_REGEX.test(installationId)) {
+            return sendJson(res, 400, { authenticated: false, error_code: 'INVALID_INSTALLATION_ID', message: 'Valid installationId is required.' }, { 'Cache-Control': 'no-store' });
+        }
+
+        const licCheck = verifyWorkstationV2License(machineId, licenseKey);
+        if (!licCheck.valid) {
+            return sendJson(res, 403, {
+                authenticated: false,
+                error_code: 'INVALID_LICENSE',
+                message: licCheck.error || 'Workstation license verification failed.'
+            }, { 'Cache-Control': 'no-store' });
+        }
+
+        if (!validateEd25519PublicKeyPem(devicePublicKeyPem)) {
+            return sendJson(res, 400, {
+                authenticated: false,
+                error_code: 'INVALID_DEVICE_KEY',
+                message: 'Valid Ed25519 device public key is required.'
+            }, { 'Cache-Control': 'no-store' });
+        }
+
+        const jti = crypto.randomUUID();
+        const refreshToken = crypto.randomBytes(32).toString('hex');
+        const refreshTokenHash = hashSecret(refreshToken);
+        const nowMs = Date.now();
+        const jwtExpiresAt = new Date(nowMs + WORKSTATION_JWT_TTL_SECONDS * 1000);
+        const refreshExpiresAt = new Date(nowMs + WORKSTATION_REFRESH_TTL_SECONDS * 1000);
+
+        try {
+            const q = await pgPool.query(
+                `SELECT public.erp_enroll_workstation($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) AS result`,
+                [
+                    username,
+                    password,
+                    machineId,
+                    installationId,
+                    devicePublicKeyPem,
+                    jti,
+                    refreshTokenHash,
+                    jwtExpiresAt.toISOString(),
+                    refreshExpiresAt.toISOString(),
+                    'PC',
+                    appVersion,
+                    platform,
+                    clientIp
+                ]
+            );
+            const result = q.rows?.[0]?.result || { authenticated: false, error_code: 'ENROLLMENT_ERROR', message: 'Unexpected empty response.' };
+            if (result.authenticated !== true || !result.session_token || !result.user) {
+                const status = result.error_code === 'AUTH_RATE_LIMITED' ? 429 : 403;
+                return sendJson(res, status, {
+                    authenticated: false,
+                    error_code: result.error_code || 'INVALID_CREDENTIALS',
+                    message: result.message || 'Invalid username or password.'
+                }, { 'Cache-Control': 'no-store' });
+            }
+
+            const minted = mintDeviceScopedNasJwt(machineId, installationId, jti, WORKSTATION_JWT_TTL_SECONDS);
+            return sendJson(res, 200, {
+                authenticated: true,
+                session_token: result.session_token,
+                expires_at: result.expires_at,
+                user: result.user,
+                enrollment_id: result.enrollment_id,
+                workstation_jwt: minted.token,
+                workstation_jwt_expires_at: minted.expiresAtIso,
+                refresh_token: refreshToken,
+                refresh_expires_at: refreshExpiresAt.toISOString()
+            }, { 'Cache-Control': 'no-store' });
+        } catch (err) {
+            console.error('[NAS Connection Service] Workstation enrollment database error:', err?.message || 'unknown');
+            return sendJson(res, 503, {
+                authenticated: false,
+                error_code: 'ENROLLMENT_DB_UNAVAILABLE',
+                message: 'TrueNAS enrollment database is temporarily unavailable.'
+            }, { 'Cache-Control': 'no-store' });
+        }
+    }
+
+    // POST /api/workstation/refresh — Proof-of-possession Ed25519 silent JWT refresh + refresh token rotation
+    if (req.method === 'POST' && pathname === '/api/workstation/refresh') {
+        if (!isWorkstationEnrollmentEnabled()) {
+            return sendJson(res, 503, {
+                refreshed: false,
+                error_code: 'ENROLLMENT_DISABLED',
+                message: 'Workstation token refresh is not enabled on this TrueNAS host.'
+            }, { 'Cache-Control': 'no-store' });
+        }
+
+        let body;
+        try {
+            body = await readJsonBody(req, 16384);
+        } catch {
+            return sendJson(res, 400, { refreshed: false, error_code: 'INVALID_BODY', message: 'Invalid JSON body.' }, { 'Cache-Control': 'no-store' });
+        }
+
+        const machineId = typeof body.machineId === 'string' ? body.machineId.trim().toUpperCase() : '';
+        const installationId = typeof body.installationId === 'string' ? body.installationId.trim() : '';
+        const licenseKey = typeof body.licenseKey === 'string' ? body.licenseKey.trim() : '';
+        const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+        const timestamp = Number(body.timestamp || 0);
+        const nonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
+        const signatureB64 = typeof body.signature === 'string' ? body.signature.trim() : '';
+
+        if (!checkEnrollmentRateLimit(`refresh:${clientIp}:${installationId || 'unknown'}`)) {
+            return sendJson(res, 429, { refreshed: false, error_code: 'RATE_LIMITED', message: 'Too many refresh attempts.' }, { 'Cache-Control': 'no-store' });
+        }
+
+        const licCheck = verifyWorkstationV2License(machineId, licenseKey);
+        if (!licCheck.valid) {
+            return sendJson(res, 403, { refreshed: false, error_code: 'INVALID_LICENSE', message: licCheck.error }, { 'Cache-Control': 'no-store' });
+        }
+
+        if (!Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > REFRESH_SIGNATURE_WINDOW_MS) {
+            return sendJson(res, 401, { refreshed: false, error_code: 'EXPIRED_PROOF', message: 'Refresh timestamp outside valid window.' }, { 'Cache-Control': 'no-store' });
+        }
+        if (nonce.length < 16 || nonce.length > 128 || !signatureB64 || refreshToken.length < 32) {
+            return sendJson(res, 400, { refreshed: false, error_code: 'INVALID_PROOF', message: 'Malformed refresh proof.' }, { 'Cache-Control': 'no-store' });
+        }
+        if (!consumeRefreshNonce(`${installationId}:${nonce}`)) {
+            return sendJson(res, 401, { refreshed: false, error_code: 'REPLAYED_NONCE', message: 'Duplicate refresh nonce rejected.' }, { 'Cache-Control': 'no-store' });
+        }
+
+        try {
+            const lookupQ = await pgPool.query(
+                `SELECT public.erp_lookup_workstation_enrollment($1, $2) AS result`,
+                [installationId, machineId]
+            );
+            const lookup = lookupQ.rows?.[0]?.result || {};
+            if (!lookup.found || !lookup.active || !lookup.device_public_key_pem) {
+                return sendJson(res, 401, {
+                    refreshed: false,
+                    error_code: lookup.error_code || 'WORKSTATION_NOT_ENROLLED',
+                    message: 'Workstation enrollment is inactive, expired, or revoked.'
+                }, { 'Cache-Control': 'no-store' });
+            }
+
+            // Verify Ed25519 device proof-of-possession before rotating the refresh token
+            const signedPayload = Buffer.from(`${installationId}|${machineId}|${timestamp}|${nonce}`, 'utf8');
+            const sigBuf = Buffer.from(signatureB64, 'base64url');
+            const proofValid = sigBuf.length === 64 && crypto.verify(null, signedPayload, lookup.device_public_key_pem, sigBuf);
+            if (!proofValid) {
+                return sendJson(res, 401, {
+                    refreshed: false,
+                    error_code: 'INVALID_DEVICE_SIGNATURE',
+                    message: 'Workstation device signature verification failed.'
+                }, { 'Cache-Control': 'no-store' });
+            }
+
+            const nextJti = crypto.randomUUID();
+            const nextRefreshToken = crypto.randomBytes(32).toString('hex');
+            const nowMs = Date.now();
+            const nextJwtExp = new Date(nowMs + WORKSTATION_JWT_TTL_SECONDS * 1000);
+            const nextRefreshExp = new Date(nowMs + WORKSTATION_REFRESH_TTL_SECONDS * 1000);
+
+            const refreshQ = await pgPool.query(
+                `SELECT public.erp_refresh_workstation_enrollment($1, $2, $3, $4, $5, $6, $7, $8) AS result`,
+                [
+                    installationId,
+                    machineId,
+                    hashSecret(refreshToken),
+                    nextJti,
+                    hashSecret(nextRefreshToken),
+                    nextJwtExp.toISOString(),
+                    nextRefreshExp.toISOString(),
+                    clientIp
+                ]
+            );
+            const refreshRes = refreshQ.rows?.[0]?.result || { refreshed: false, error_code: 'REFRESH_FAILED' };
+            if (refreshRes.refreshed !== true) {
+                return sendJson(res, 401, {
+                    refreshed: false,
+                    error_code: refreshRes.error_code || 'REFRESH_FAILED',
+                    message: refreshRes.message || 'Workstation token refresh rejected.'
+                }, { 'Cache-Control': 'no-store' });
+            }
+
+            const minted = mintDeviceScopedNasJwt(machineId, installationId, nextJti, WORKSTATION_JWT_TTL_SECONDS);
+            return sendJson(res, 200, {
+                refreshed: true,
+                enrollment_id: refreshRes.enrollment_id,
+                workstation_jwt: minted.token,
+                workstation_jwt_expires_at: minted.expiresAtIso,
+                refresh_token: nextRefreshToken,
+                refresh_expires_at: nextRefreshExp.toISOString()
+            }, { 'Cache-Control': 'no-store' });
+        } catch (err) {
+            console.error('[NAS Connection Service] Workstation refresh database error:', err?.message || 'unknown');
+            return sendJson(res, 503, {
+                refreshed: false,
+                error_code: 'ENROLLMENT_DB_UNAVAILABLE',
+                message: 'TrueNAS refresh service is temporarily unavailable.'
+            }, { 'Cache-Control': 'no-store' });
+        }
     }
 
     // POST /api/heartbeat

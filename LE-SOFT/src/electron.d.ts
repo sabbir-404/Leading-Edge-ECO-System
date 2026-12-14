@@ -322,6 +322,10 @@ export interface ElectronAPI {
         cfAccessClientIdConfigured: boolean;
         nasTunnelUrl: string;
         nasUrl: string;
+        enrollmentServiceReachable?: boolean;
+        enrollmentEnabled?: boolean;
+        hasStoredEnrollment?: boolean;
+        autoProvisioningReady?: boolean;
         canBootstrapConnection: boolean;
     }>;
     saveInitialWorkstationConfig: (config: {

@@ -144,6 +144,19 @@ vi.mock('../../electron/device-monitor', () => ({
     DEVICE_ID: 'TEST-DEVICE-01',
 }));
 
+vi.mock('../../electron/services/auth/WorkstationEnrollmentService', () => ({
+    probeWorkstationEnrollmentStatus: vi.fn().mockResolvedValue({
+        enrollmentServiceReachable: false,
+        enrollmentEnabled: false,
+        enrollmentEndpoint: null,
+        hasStoredEnrollment: false,
+        jwtNeedsRefresh: true,
+    }),
+    trySilentRefreshWorkstationJwt: vi.fn().mockResolvedValue({ refreshed: false, errorCode: 'NOT_ENROLLED' }),
+    enrollWorkstationOnLogin: vi.fn().mockResolvedValue({ attempted: false, authenticated: false, errorCode: 'ENROLLMENT_UNAVAILABLE' }),
+    initializeWorkstationProvisioning: vi.fn().mockResolvedValue({ migratedLegacyConfig: false, refreshedJwt: false, revoked: false, jwtStatus: 'missing' }),
+}));
+
 const VALID_TEST_JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoibmFzX2F1dGhlbnRpY2F0ZWQiLCJleHAiOjQ3MDAwMDAwMDB9.validSig';
 
 describe('Desktop Auth IPC End-to-End Handler Boundaries', () => {

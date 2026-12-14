@@ -3576,6 +3576,112 @@ export function registerHandlers() {
         const bf = checkBruteForce(username);
         if (bf.locked) return { success: false, error: `Too many failed attempts. Try again in ${bf.remaining} minute(s).` };
 
+        const finalizeAuthenticatedOperator = async (effectiveData: any) => {
+            const row = effectiveData.user;
+            if (row.is_active === false || Number(row.is_active) === 0) {
+                return { success: false, errorCode: 'ACCOUNT_INACTIVE', error: 'Your account has been disabled.' };
+            }
+            if (row.user_groups?.is_active === false || row.user_groups?.is_active === 0 || row.user_groups?.is_active === '0') {
+                return { success: false, errorCode: 'ACCOUNT_INACTIVE', error: 'Your user group has been disabled. Ask an administrator to reactivate it.' };
+            }
+
+            // Licensing is verified locally via Ed25519 (license-manager.ts);
+            // migration 007 intentionally revokes direct table access to public.app_license from nas_authenticated.
+            const licenseWarning: string | null = null;
+
+            SessionManager.setOperatorSessionToken(effectiveData.session_token);
+            SessionManager.setOperatorSessionExpiresAt(
+                typeof effectiveData.expires_at === 'string' ? effectiveData.expires_at : null
+            );
+            SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
+
+            const { password_hash: _omit, user_groups, ...safeUser } = row;
+            safeUser.permissions = user_groups?.is_active === false ? {} : (user_groups?.permissions ?? {});
+
+            // Compute local bcrypt verifier only after server verification succeeded so offline vault unlock works without touching PostgreSQL hashes.
+            const offlineVerifierHash = await bcrypt.hash(password, 10);
+            resetLoginAttempts(username);
+            await saveSession({
+                id: row.id,
+                username: row.username,
+                full_name: row.full_name,
+                role: row.role,
+                password_hash: offlineVerifierHash,
+                permissions: safeUser.permissions,
+                group_id: row.group_id ?? null,
+                expires_at: typeof effectiveData.expires_at === 'string' ? effectiveData.expires_at : null,
+            });
+            SessionManager.setSession(safeUser);
+            void registerDevice(safeUser.username || username);
+            return { success: true, user: safeUser, licenseWarning, offlineMode: false };
+        };
+
+        const runAutomaticWorkstationEnrollment = async (): Promise<any | null> => {
+            try {
+                const enrollMod = await import('./services/auth/WorkstationEnrollmentService');
+                // 1. If the workstation already holds a stored enrollment refresh token, try silent refresh first
+                const refreshRes = await enrollMod.trySilentRefreshWorkstationJwt();
+                if (refreshRes.refreshed) {
+                    return { refreshedOnly: true };
+                }
+                if (refreshRes.revoked) {
+                    return {
+                        success: false,
+                        errorCode: 'WORKSTATION_REVOKED',
+                        error: refreshRes.error || 'This workstation enrollment has been revoked by an administrator.',
+                    };
+                }
+
+                // 2. Otherwise transparently enroll this licensed workstation during normal operator login
+                const enrollRes = await enrollMod.enrollWorkstationOnLogin({ username, password });
+                if (!enrollRes.attempted) {
+                    return null;
+                }
+                if (enrollRes.authenticated && enrollRes.sessionToken && enrollRes.user) {
+                    return await finalizeAuthenticatedOperator({
+                        authenticated: true,
+                        session_token: enrollRes.sessionToken,
+                        expires_at: enrollRes.expiresAt,
+                        user: enrollRes.user,
+                    });
+                }
+                if (enrollRes.errorCode === 'AUTH_RATE_LIMITED') {
+                    return { success: false, errorCode: 'AUTH_RATE_LIMITED', error: enrollRes.error || 'Too many failed login attempts. Try again shortly.' };
+                }
+                if (enrollRes.errorCode === 'INVALID_CREDENTIALS' || enrollRes.errorCode === 'ACCOUNT_INACTIVE') {
+                    recordFailedLogin(username);
+                    return { success: false, errorCode: enrollRes.errorCode, error: enrollRes.error || 'Invalid username or password.' };
+                }
+                if (enrollRes.errorCode === 'WORKSTATION_REVOKED' || enrollRes.errorCode === 'INVALID_LICENSE') {
+                    return { success: false, errorCode: enrollRes.errorCode, error: enrollRes.error };
+                }
+                if (enrollRes.errorCode === 'SERVER_ENROLLMENT_NOT_DEPLOYED') {
+                    return { success: false, errorCode: 'SERVER_ENROLLMENT_NOT_DEPLOYED', error: enrollRes.error };
+                }
+                return null; // Unreachable -> allow encrypted offline vault fallback
+            } catch {
+                return null;
+            }
+        };
+
+        // --- STEP 0: If workstation lacks a valid NAS JWT on a clean/expired install, auto-enroll transparently ---
+        const envMode = getRuntimeEnvironment();
+        const canAttemptAutoEnroll = envMode !== 'development' || Boolean(process.env.LE_WORKSTATION_ENROLLMENT_URL);
+        let preAuthJwtStatus: string = 'valid';
+        try {
+            const sbMod = await import('./supabase');
+            if (typeof sbMod.getNasJwtDiagnostics === 'function') {
+                preAuthJwtStatus = sbMod.getNasJwtDiagnostics().status;
+            }
+        } catch {}
+
+        if (canAttemptAutoEnroll && preAuthJwtStatus !== 'valid') {
+            const autoResult = await runAutomaticWorkstationEnrollment();
+            if (autoResult && !autoResult.refreshedOnly) {
+                return autoResult;
+            }
+        }
+
         // --- PRIMARY & SOLE ONLINE AUTHENTICATOR: TrueNAS PostgreSQL erp_authenticate_operator RPC ---
         let activeNasClient = nasClient;
         try {
@@ -3608,43 +3714,7 @@ export function registerHandlers() {
                 const effectiveData = (opSessionData && typeof opSessionData === 'object') ? opSessionData : errPayload;
 
                 if (!opSessionErr && effectiveData?.authenticated === true && effectiveData?.session_token && effectiveData?.user) {
-                    const row = effectiveData.user;
-                    if (row.is_active === false || Number(row.is_active) === 0) {
-                        return { success: false, error: 'Your account has been disabled.' };
-                    }
-                    if (row.user_groups?.is_active === false || row.user_groups?.is_active === 0 || row.user_groups?.is_active === '0') {
-                        return { success: false, error: 'Your user group has been disabled. Ask an administrator to reactivate it.' };
-                    }
-
-                    // Licensing is verified locally via Ed25519 (license-manager.ts);
-                    // migration 007 intentionally revokes direct table access to public.app_license from nas_authenticated.
-                    const licenseWarning: string | null = null;
-
-                    SessionManager.setOperatorSessionToken(effectiveData.session_token);
-                    SessionManager.setOperatorSessionExpiresAt(
-                        typeof effectiveData.expires_at === 'string' ? effectiveData.expires_at : null
-                    );
-                    SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
-
-                    const { password_hash: _omit, user_groups, ...safeUser } = row;
-                    safeUser.permissions = user_groups?.is_active === false ? {} : (user_groups?.permissions ?? {});
-
-                    // Compute local bcrypt verifier only after server verification succeeded so offline vault unlock works without touching PostgreSQL hashes.
-                    const offlineVerifierHash = await bcrypt.hash(password, 10);
-                    resetLoginAttempts(username);
-                    await saveSession({
-                        id: row.id,
-                        username: row.username,
-                        full_name: row.full_name,
-                        role: row.role,
-                        password_hash: offlineVerifierHash,
-                        permissions: safeUser.permissions,
-                        group_id: row.group_id ?? null,
-                        expires_at: typeof effectiveData.expires_at === 'string' ? effectiveData.expires_at : null,
-                    });
-                    SessionManager.setSession(safeUser);
-                    void registerDevice(safeUser.username || username);
-                    return { success: true, user: safeUser, licenseWarning, offlineMode: false };
+                    return await finalizeAuthenticatedOperator(effectiveData);
                 }
 
                 // Explicit credential or lockout denial from PostgreSQL RPC
@@ -3665,16 +3735,34 @@ export function registerHandlers() {
                     return {
                         success: false,
                         errorCode: 'CF_ACCESS_DENIED',
-                        error: 'Cloudflare Access rejected this workstation’s Service Auth credentials for db.lenas.me. Update them in Server Connection setup.'
+                        error: 'Cloudflare Access rejected this workstation’s network gateway credentials for db.lenas.me.'
                     };
                 }
 
-                // If NAS JWT itself was rejected (PGRST301 / 401), do not fall back silently to bad config
+                // If PostgREST rejected the workstation JWT (PGRST301 / 401), try one automatic re-enrollment before failing closed
                 if (rpcErrCode === 'PGRST301' || /PGRST301|NAS database credential|PostgREST authentication error/i.test(rpcErrMsg)) {
+                    if (canAttemptAutoEnroll && preAuthJwtStatus === 'valid') {
+                        const recoveryResult = await runAutomaticWorkstationEnrollment();
+                        if (recoveryResult && !recoveryResult.refreshedOnly) {
+                            return recoveryResult;
+                        }
+                        if (recoveryResult?.refreshedOnly) {
+                            const refreshedNas = (await import('./supabase')).getDbClients?.()?.nas || activeNasClient;
+                            const retryRes = await refreshedNas.rpc('erp_authenticate_operator', {
+                                p_login: username,
+                                p_password: password,
+                                p_device_id: DEVICE_ID,
+                                p_device_type: 'PC',
+                            });
+                            if (!retryRes.error && retryRes.data?.authenticated === true && retryRes.data?.session_token && retryRes.data?.user) {
+                                return await finalizeAuthenticatedOperator(retryRes.data);
+                            }
+                        }
+                    }
                     return {
                         success: false,
                         errorCode: 'NAS_JWT_INVALID',
-                        error: 'TrueNAS PostgREST rejected the workstation database token. Configure a valid NAS JWT in Server Connection setup.'
+                        error: 'This workstation’s TrueNAS database credential is missing or expired and automatic enrollment could not complete.'
                     };
                 }
                 // Transient/offline network error falls through to encrypted offline vault
@@ -3685,7 +3773,7 @@ export function registerHandlers() {
                     return {
                         success: false,
                         errorCode: 'CF_ACCESS_DENIED',
-                        error: 'Cloudflare Access rejected this workstation’s Service Auth credentials for db.lenas.me. Update them in Server Connection setup.'
+                        error: 'Cloudflare Access rejected this workstation’s network gateway credentials for db.lenas.me.'
                     };
                 }
                 console.warn('[AUTH] TrueNAS authentication request error, checking encrypted offline vault:', caughtMsg);
@@ -4024,7 +4112,7 @@ export function registerHandlers() {
         }
     };
 
-    const buildPreloginConnectionStatus = async () => {
+    const buildPreloginConnectionStatus = async (probeEnrollment = true) => {
         const environment = getRuntimeEnvironment();
         const sbMod = await import('./supabase');
         const cfg = typeof sbMod.loadConfig === 'function' ? sbMod.loadConfig() : ({} as any);
@@ -4040,11 +4128,28 @@ export function registerHandlers() {
         const hasCfAccess = Boolean(cfg?.cfAccessClientId && cfg?.cfAccessClientSecret);
         const session = SessionManager.getSession();
         const isSuper = isSessionSuperadmin(session);
+        let enrollmentStatus = {
+            enrollmentServiceReachable: false,
+            enrollmentEnabled: false,
+            enrollmentEndpoint: null as string | null,
+            hasStoredEnrollment: false,
+            jwtNeedsRefresh: jwtDiag.status !== 'valid',
+        };
+        if (probeEnrollment && (environment !== 'development' || Boolean(process.env.LE_WORKSTATION_ENROLLMENT_URL))) {
+            try {
+                const enrollMod = await import('./services/auth/WorkstationEnrollmentService');
+                if (typeof enrollMod.probeWorkstationEnrollmentStatus === 'function') {
+                    enrollmentStatus = await enrollMod.probeWorkstationEnrollmentStatus();
+                }
+            } catch {}
+        }
+
         const needsWorkstationBootstrap =
             environment !== 'development' &&
             (jwtDiag.status !== 'valid' ||
                 Boolean(failoverStatus.nasAuthorizationError) ||
                 (!failoverStatus.isNasReachable && !hasCfAccess));
+        const autoProvisioningReady = jwtDiag.status === 'valid' || enrollmentStatus.enrollmentEnabled;
 
         return {
             environment,
@@ -4059,6 +4164,10 @@ export function registerHandlers() {
             cfAccessClientIdConfigured: Boolean(cfg?.cfAccessClientId),
             nasTunnelUrl: cfg?.nasTunnelUrl || (environment === 'production' ? 'https://db.lenas.me' : ''),
             nasUrl: cfg?.nasUrl || '',
+            enrollmentServiceReachable: enrollmentStatus.enrollmentServiceReachable,
+            enrollmentEnabled: enrollmentStatus.enrollmentEnabled,
+            hasStoredEnrollment: enrollmentStatus.hasStoredEnrollment,
+            autoProvisioningReady,
             canBootstrapConnection: isSuper || (!session && needsWorkstationBootstrap),
         };
     };
@@ -4086,7 +4195,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('save-initial-workstation-config', async (_e, incoming: any) => {
-        const current = await buildPreloginConnectionStatus();
+        const current = await buildPreloginConnectionStatus(false);
         const session = SessionManager.getSession();
         if (!isSessionSuperadmin(session) && !current.canBootstrapConnection) {
             return {
@@ -4168,7 +4277,7 @@ export function registerHandlers() {
             if (typeof sbMod.ensureNasReadyForAuth === 'function') {
                 await sbMod.ensureNasReadyForAuth(3000);
             }
-            const refreshed = await buildPreloginConnectionStatus();
+            const refreshed = await buildPreloginConnectionStatus(false);
             return { success: true, status: refreshed };
         } catch (e: any) {
             return { success: false, error: e?.message || 'Failed to save workstation connection settings.' };

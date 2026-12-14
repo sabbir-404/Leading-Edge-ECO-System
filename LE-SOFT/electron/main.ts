@@ -18,6 +18,7 @@ import { WindowsNotificationService } from './services/WindowsNotificationServic
 import { WatchdogService } from './services/WatchdogService';
 import { getManualUpdateFeedUrl, selectManualUpdateRelease, type GitHubReleaseLike } from './services/updater/versionCompare';
 import { getRuntimeEnvironment } from './runtime-environment';
+import { initializeWorkstationProvisioning } from './services/auth/WorkstationEnrollmentService';
 
 // Register privileged custom scheme for secure media loading before app is ready
 MediaProtocolService.registerSchemeAsPrivileged();
@@ -583,6 +584,18 @@ app.whenReady().then(() => {
             log('Encryption key initialized');
         } catch (e: any) {
             log(`Encryption failed: ${e.message}`);
+        }
+
+        try {
+            const prov = await Promise.race([
+                initializeWorkstationProvisioning(),
+                new Promise<{ migratedLegacyConfig: boolean; refreshedJwt: boolean; revoked: boolean; jwtStatus: string }>((resolve) =>
+                    setTimeout(() => resolve({ migratedLegacyConfig: false, refreshedJwt: false, revoked: false, jwtStatus: 'timeout' }), 4000)
+                )
+            ]);
+            log(`Workstation provisioning check complete (jwtStatus=${prov.jwtStatus}, migrated=${prov.migratedLegacyConfig}, refreshed=${prov.refreshedJwt})`);
+        } catch (e: any) {
+            log(`Workstation provisioning check warning: ${e?.message || e}`);
         }
 
         try {
