@@ -29,10 +29,19 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 
-// Public verification key embedded in production client (license-manager.ts)
+// Public verification keys embedded in production client (license-manager.ts)
 const CANONICAL_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAN1VUr6FWOFsJI5xKtlVlLJg167CVtx8d7+tgebClPxI=
 -----END PUBLIC KEY-----`;
+
+const SECONDARY_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAZu9pE/NMiUuR0Z4ewmNiZjpyZ4W0fWBDXEfjhcQq9mM=
+-----END PUBLIC KEY-----`;
+
+const AUTHORIZED_PUBLIC_KEYS = [
+    CANONICAL_PUBLIC_KEY,
+    SECONDARY_PUBLIC_KEY,
+];
 
 // Legacy V1 verification salt (retained for backward compatibility)
 const VERIFICATION_SALT = 'LE-SOFT-2026-VERIFY-SALT-xK9mQ2';
@@ -206,14 +215,14 @@ function resolveGenerationSecret() {
 }
 
 /**
- * Verifies that the private signing key matches the canonical public key.
+ * Verifies that the private signing key matches an authorized production public key.
  */
 function verifySigningKey(privateKey) {
     if (!privateKey || !privateKey.includes('BEGIN PRIVATE KEY')) return false;
     try {
         const pub = crypto.createPublicKey(privateKey);
         const exportedPub = pub.export({ type: 'spki', format: 'pem' }).trim();
-        return exportedPub === CANONICAL_PUBLIC_KEY.trim();
+        return AUTHORIZED_PUBLIC_KEYS.some((key) => key.trim() === exportedPub);
     } catch {
         return false;
     }
@@ -413,7 +422,11 @@ async function main() {
         console.error('The private signing key must be stored in protected developer storage:');
         console.error(`  ${getSigningKeyPath()}\n`);
         console.error('Or set via environment variable:');
-        console.error('  $env:LE_LICENSE_SIGNING_PRIVATE_KEY="<PEM_CONTENT>"\n');
+        if (process.platform === 'win32') {
+            console.error('  $env:LE_LICENSE_SIGNING_PRIVATE_KEY="<PEM_CONTENT>"\n');
+        } else {
+            console.error('  export LE_LICENSE_SIGNING_PRIVATE_KEY="<PEM_CONTENT>"\n');
+        }
         process.exit(1);
     }
 
@@ -450,5 +463,7 @@ module.exports = {
     verifySigningKey,
     verifySecretAgainstCredentials,
     CANONICAL_PUBLIC_KEY,
+    SECONDARY_PUBLIC_KEY,
+    AUTHORIZED_PUBLIC_KEYS,
     VERIFICATION_SALT
 };

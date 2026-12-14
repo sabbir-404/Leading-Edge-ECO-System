@@ -87,6 +87,21 @@ function decryptLegacyVault(fileBuffer: Buffer): any {
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
+export const DEFAULT_VAULT_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours (matches erp_operator_sessions TTL)
+
+function parseVaultExpiryMs(value: unknown): number | null {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        return value;
+    }
+    if (typeof value === 'string' && value.trim()) {
+        const parsed = Date.parse(value);
+        if (Number.isFinite(parsed)) {
+            return parsed;
+        }
+    }
+    return null;
+}
+
 /**
  * Saves an encrypted session to disk using the secure storage provider.
  * Called ONLY after a verified, successful login.
@@ -99,8 +114,13 @@ export async function saveSession(user: {
     password_hash: string;
     permissions?: any;
     group_id?: number | null;
+    expires_at?: string | number | null;
 }): Promise<void> {
     try {
+        const savedAt = Date.now();
+        const explicitExpiryMs = parseVaultExpiryMs(user.expires_at);
+        const expiresAtMs = explicitExpiryMs ?? (savedAt + DEFAULT_VAULT_TTL_MS);
+
         const payload = JSON.stringify({
             id: user.id,
             username: user.username,
@@ -109,7 +129,8 @@ export async function saveSession(user: {
             password_hash: user.password_hash,
             permissions: user.permissions || {},
             group_id: user.group_id ?? null,
-            saved_at: Date.now(),
+            saved_at: savedAt,
+            expires_at: expiresAtMs,
         });
 
         // Encrypt with safeStorage (or secure fallback)
@@ -185,6 +206,16 @@ export async function loadSession(credentials: {
         }
 
         if (!payload) {
+            return null;
+        }
+
+        // Enforce strict session vault expiration so stale cached sessions cannot unlock offline.
+        const now = Date.now();
+        const savedAtMs = parseVaultExpiryMs(payload.saved_at);
+        const expiresAtMs = parseVaultExpiryMs(payload.expires_at) ?? (savedAtMs !== null ? savedAtMs + DEFAULT_VAULT_TTL_MS : null);
+        if (expiresAtMs === null || expiresAtMs <= now) {
+            console.log('[VAULT] Offline session vault has expired; rejecting offline unlock.');
+            clearSession();
             return null;
         }
 

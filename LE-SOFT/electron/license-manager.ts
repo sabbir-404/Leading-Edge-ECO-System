@@ -30,6 +30,20 @@ export const LICENSE_VERIFICATION_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAN1VUr6FWOFsJI5xKtlVlLJg167CVtx8d7+tgebClPxI=
 -----END PUBLIC KEY-----`;
 
+/**
+ * Secondary authorized developer Ed25519 public verification key (macOS workstation issuer).
+ * Retained alongside the primary Windows issuer public key so licenses signed by either
+ * authorized developer workstation verify seamlessly without invalidating existing licenses.
+ */
+export const SECONDARY_LICENSE_VERIFICATION_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAZu9pE/NMiUuR0Z4ewmNiZjpyZ4W0fWBDXEfjhcQq9mM=
+-----END PUBLIC KEY-----`;
+
+export const LICENSE_VERIFICATION_PUBLIC_KEYS: readonly string[] = [
+    LICENSE_VERIFICATION_PUBLIC_KEY,
+    SECONDARY_LICENSE_VERIFICATION_PUBLIC_KEY,
+];
+
 // Legacy V1 verification salt (retained for backward compatibility with existing installations)
 export const VERIFICATION_SALT = 'LE-SOFT-2026-VERIFY-SALT-xK9mQ2';
 const MACHINE_ID_SALT = 'LE-SOFT-MACHINE-FINGERPRINT';
@@ -157,13 +171,16 @@ export function verifyLicense(
                 return { valid: false, error: 'Invalid signature length' };
             }
 
-            const pubKey = options?.publicKey || LICENSE_VERIFICATION_PUBLIC_KEY;
-            const isSignatureValid = crypto.verify(
-                null,
-                dataToVerify,
-                pubKey,
-                signature
-            );
+            const candidatePublicKeys = options?.publicKey
+                ? [options.publicKey]
+                : LICENSE_VERIFICATION_PUBLIC_KEYS;
+            const isSignatureValid = candidatePublicKeys.some((pubKey) => {
+                try {
+                    return crypto.verify(null, dataToVerify, pubKey, signature);
+                } catch {
+                    return false;
+                }
+            });
 
             if (!isSignatureValid) {
                 return { valid: false, error: 'Invalid or forged license signature' };

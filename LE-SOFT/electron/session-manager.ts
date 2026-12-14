@@ -22,6 +22,7 @@ export interface UserSession {
 let activeUserSession: UserSession | null = null;
 // Retained strictly in main-process memory for scoped DB admin RPCs; never serialized over IPC.
 let activeOperatorSessionToken: string | null = null;
+let activeOperatorSessionExpiresAt: string | null = null;
 
 export class SessionManager {
     /**
@@ -54,6 +55,20 @@ export class SessionManager {
         return activeOperatorSessionToken;
     }
 
+    public static setOperatorSessionExpiresAt(expiresAt: string | null): void {
+        activeOperatorSessionExpiresAt = expiresAt && expiresAt.trim() ? expiresAt.trim() : null;
+    }
+
+    public static getOperatorSessionExpiresAt(): string | null {
+        return activeOperatorSessionExpiresAt;
+    }
+
+    public static isOperatorSessionExpired(nowMs: number = Date.now()): boolean {
+        if (!activeOperatorSessionExpiresAt) return false;
+        const parsed = Date.parse(activeOperatorSessionExpiresAt);
+        return Number.isFinite(parsed) && parsed <= nowMs;
+    }
+
     /**
      * Retrieves the current authenticated session.
      */
@@ -67,6 +82,7 @@ export class SessionManager {
     public static clearSession(): void {
         activeUserSession = null;
         activeOperatorSessionToken = null;
+        activeOperatorSessionExpiresAt = null;
     }
 
     /**

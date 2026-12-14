@@ -18,10 +18,16 @@ const SetupScreen: React.FC = () => {
         localStorage.removeItem('supabase_admin_key');
         const existingLicense = localStorage.getItem('app_license_key');
         let active = true;
-        window.electron?.getRuntimeEnvironment?.().then((environment) => {
-            // Production setup is not part of isolated development; its account and
-            // license state are intentionally separate from installed production.
-            if (active && (environment === 'development' || existingLicense)) navigate('/login');
+        Promise.all([
+            window.electron?.getRuntimeEnvironment?.().catch(() => 'production'),
+            window.electron?.checkLicense?.().catch(() => null),
+        ]).then(([environment, licenseRes]) => {
+            const mainProcessLicensed = licenseRes?.valid === true;
+            // Production setup is not part of isolated development; once main-process
+            // Ed25519 licensing is active, proceed straight to login.
+            if (active && (environment === 'development' || mainProcessLicensed || existingLicense)) {
+                navigate('/login');
+            }
         }).catch(() => {
             if (active && existingLicense) navigate('/login');
         });

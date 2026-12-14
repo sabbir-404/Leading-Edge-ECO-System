@@ -43,7 +43,7 @@ import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { MakeCadService } from './services/make/MakeCadService';
 import { MakeOrderService } from './services/make/MakeOrderService';
 import { MakeProductionService } from './services/make/MakeProductionService';
-import { isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
+import { isApprovedCloudflareDbTunnelUrl, isApprovedCloudflareTunnelUrl } from './utils/cloudflareTunnel';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
 import { WatchdogService } from './services/WatchdogService';
 import { generateLicenseForMachine } from './services/license-generation';
@@ -3577,9 +3577,21 @@ export function registerHandlers() {
         if (bf.locked) return { success: false, error: `Too many failed attempts. Try again in ${bf.remaining} minute(s).` };
 
         // --- PRIMARY & SOLE ONLINE AUTHENTICATOR: TrueNAS PostgreSQL erp_authenticate_operator RPC ---
-        if (nasClient) {
+        let activeNasClient = nasClient;
+        try {
+            const sbMod = await import('./supabase');
+            if (typeof sbMod.ensureNasReadyForAuth === 'function') {
+                const resolvedNas = await sbMod.ensureNasReadyForAuth(2500);
+                if (resolvedNas) activeNasClient = resolvedNas;
+            } else if (typeof sbMod.getDbClients === 'function') {
+                const resolvedNas = sbMod.getDbClients()?.nas;
+                if (resolvedNas) activeNasClient = resolvedNas;
+            }
+        } catch {}
+
+        if (activeNasClient) {
             try {
-                const { data: opSessionData, error: opSessionErr } = await nasClient.rpc('erp_authenticate_operator', {
+                const { data: opSessionData, error: opSessionErr } = await activeNasClient.rpc('erp_authenticate_operator', {
                     p_login: username,
                     p_password: password,
                     p_device_id: DEVICE_ID,
@@ -3588,7 +3600,7 @@ export function registerHandlers() {
 
                 const parseRpcBody = (err: any): any => {
                     if (!err) return null;
-                    if (typeof err === 'object' && ('error_code' in err || 'authenticated' in err)) return err;
+                    if (typeof err === 'object' && ('error_code' in err || 'authenticated' in err || 'code' in err)) return err;
                     try { return JSON.parse(String(err.message || err.details || '{}')); } catch { return null; }
                 };
 
@@ -3609,6 +3621,9 @@ export function registerHandlers() {
                     const licenseWarning: string | null = null;
 
                     SessionManager.setOperatorSessionToken(effectiveData.session_token);
+                    SessionManager.setOperatorSessionExpiresAt(
+                        typeof effectiveData.expires_at === 'string' ? effectiveData.expires_at : null
+                    );
                     SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
 
                     const { password_hash: _omit, user_groups, ...safeUser } = row;
@@ -3625,6 +3640,7 @@ export function registerHandlers() {
                         password_hash: offlineVerifierHash,
                         permissions: safeUser.permissions,
                         group_id: row.group_id ?? null,
+                        expires_at: typeof effectiveData.expires_at === 'string' ? effectiveData.expires_at : null,
                     });
                     SessionManager.setSession(safeUser);
                     void registerDevice(safeUser.username || username);
@@ -3634,23 +3650,45 @@ export function registerHandlers() {
                 // Explicit credential or lockout denial from PostgreSQL RPC
                 const rpcCode = String(effectiveData?.error_code || '');
                 if (rpcCode === 'AUTH_RATE_LIMITED') {
-                    return { success: false, error: effectiveData?.message || 'Too many failed login attempts. Try again in 15 minutes.' };
+                    return { success: false, errorCode: 'AUTH_RATE_LIMITED', error: effectiveData?.message || 'Too many failed login attempts. Try again in 15 minutes.' };
                 }
                 if (rpcCode === 'INVALID_CREDENTIALS' || rpcCode === 'ACCOUNT_INACTIVE') {
                     recordFailedLogin(username);
-                    return { success: false, error: effectiveData?.message || 'Invalid username or password.' };
+                    return { success: false, errorCode: rpcCode, error: effectiveData?.message || 'Invalid username or password.' };
+                }
+
+                const rpcErrMsg = String(opSessionErr?.message || effectiveData?.message || '');
+                const rpcErrCode = String(opSessionErr?.code || effectiveData?.code || '');
+
+                // Explicit Cloudflare Access denial — do not mask as network unreachable
+                if (rpcErrCode === 'CF_ACCESS_DENIED' || /Cloudflare Access denied|Cloudflare Access or proxy blocked/i.test(rpcErrMsg)) {
+                    return {
+                        success: false,
+                        errorCode: 'CF_ACCESS_DENIED',
+                        error: 'Cloudflare Access rejected this workstation’s Service Auth credentials for db.lenas.me. Update them in Server Connection setup.'
+                    };
                 }
 
                 // If NAS JWT itself was rejected (PGRST301 / 401), do not fall back silently to bad config
-                const rpcErrMsg = String(opSessionErr?.message || '');
-                const rpcErrCode = String(opSessionErr?.code || '');
                 if (rpcErrCode === 'PGRST301' || /PGRST301|NAS database credential|PostgREST authentication error/i.test(rpcErrMsg)) {
-                    return { success: false, error: 'TrueNAS PostgREST rejected the workstation database token. Verify your NAS JWT in Settings > Database & API.' };
+                    return {
+                        success: false,
+                        errorCode: 'NAS_JWT_INVALID',
+                        error: 'TrueNAS PostgREST rejected the workstation database token. Configure a valid NAS JWT in Server Connection setup.'
+                    };
                 }
                 // Transient/offline network error falls through to encrypted offline vault
                 console.warn('[AUTH] TrueNAS authentication unavailable, checking encrypted offline vault:', rpcErrMsg || rpcCode);
             } catch (reqErr: any) {
-                console.warn('[AUTH] TrueNAS authentication request error, checking encrypted offline vault:', reqErr?.message || reqErr);
+                const caughtMsg = String(reqErr?.message || reqErr || '');
+                if (/Cloudflare Access denied|Cloudflare Access or proxy blocked/i.test(caughtMsg)) {
+                    return {
+                        success: false,
+                        errorCode: 'CF_ACCESS_DENIED',
+                        error: 'Cloudflare Access rejected this workstation’s Service Auth credentials for db.lenas.me. Update them in Server Connection setup.'
+                    };
+                }
+                console.warn('[AUTH] TrueNAS authentication request error, checking encrypted offline vault:', caughtMsg);
             }
         }
 
@@ -3659,16 +3697,52 @@ export function registerHandlers() {
         if (vaultRes) {
             resetLoginAttempts(username);
             SessionManager.setOperatorSessionToken(null);
+            SessionManager.setOperatorSessionExpiresAt(null);
             SessionManager.setSession(vaultRes.user);
             return { success: true, user: vaultRes.user, offlineMode: true };
         }
 
-        if (!nasClient) {
-            return { success: false, error: 'TrueNAS PostgreSQL client is not configured and no matching offline session exists.' };
+        if (!activeNasClient) {
+            return { success: false, errorCode: 'NAS_NOT_CONFIGURED', error: 'TrueNAS PostgreSQL client is not configured and no matching offline session exists.' };
         }
 
         recordFailedLogin(username);
-        return { success: false, error: 'Could not reach TrueNAS authentication server or verify offline credentials.' };
+        return { success: false, errorCode: 'NAS_UNREACHABLE', error: 'Could not reach TrueNAS authentication server or verify offline credentials.' };
+    });
+
+    ipcMain.handle('validate-operator-session', async () => {
+        const session = SessionManager.getSession();
+        if (!session) {
+            return { valid: false, reason: 'NO_SESSION' };
+        }
+        if (SessionManager.isOperatorSessionExpired()) {
+            clearSession();
+            SessionManager.clearSession();
+            if (typeof (cache as any).clearAll === 'function') (cache as any).clearAll();
+            return { valid: false, reason: 'EXPIRED' };
+        }
+        const opToken = SessionManager.getOperatorSessionToken();
+        const nas = getScopedAdminNasClient();
+        if (opToken && nas) {
+            try {
+                const { data, error } = await nas.rpc('erp_validate_operator_session', {
+                    p_session_token: opToken,
+                });
+                if (!error && data && typeof data === 'object' && data.valid === false) {
+                    clearSession();
+                    SessionManager.clearSession();
+                    if (typeof (cache as any).clearAll === 'function') (cache as any).clearAll();
+                    return { valid: false, reason: 'REVOKED_OR_EXPIRED' };
+                }
+            } catch {
+                // Transient network outage does not revoke an otherwise unexpired local session.
+            }
+        }
+        return {
+            valid: true,
+            user: session,
+            expiresAt: SessionManager.getOperatorSessionExpiresAt(),
+        };
     });
 
     ipcMain.handle('clear-session', async () => {
@@ -3683,6 +3757,7 @@ export function registerHandlers() {
             SupabaseQuotaManager.getInstance().registerReconciliationClient(null);
             clearSession();
             SessionManager.clearSession();
+            if (typeof (cache as any).clearAll === 'function') (cache as any).clearAll();
             return { success: true };
         } catch (e) {
             return { success: false, error: String(e) };
@@ -3930,6 +4005,174 @@ export function registerHandlers() {
         }
         const { failoverEngine } = await import('./supabase');
         return await failoverEngine.bootstrapFallbackDataset();
+    });
+
+    const isApprovedPrivateDirectNasUrl = (rawUrl: string): boolean => {
+        try {
+            const parsed = new URL(rawUrl.trim());
+            if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+            if (parsed.username || parsed.password) return false;
+            const host = parsed.hostname.toLowerCase();
+            if (['localhost', '127.0.0.1', '::1'].includes(host)) return true;
+            if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+            if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+            if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+            if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+            return false;
+        } catch {
+            return false;
+        }
+    };
+
+    const buildPreloginConnectionStatus = async () => {
+        const environment = getRuntimeEnvironment();
+        const sbMod = await import('./supabase');
+        const cfg = typeof sbMod.loadConfig === 'function' ? sbMod.loadConfig() : ({} as any);
+        const jwtDiag = typeof sbMod.getNasJwtDiagnostics === 'function'
+            ? sbMod.getNasJwtDiagnostics()
+            : { status: 'missing', role: null, expiresAtIso: null, detail: 'NAS database JWT is not configured.' };
+        const failoverStatus = sbMod.failoverEngine?.getStatus?.() || {
+            activeNasUrl: null,
+            connectionTier: 'offline',
+            isNasReachable: false,
+            nasAuthorizationError: false,
+        };
+        const hasCfAccess = Boolean(cfg?.cfAccessClientId && cfg?.cfAccessClientSecret);
+        const session = SessionManager.getSession();
+        const isSuper = isSessionSuperadmin(session);
+        const needsWorkstationBootstrap =
+            environment !== 'development' &&
+            (jwtDiag.status !== 'valid' ||
+                Boolean(failoverStatus.nasAuthorizationError) ||
+                (!failoverStatus.isNasReachable && !hasCfAccess));
+
+        return {
+            environment,
+            activeNasUrl: failoverStatus.activeNasUrl || cfg?.nasTunnelUrl || cfg?.nasUrl || null,
+            connectionTier: failoverStatus.connectionTier,
+            isNasReachable: Boolean(failoverStatus.isNasReachable),
+            nasAuthorizationError: Boolean(failoverStatus.nasAuthorizationError),
+            nasJwtStatus: jwtDiag.status,
+            nasJwtDetail: jwtDiag.detail,
+            hasValidNasJwt: jwtDiag.status === 'valid',
+            hasCfAccess,
+            cfAccessClientIdConfigured: Boolean(cfg?.cfAccessClientId),
+            nasTunnelUrl: cfg?.nasTunnelUrl || (environment === 'production' ? 'https://db.lenas.me' : ''),
+            nasUrl: cfg?.nasUrl || '',
+            canBootstrapConnection: isSuper || (!session && needsWorkstationBootstrap),
+        };
+    };
+
+    ipcMain.handle('get-prelogin-connection-status', async () => {
+        try {
+            return await buildPreloginConnectionStatus();
+        } catch (e: any) {
+            return {
+                environment: getRuntimeEnvironment(),
+                activeNasUrl: null,
+                connectionTier: 'offline',
+                isNasReachable: false,
+                nasAuthorizationError: false,
+                nasJwtStatus: 'missing',
+                nasJwtDetail: e?.message || 'Unable to inspect connection state.',
+                hasValidNasJwt: false,
+                hasCfAccess: false,
+                cfAccessClientIdConfigured: false,
+                nasTunnelUrl: '',
+                nasUrl: '',
+                canBootstrapConnection: getRuntimeEnvironment() !== 'development',
+            };
+        }
+    });
+
+    ipcMain.handle('save-initial-workstation-config', async (_e, incoming: any) => {
+        const current = await buildPreloginConnectionStatus();
+        const session = SessionManager.getSession();
+        if (!isSessionSuperadmin(session) && !current.canBootstrapConnection) {
+            return {
+                success: false,
+                error: 'Unauthorized: Workstation TrueNAS credentials are already configured. Sign in as a Superadmin to modify them in Settings > Database & API.',
+            };
+        }
+
+        const payload = incoming && typeof incoming === 'object' ? incoming : {};
+        if (payload.serviceRoleKey !== undefined) {
+            return { success: false, error: 'Supabase service_role keys are prohibited in desktop configuration.' };
+        }
+        if (payload.url !== undefined || payload.anonKey !== undefined) {
+            return { success: false, error: 'Legacy Supabase project fields are prohibited in workstation connection setup.' };
+        }
+
+        const sanitized: Record<string, any> = {};
+
+        if (typeof payload.nasTunnelUrl === 'string' && payload.nasTunnelUrl.trim()) {
+            const tunnelDb = payload.nasTunnelUrl.trim().replace(/\/+$/, '');
+            if (!isApprovedCloudflareDbTunnelUrl(tunnelDb)) {
+                return { success: false, error: 'Tunnel Database URL must be an approved TrueNAS Cloudflare Tunnel endpoint (https://db.lenas.me).' };
+            }
+            sanitized.nasTunnelUrl = tunnelDb;
+        }
+
+        if (typeof payload.nasTunnelStorageUrl === 'string' && payload.nasTunnelStorageUrl.trim()) {
+            const tunnelStorage = payload.nasTunnelStorageUrl.trim().replace(/\/+$/, '');
+            if (!isApprovedCloudflareTunnelUrl(tunnelStorage, 'storage')) {
+                return { success: false, error: 'Tunnel Storage URL must be an approved TrueNAS Cloudflare Storage endpoint (https://storage.lenas.me).' };
+            }
+            sanitized.nasTunnelStorageUrl = tunnelStorage;
+        }
+
+        if (typeof payload.nasUrl === 'string' && payload.nasUrl.trim()) {
+            const directUrl = payload.nasUrl.trim().replace(/\/+$/, '');
+            if (!isApprovedPrivateDirectNasUrl(directUrl)) {
+                return { success: false, error: 'Direct TrueNAS URL must use a private LAN, Tailscale, or loopback address.' };
+            }
+            sanitized.nasUrl = directUrl;
+        }
+
+        if (typeof payload.nasLocalUrl === 'string' && payload.nasLocalUrl.trim()) {
+            const localUrl = payload.nasLocalUrl.trim().replace(/\/+$/, '');
+            if (!isApprovedPrivateDirectNasUrl(localUrl)) {
+                return { success: false, error: 'Local LAN TrueNAS URL must use a private LAN or loopback address.' };
+            }
+            sanitized.nasLocalUrl = localUrl;
+        }
+
+        if (typeof payload.cfAccessClientId === 'string' && payload.cfAccessClientId.trim()) {
+            sanitized.cfAccessClientId = payload.cfAccessClientId.trim();
+        }
+        if (typeof payload.cfAccessClientSecret === 'string' && payload.cfAccessClientSecret.trim()) {
+            sanitized.cfAccessClientSecret = payload.cfAccessClientSecret.trim();
+        }
+        if (typeof payload.nasJwtToken === 'string' && payload.nasJwtToken.trim()) {
+            const token = payload.nasJwtToken.trim();
+            if (token.length > 16384 || token.split('.').length !== 3) {
+                return { success: false, error: 'NAS database credential must be a valid 3-part HS256 JWT.' };
+            }
+            const sbMod = await import('./supabase');
+            if (typeof sbMod.validateNasJwtClaims === 'function') {
+                const diag = sbMod.validateNasJwtClaims(token);
+                if (diag.status !== 'valid') {
+                    return { success: false, error: `Invalid NAS JWT: ${diag.detail}` };
+                }
+            }
+            sanitized.nasJwtToken = token;
+        }
+
+        if (Object.keys(sanitized).length === 0) {
+            return { success: false, error: 'Enter at least one TrueNAS connection credential to save.' };
+        }
+
+        try {
+            saveSupabaseConfig(sanitized);
+            const sbMod = await import('./supabase');
+            if (typeof sbMod.ensureNasReadyForAuth === 'function') {
+                await sbMod.ensureNasReadyForAuth(3000);
+            }
+            const refreshed = await buildPreloginConnectionStatus();
+            return { success: true, status: refreshed };
+        } catch (e: any) {
+            return { success: false, error: e?.message || 'Failed to save workstation connection settings.' };
+        }
     });
 
     ipcMain.handle('get-supabase-config', async () => {

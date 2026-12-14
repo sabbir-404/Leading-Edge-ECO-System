@@ -3,11 +3,14 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { LICENSE_VERIFICATION_PUBLIC_KEY } from '../license-manager';
+import { LICENSE_VERIFICATION_PUBLIC_KEYS } from '../license-manager';
 
 const getProtectedKeyPaths = (): { encrypted: string[]; pem: string[] } => {
     const profile = os.homedir();
-    const appData = process.env.APPDATA || path.join(profile, 'AppData', 'Roaming');
+    const appData = process.env.APPDATA
+        || (process.platform === 'darwin'
+            ? path.join(profile, 'Library', 'Application Support')
+            : path.join(profile, 'AppData', 'Roaming'));
     return {
         encrypted: [
             path.join(profile, '.developer-license-signing-key.dpapi'),
@@ -43,7 +46,7 @@ const decryptWindowsDpapi = (encrypted: string): string | null => {
 const isProductionSigningKey = (privateKey: string): boolean => {
     try {
         const actualPublicKey = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'pem' }).toString().trim();
-        return actualPublicKey === LICENSE_VERIFICATION_PUBLIC_KEY.trim();
+        return LICENSE_VERIFICATION_PUBLIC_KEYS.some((key) => key.trim() === actualPublicKey);
     } catch {
         return false;
     }
@@ -83,7 +86,7 @@ export const resolveLicenseSigningKey = (): string | null => {
 export const generateSignedMachineLicense = (
     machineId: string,
     privateKey: string,
-    verificationPublicKey = LICENSE_VERIFICATION_PUBLIC_KEY,
+    verificationPublicKey?: string,
 ): string => {
     const normalizedMachineId = typeof machineId === 'string' ? machineId.trim().toUpperCase() : '';
     if (!/^LE-[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(normalizedMachineId)) {
@@ -94,7 +97,10 @@ export const generateSignedMachineLicense = (
     }
 
     const publicKey = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'pem' }).toString().trim();
-    if (publicKey !== verificationPublicKey.trim()) {
+    const allowedPublicKeys = verificationPublicKey
+        ? [verificationPublicKey]
+        : LICENSE_VERIFICATION_PUBLIC_KEYS;
+    if (!allowedPublicKeys.some((key) => key.trim() === publicKey)) {
         throw new Error('The configured signing key does not match this software’s license verifier.');
     }
 

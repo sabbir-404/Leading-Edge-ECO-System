@@ -1358,13 +1358,77 @@ function recreateNasClient(url: string) {
                 const isOperatorCredentialRpc =
                     relativePath.includes('/rpc/erp_authenticate_operator') ||
                     relativePath.includes('/rpc/erp_verify_admin_password');
+                const isCloudflareAccessBlock = Boolean(
+                    resp.headers.get('cf-access-aud') ||
+                    resp.headers.get('cf-access-domain') ||
+                    resp.headers.get('cf-mitigated')
+                );
+                if (isAuthBlocked && isCloudflareAccessBlock) {
+                    const cfErrMsg = `Cloudflare Access denied workstation access (${resp.status} ${resp.statusText}). Verify CF-Access-Client-Id and CF-Access-Client-Secret.`;
+                    failoverEngine.recordNasAuthorizationFailure(new Error(cfErrMsg));
+                    return new Response(
+                        JSON.stringify({
+                            code: 'CF_ACCESS_DENIED',
+                            message: cfErrMsg,
+                            details: null,
+                            hint: 'Configure valid Cloudflare Access Service Auth headers in Server Connection setup.'
+                        }),
+                        { status: 403, statusText: 'Forbidden', headers: { 'Content-Type': 'application/json' } }
+                    );
+                }
                 if (isAuthBlocked && !isHtmlBlock) {
+                    if (isOperatorCredentialRpc && resp.status === 403) {
+                        // Distinguish genuine PostgREST erp_authenticate_operator 403 (INVALID_CREDENTIALS / AUTH_RATE_LIMITED)
+                        // from a JSON 403 returned by Cloudflare Access or an upstream gateway.
+                        let clonedBodyText = '';
+                        try {
+                            clonedBodyText = await resp.clone().text();
+                        } catch {}
+                        let parsedBody: any = null;
+                        try {
+                            parsedBody = clonedBodyText ? JSON.parse(clonedBodyText) : null;
+                        } catch {}
+                        const isGenuineOperatorDenial = Boolean(
+                            parsedBody &&
+                            typeof parsedBody === 'object' &&
+                            ('authenticated' in parsedBody || 'error_code' in parsedBody)
+                        );
+                        if (!isGenuineOperatorDenial) {
+                            const gatewayMsg = (parsedBody?.aud || parsedBody?.status_code === 403)
+                                ? 'Cloudflare Access denied workstation access (403). Verify CF-Access-Client-Id and CF-Access-Client-Secret.'
+                                : `Database authorization rejected: ${resp.status} ${resp.statusText} (PostgREST authentication error)`;
+                            failoverEngine.recordNasAuthorizationFailure(new Error(gatewayMsg));
+                            return new Response(
+                                JSON.stringify({
+                                    code: (parsedBody?.aud || parsedBody?.status_code === 403) ? 'CF_ACCESS_DENIED' : 'PGRST301',
+                                    message: gatewayMsg,
+                                    details: null,
+                                    hint: 'Verify Cloudflare Access Service Auth headers and NAS JWT in Server Connection setup.'
+                                }),
+                                { status: resp.status, statusText: resp.statusText, headers: { 'Content-Type': 'application/json' } }
+                            );
+                        }
+                        return resp;
+                    }
                     if (!isOperatorCredentialRpc) {
                         failoverEngine.recordNasAuthorizationFailure(
                             new Error(`Database authorization rejected: ${resp.status} ${resp.statusText} (PostgREST authentication error)`)
                         );
                     }
                     return resp;
+                }
+                if (isOperatorCredentialRpc && isHtmlBlock && isAuthBlocked) {
+                    const cfErrMsg = `Cloudflare Access or proxy blocked authentication (${resp.status} ${resp.statusText}). Verify CF-Access-Client-Id and CF-Access-Client-Secret.`;
+                    failoverEngine.recordNasAuthorizationFailure(new Error(cfErrMsg));
+                    return new Response(
+                        JSON.stringify({
+                            code: 'CF_ACCESS_DENIED',
+                            message: cfErrMsg,
+                            details: null,
+                            hint: 'Configure valid Cloudflare Access Service Auth headers in Server Connection setup.'
+                        }),
+                        { status: 403, statusText: 'Forbidden', headers: { 'Content-Type': 'application/json' } }
+                    );
                 }
 
                 let classifiedError: string;
@@ -1490,12 +1554,12 @@ export function reinitSupabaseClients(): void {
             defaultNasCandidate = config.nasUrl || config.nasLocalUrl || localNasUrl;
         } else if (isLastWorkingValid) {
             defaultNasCandidate = lastWorking;
+        } else if (hasCf && config.nasTunnelUrl && isApprovedCloudflareDbTunnelUrl(config.nasTunnelUrl)) {
+            defaultNasCandidate = config.nasTunnelUrl;
         } else if (config.nasUrl) {
             defaultNasCandidate = config.nasUrl;
         } else if (config.nasLocalUrl && config.nasLocalUrl !== 'http://192.168.1.14:3001') {
             defaultNasCandidate = config.nasLocalUrl;
-        } else if (hasCf && config.nasTunnelUrl) {
-            defaultNasCandidate = config.nasTunnelUrl;
         } else {
             defaultNasCandidate = 'http://100.88.85.6:3001';
         }
@@ -1574,6 +1638,51 @@ export function reinitSupabaseClients(): void {
     } catch (e: any) {
         console.error('[SUPABASE] Failed to initialize clients:', e.message);
     }
+}
+
+/**
+ * Waits briefly for startup endpoint resolution (and triggers one fresh probe if
+ * NAS is currently marked offline) so authentication hits the fastest reachable
+ * TrueNAS endpoint instead of racing against an unreachable startup default.
+ */
+export async function ensureNasReadyForAuth(timeoutMs = 2500): Promise<SupabaseClient | null> {
+    try {
+        if (dbReadyPromise) {
+            await Promise.race([
+                dbReadyPromise.catch(() => false),
+                new Promise<boolean>(resolve => setTimeout(() => resolve(false), timeoutMs))
+            ]);
+        }
+
+        const status = failoverEngine.getStatus();
+        if (!status.isNasReachable) {
+            const config = loadConfig();
+            const hasCfAccess = Boolean(config.cfAccessClientId && config.cfAccessClientSecret);
+            const rawTunnel = config.nasTunnelUrl || (NON_PRODUCTION ? '' : 'https://db.lenas.me');
+            const approvedTunnelUrl = !NON_PRODUCTION && hasCfAccess && isApprovedCloudflareDbTunnelUrl(rawTunnel)
+                ? rawTunnel
+                : undefined;
+            const candidates = {
+                localUrl: config.nasLocalUrl || (NON_PRODUCTION ? localNasUrl : 'http://192.168.1.14:3001'),
+                publicUrl: config.nasUrl || (NON_PRODUCTION ? localNasUrl : 'http://100.88.85.6:3001'),
+                tunnelUrl: approvedTunnelUrl,
+                cfHeaders: approvedTunnelUrl ? getApprovedCfAccessHeaders(approvedTunnelUrl, 'db') : {}
+            };
+            await Promise.race([
+                failoverEngine.checkNasConnectivity(candidates).catch(() => false),
+                new Promise<boolean>(resolve => setTimeout(() => resolve(false), timeoutMs))
+            ]);
+            const refreshed = failoverEngine.getStatus();
+            isNasOnline = refreshed.isNasReachable;
+            connectionState = refreshed.connectionTier;
+            activeNasUrl = refreshed.activeNasUrl;
+            const configuredUrls = new Set([candidates.localUrl, candidates.publicUrl, candidates.tunnelUrl].filter(Boolean));
+            if (refreshed.activeNasUrl && configuredUrls.has(refreshed.activeNasUrl)) {
+                recreateNasClient(refreshed.activeNasUrl);
+            }
+        }
+    } catch {}
+    return nasClient;
 }
 
 // Electron's OS-backed safeStorage may not be usable until the app is ready.

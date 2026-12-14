@@ -406,11 +406,17 @@ export class DatabaseFailoverEngine {
                 signal: controller.signal,
                 headers
             });
-            // Any HTTP response proves that the endpoint is reachable. In particular,
-            // PostgREST 401/403 means the NAS is online but this client lacks access.
-            const contentType = res.headers?.get?.('content-type') || '';
-            if (res.status === 403 && contentType.toLowerCase().includes('text/html')) return false;
-            return true;
+            const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+            const cfAccessAud = res.headers?.get?.('cf-access-aud') || '';
+            const cfAccessDomain = res.headers?.get?.('cf-access-domain') || '';
+            const hasCfAccessHeader =
+                (Boolean(cfAccessAud) && !cfAccessAud.includes('/')) ||
+                (Boolean(cfAccessDomain) && !cfAccessDomain.includes('/'));
+            // Reject HTML proxy/gateway blocks, Cloudflare Access denials, proxy 400s,
+            // 403/404 mismatches, and 5xx upstream errors so broken routes never win failover.
+            if (contentType.includes('text/html')) return false;
+            if (hasCfAccessHeader) return false;
+            return res.status === 200 || res.status === 204 || res.status === 401;
         } catch {
             return false;
         } finally {

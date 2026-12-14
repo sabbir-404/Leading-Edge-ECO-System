@@ -225,3 +225,188 @@
         transform: rotate(360deg);
     }
 }
+
+/* Pre-login Environment & TrueNAS Connection Banner */
+.login-env-banner {
+    margin-bottom: 1.15rem;
+    padding: 0.65rem 0.85rem;
+    border-radius: 10px;
+    font-size: 0.78rem;
+    line-height: 1.4;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.login-env-banner-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-weight: 600;
+}
+
+.login-env-banner.env-dev {
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #d97706;
+}
+
+.dark .login-env-banner.env-dev {
+    color: #fbbf24;
+}
+
+.login-env-banner.env-warn {
+    background: rgba(239, 68, 68, 0.1);
+    border: 1px solid rgba(239, 68, 68, 0.32);
+    color: #dc2626;
+}
+
+.dark .login-env-banner.env-warn {
+    color: #fca5a5;
+}
+
+.login-env-banner.env-prod {
+    background: rgba(16, 185, 129, 0.1);
+    border: 1px solid rgba(16, 185, 129, 0.28);
+    color: #059669;
+}
+
+.dark .login-env-banner.env-prod {
+    color: #34d399;
+}
+
+.login-conn-trigger {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.38rem 0.7rem;
+    border-radius: 7px;
+    border: 1px solid currentColor;
+    background: transparent;
+    color: inherit;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.login-conn-trigger:hover {
+    opacity: 0.85;
+}
+
+/* Pre-login Workstation TrueNAS Setup Modal */
+.login-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(15, 23, 42, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+}
+
+.login-modal-card {
+    width: 100%;
+    max-width: 460px;
+    background: var(--card-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    padding: 1.5rem;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.4);
+}
+
+.login-modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+}
+
+.login-modal-header h2 {
+    margin: 0;
+    font-size: 1.05rem;
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+
+.login-modal-header p {
+    margin: 0.25rem 0 0;
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+}
+
+.login-modal-close {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 4px;
+}
+
+.login-conn-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+}
+
+.login-conn-form label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+}
+
+.login-conn-form label span {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.login-conn-form input {
+    width: 100%;
+    padding: 0.6rem 0.75rem;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    background: var(--input-bg);
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    font-family: monospace;
+    box-sizing: border-box;
+}
+
+.login-conn-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.6rem;
+    margin-top: 0.5rem;
+}
+
+.login-conn-cancel {
+    padding: 0.55rem 0.95rem;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.login-conn-save {
+    padding: 0.55rem 1.05rem;
+    border-radius: 8px;
+    border: none;
+    background: var(--accent-color);
+    color: #fff;
+    font-weight: 600;
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.login-conn-save:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+}

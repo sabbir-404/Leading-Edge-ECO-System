@@ -309,6 +309,31 @@ export interface ElectronAPI {
     onRedirect: (callback: (path: string) => void) => () => void;
     saveSupabaseConfig: (config: any) => Promise<any>;
     getSupabaseConfig: () => Promise<any>;
+    getPreloginConnectionStatus: () => Promise<{
+        environment: string;
+        activeNasUrl: string | null;
+        connectionTier: string;
+        isNasReachable: boolean;
+        nasAuthorizationError: boolean;
+        nasJwtStatus: string;
+        nasJwtDetail: string;
+        hasValidNasJwt: boolean;
+        hasCfAccess: boolean;
+        cfAccessClientIdConfigured: boolean;
+        nasTunnelUrl: string;
+        nasUrl: string;
+        canBootstrapConnection: boolean;
+    }>;
+    saveInitialWorkstationConfig: (config: {
+        nasTunnelUrl?: string;
+        nasTunnelStorageUrl?: string;
+        nasUrl?: string;
+        nasLocalUrl?: string;
+        cfAccessClientId?: string;
+        cfAccessClientSecret?: string;
+        nasJwtToken?: string;
+    }) => Promise<{ success: boolean; error?: string; status?: any }>;
+    validateOperatorSession: () => Promise<{ valid: boolean; reason?: string; user?: any; expiresAt?: string | null }>;
     getDeviceId: () => Promise<string>;
     activateLicense: (key: string) => Promise<any>;
 
