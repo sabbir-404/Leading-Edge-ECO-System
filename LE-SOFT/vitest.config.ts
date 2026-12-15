@@ -7,6 +7,7 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     setupFiles: './tests/setup.ts',
+    fileParallelism: process.env.LE_SOFT_TEST_PG !== '1',
     exclude: [...configDefaults.exclude, '**/*.live.test.ts'],
   },
 });

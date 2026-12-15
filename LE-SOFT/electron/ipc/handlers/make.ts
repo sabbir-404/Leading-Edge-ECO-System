@@ -2233,16 +2233,56 @@ export function registerMakeHandlers(): void {
         if (!canModifyMakeOrder(session)) {
             return { error: 'Forbidden: Session lacks MAKE order modification permissions' };
         }
-        if (part.id) {
+        const partName = typeof part?.part_name === 'string' ? part.part_name.trim() : '';
+        if (!partName) {
+            return { error: 'Part name is required.' };
+        }
+        if (part?.id) {
+            const partId = Number(part.id);
+            if (!Number.isInteger(partId) || partId <= 0) {
+                return { error: 'Invalid part ID.' };
+            }
+            const { data: existingPart, error: existingErr } = await supabase
+                .from('make_order_parts')
+                .select('id, order_id')
+                .eq('id', partId)
+                .maybeSingle();
+            if (existingErr || !existingPart) {
+                return { error: existingErr?.message || 'Part not found.' };
+            }
+            await assertOrderAccess(existingPart.order_id, session, { requireWrite: true });
             const { data, error } = await supabase.from('make_order_parts')
-                .update({ part_name: part.part_name, length: part.length, width: part.width, height: part.height, notes: part.notes, sort_order: part.sort_order })
-                .eq('id', part.id).select().maybeSingle();
+                .update({
+                    part_name: partName,
+                    length: part.length ?? '',
+                    width: part.width ?? '',
+                    height: part.height ?? '',
+                    notes: part.notes ?? '',
+                    sort_order: Number(part.sort_order) || 0,
+                })
+                .eq('id', partId)
+                .select()
+                .maybeSingle();
             if (error) return { error: error.message };
             return decryptObject(data);
         } else {
+            const orderId = Number(part?.order_id);
+            if (!Number.isInteger(orderId) || orderId <= 0) {
+                return { error: 'Valid order ID is required.' };
+            }
+            await assertOrderAccess(orderId, session, { requireWrite: true });
             const { data, error } = await supabase.from('make_order_parts')
-                .insert({ order_id: part.order_id, part_name: part.part_name, length: part.length || '', width: part.width || '', height: part.height || '', notes: part.notes || '', sort_order: part.sort_order || 0 })
-                .select().maybeSingle();
+                .insert({
+                    order_id: orderId,
+                    part_name: partName,
+                    length: part.length || '',
+                    width: part.width || '',
+                    height: part.height || '',
+                    notes: part.notes || '',
+                    sort_order: Number(part.sort_order) || 0,
+                })
+                .select()
+                .maybeSingle();
             if (error) return { error: error.message };
             return decryptObject(data);
         }
@@ -2253,7 +2293,20 @@ export function registerMakeHandlers(): void {
         if (!canModifyMakeOrder(session)) {
             return { error: 'Forbidden: Session lacks MAKE order modification permissions' };
         }
-        const { error } = await supabase.from('make_order_parts').delete().eq('id', partId);
+        const numericPartId = Number(partId);
+        if (!Number.isInteger(numericPartId) || numericPartId <= 0) {
+            return { error: 'Invalid part ID.' };
+        }
+        const { data: existingPart, error: fetchErr } = await supabase
+            .from('make_order_parts')
+            .select('id, order_id')
+            .eq('id', numericPartId)
+            .maybeSingle();
+        if (fetchErr || !existingPart) {
+            return { error: fetchErr?.message || 'Part not found.' };
+        }
+        await assertOrderAccess(existingPart.order_id, session, { requireWrite: true });
+        const { error } = await supabase.from('make_order_parts').delete().eq('id', numericPartId);
         return error ? { error: error.message } : { success: true };
     });
 
@@ -3022,9 +3075,12 @@ export function registerMakeHandlers(): void {
     // ── 14. Dashboard Stats ───────────────────────────────────────────────────
     ipcMain.handle('make-get-dashboard-stats', async () => {
         const session = requireSession();
+        if (!canViewMakeOrders(session)) {
+            throw new Error('Forbidden: Session lacks MAKE permissions');
+        }
         const role = (session?.role || '').toLowerCase();
         const isSales = ['salesperson', 'salesman', 'sales'].includes(role);
-        if (isSales && !session?.userId) return { total: 0, totalOrders: 0, pending: 0, inProgress: 0, readyForDispatch: 0, delivered: 0, completed: 0, byStatus: {}, pendingDelivery: [], recent: [], recentOrders: [] };
+        if (isSales && !session?.userId) return { total: 0, totalOrders: 0, pending: 0, inProgress: 0, readyForDispatch: 0, delivered: 0, completed: 0, cancelled: 0, byStatus: {}, pendingDelivery: [], recent: [], recentOrders: [] };
         let orderStatsQuery = supabase.from('make_orders')
             .select('status, priority, created_at, furniture_name, designer_name, id')
             .order('created_at', { ascending: false });
@@ -3038,6 +3094,7 @@ export function registerMakeHandlers(): void {
         ).length;
         const readyForDispatch = orders.filter(o => ['Dispatch', 'Ready to Ship', 'Ready for Dispatch'].includes(o.status)).length;
         const delivered = orders.filter(o => ['Delivered', 'Completed'].includes(o.status)).length;
+        const cancelled = orders.filter(o => ['Cancelled', 'Canceled'].includes(o.status)).length;
         const completed = readyForDispatch + delivered;
         const pending = orders.filter(o => ['Pending Approval', 'Awaiting Pricing', 'Pricing Done', 'Placed'].includes(o.status)).length;
 
@@ -3059,6 +3116,7 @@ export function registerMakeHandlers(): void {
             readyForDispatch,
             delivered,
             completed,
+            cancelled,
             byStatus,
             stageBreakdown: byStatus,
             pendingDelivery,
@@ -3117,24 +3175,39 @@ export function registerMakeHandlers(): void {
             const role = (session.role || '').toLowerCase();
             if (['salesperson', 'salesman', 'sales'].includes(role)) {
                 if (!session?.userId) return [];
+                const canViewSale = !!session?.permissions?.view_product_sale_price;
                 return (orders || []).filter((o: any) => Number(o.salesman_id) === Number(session.userId)).map((o: any) => {
                     const { current_stage_photo: _currentPhoto, stage_photo_url: _stagePhoto, factory_photo_url: _factoryPhoto, ...safe } = o;
+                    if (!canViewSale) {
+                        delete safe.sale_price;
+                        delete safe.custom_price;
+                        delete safe.final_price;
+                        delete safe.total_sale_price;
+                        delete safe.money_received;
+                    }
                     if (safe.custom_details && typeof safe.custom_details === 'object') {
                         const { current_stage_photo: _customPhoto, stage_photo_url: _customStagePhoto, ...details } = safe.custom_details;
+                        if (!canViewSale) {
+                            delete details.subtotal;
+                            delete details.final_price;
+                            delete details.money_received;
+                        }
                         safe.custom_details = details;
                     }
                     return safe;
                 });
             }
             if (role === 'factory_manager' || role === 'factory manager' || role === 'factory') {
-                return (orders || []).map((o: any) => {
-                    const { sale_price, custom_price, final_price, total_sale_price, money_received, amount_due, payment_status, ...rest } = o;
-                    if (rest.custom_details && typeof rest.custom_details === 'object') {
-                        const { subtotal, final_price: cFinal, money_received: cRec, amount_due: cDue, payment_status: cStat, ...safeDetails } = rest.custom_details;
-                        rest.custom_details = safeDetails;
-                    }
-                    return rest;
-                });
+                return (orders || [])
+                    .filter((o: any) => o.approval_status === 'sales_approved' && (!Number(o.amount_due || 0) || o.admin_approval_status === 'approved'))
+                    .map((o: any) => {
+                        const { sale_price, custom_price, final_price, total_sale_price, money_received, amount_due, payment_status, customer_name, customer_phone, customer_email, shipping_address, delivery_address, location_landmark, receiver_name, receiver_phone, ...rest } = o;
+                        if (rest.custom_details && typeof rest.custom_details === 'object') {
+                            const { subtotal, final_price: cFinal, money_received: cRec, amount_due: cDue, payment_status: cStat, ...safeDetails } = rest.custom_details;
+                            rest.custom_details = safeDetails;
+                        }
+                        return rest;
+                    });
             }
 
             return orders;

@@ -2709,7 +2709,7 @@ export class MakeOrderService {
         // 2. Fetch order to inspect financial dependencies
         const { data: order, error: fetchErr } = await supabase
             .from('make_orders')
-            .select('id, order_number, status, reference_bill_no')
+            .select('id, order_number, status, reference_bill_no, bill_id, money_received')
             .eq('id', orderId)
             .maybeSingle();
 
@@ -2718,9 +2718,9 @@ export class MakeOrderService {
         }
 
         // 3. Financial dependency check
-        // If order has an active reference bill or is marked Delivered/Billed in accounting
+        // If order has an active reference bill, posted bill link, or recorded customer payments, protect ledger history.
+        let protectionReason: string | null = null;
         if (order.reference_bill_no && order.reference_bill_no.trim() !== '') {
-            // Check if referenced bill exists and is active/posted
             const { data: bill } = await supabase
                 .from('bills')
                 .select('id, invoice_number, grand_total')
@@ -2728,33 +2728,44 @@ export class MakeOrderService {
                 .maybeSingle();
 
             if (bill) {
-                // Financially protected: Do NOT physically destroy accounting history!
-                // Safely cancel/void the order status rather than breaking ledger integrity.
-                await supabase.from('make_orders').update({
-                    status: 'Cancelled',
-                    approval_status: 'cancelled',
-                    rejection_reason: `Order cancelled by ${actorSession.fullName || actorSession.username} (Protected by active Bill #${bill.invoice_number})`,
-                    updated_at: new Date().toISOString()
-                }).eq('id', orderId);
-
-                await supabase.from('make_order_updates').insert({
-                    order_id: orderId,
-                    status: 'Cancelled',
-                    note: `Order cancelled (Financially protected under Bill #${bill.invoice_number} - physical record preserved for ledger history)`,
-                    updated_by: `${actorSession.fullName || actorSession.username} (${actorSession.role})`
-                });
-
-                return {
-                    success: true,
-                    financiallyProtected: true,
-                    error: `Order is linked to active Bill #${bill.invoice_number}. To protect ledger integrity, the order status was safely set to Cancelled rather than destroyed.`
-                };
+                protectionReason = `Bill #${bill.invoice_number}`;
             }
+        }
+        if (!protectionReason && order.bill_id) {
+            protectionReason = `Bill ID #${order.bill_id}`;
+        }
+        if (!protectionReason && Number(order.money_received || 0) > 0) {
+            protectionReason = `recorded payment (৳${Number(order.money_received).toLocaleString()})`;
+        }
+
+        if (protectionReason) {
+            // Financially protected: Do NOT physically destroy accounting history!
+            // Safely cancel/void the order status rather than breaking ledger integrity.
+            await supabase.from('make_orders').update({
+                status: 'Cancelled',
+                approval_status: 'cancelled',
+                rejection_reason: `Order cancelled by ${actorSession.fullName || actorSession.username} (Protected by active ${protectionReason})`,
+                updated_at: new Date().toISOString()
+            }).eq('id', orderId);
+
+            await supabase.from('make_order_updates').insert({
+                order_id: orderId,
+                status: 'Cancelled',
+                note: `Order cancelled (Financially protected under ${protectionReason} - physical record preserved for ledger history)`,
+                updated_by: `${actorSession.fullName || actorSession.username} (${actorSession.role})`
+            });
+
+            return {
+                success: true,
+                financiallyProtected: true,
+                error: `Order is linked to active ${protectionReason}. To protect ledger integrity, the order status was safely set to Cancelled rather than destroyed.`
+            };
         }
 
         // 4. Transactional deletion of deletable unposted order
         try {
             // Delete dependent records in order to ensure clean cascade across any DB engine
+            await supabase.from('make_order_payments').delete().eq('order_id', orderId);
             await supabase.from('make_order_items').delete().eq('order_id', orderId);
             await supabase.from('make_order_updates').delete().eq('order_id', orderId);
             await supabase.from('make_order_versions').delete().eq('order_id', orderId);

@@ -420,6 +420,8 @@ function App() {
         {/* Quotation Module */}
         <Route path="/quotations" element={<ProtectedRoute><QuotationList /></ProtectedRoute>} />
         <Route path="/quotations/create" element={<ProtectedRoute><QuotationCreate /></ProtectedRoute>} />
+        <Route path="/quotations/edit/:id" element={<ProtectedRoute><QuotationCreate /></ProtectedRoute>} />
+        <Route path="/quotations/preview" element={<ProtectedRoute><QuotationPreview /></ProtectedRoute>} />
         <Route path="/quotations/preview/:id" element={<ProtectedRoute><QuotationPreview /></ProtectedRoute>} />
 
         {/* Permission Levels */}

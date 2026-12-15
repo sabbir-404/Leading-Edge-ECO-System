@@ -404,4 +404,46 @@ export const canCreateProductFromPlaceOrder = (): boolean => {
     return !!perms['create_product_from_place_order'];
 };
 
+// ── Quotation Builder Capabilities (aligned with Portal le-quotation-builder) ──
+
+export const canManageAllQuotations = (): boolean => {
+    if (isSuperadmin() || isAdmin()) return true;
+    const u = getUser();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    return !!(perms['manage_all_quotations'] || perms['see_all_quotations']);
+};
+
+export const canAuditQuotations = (): boolean => {
+    if (canManageAllQuotations()) return true;
+    const u = getUser();
+    const role = (u.role || localStorage.getItem('user_role') || '').toLowerCase().trim();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    return role === 'auditor' || role === 'make_auditor' || !!perms['audit_quotations'];
+};
+
+export const canWriteQuotations = (): boolean => {
+    if (isSuperadmin() || isAdmin()) return true;
+    const u = getUser();
+    const role = (u.role || localStorage.getItem('user_role') || '').toLowerCase().trim();
+    if (role === 'auditor' || role === 'make_auditor' || role === 'viewer') return false;
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    if (perms['write_quotation'] === false) return false;
+    return true;
+};
+
+export const canEditQuotationCharges = (): boolean => {
+    if (isSuperadmin() || isAdmin()) return true;
+    if (!canWriteQuotations()) return false;
+    const u = getUser();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    if (perms['edit_quotation_charges'] !== undefined) {
+        return !!perms['edit_quotation_charges'];
+    }
+    return true;
+};
+
+export const canDeleteQuotation = (): boolean => {
+    return isSuperadmin() || isAdmin();
+};
+
 

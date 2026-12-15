@@ -17,6 +17,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 -- ----------------------------------------------------------------------------
 DO $$
 BEGIN
+    PERFORM pg_advisory_xact_lock(690201014, 1);
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'web_anon') THEN
         CREATE ROLE web_anon NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
     END IF;
@@ -236,10 +237,19 @@ CREATE TABLE IF NOT EXISTS public.permission_levels (
     description TEXT,
     approver_role TEXT,
     approver_user_id INTEGER REFERENCES public.users(id) ON DELETE SET NULL,
+    workflow_key TEXT,
+    workflow_step INTEGER,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.permission_levels
+    ADD COLUMN IF NOT EXISTS workflow_key TEXT,
+    ADD COLUMN IF NOT EXISTS workflow_step INTEGER;
+
+CREATE INDEX IF NOT EXISTS idx_permission_levels_workflow
+    ON public.permission_levels(workflow_key, workflow_step);
 
 CREATE TABLE IF NOT EXISTS public.notifications (
     id SERIAL PRIMARY KEY,
@@ -251,9 +261,13 @@ CREATE TABLE IF NOT EXISTS public.notifications (
     route TEXT,
     action_path TEXT,
     action_label TEXT,
+    notification_key TEXT,
     metadata JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.notifications
+    ADD COLUMN IF NOT EXISTS notification_key TEXT;
 
 CREATE TABLE IF NOT EXISTS public.hrm_employees (
     id SERIAL PRIMARY KEY,
@@ -460,33 +474,54 @@ CREATE TABLE IF NOT EXISTS public.nas_client_registry (
 );
 
 CREATE TABLE IF NOT EXISTS public.quotations (
-    id SERIAL PRIMARY KEY,
-    quote_number TEXT UNIQUE,
+    id BIGSERIAL PRIMARY KEY,
+    quote_number TEXT NOT NULL DEFAULT '',
+    quote_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    valid_until DATE,
+    valid_days INTEGER DEFAULT 5,
     customer_id INTEGER REFERENCES public.billing_customers(id) ON DELETE SET NULL,
+    company_name TEXT,
     customer_name TEXT,
-    customer_phone TEXT,
-    quote_date TEXT,
-    valid_until TEXT,
-    subtotal NUMERIC DEFAULT 0,
-    discount_total NUMERIC DEFAULT 0,
-    tax_total NUMERIC DEFAULT 0,
+    customer_address TEXT,
+    customer_mobile TEXT,
+    customer_email TEXT,
+    concerned_name TEXT,
+    concerned_phone TEXT,
+    concerned_email TEXT,
+    fitting_charge NUMERIC DEFAULT 0,
+    delivery_charge NUMERIC DEFAULT 0,
+    discount NUMERIC DEFAULT 0,
+    discount_type TEXT DEFAULT 'fixed',
+    discount_value NUMERIC DEFAULT 0,
+    advance_type TEXT DEFAULT 'percent',
+    advance_value NUMERIC DEFAULT 80,
     grand_total NUMERIC DEFAULT 0,
-    status TEXT DEFAULT 'Draft',
+    prepared_by TEXT,
+    prepared_by_role TEXT,
+    created_by_user_id INTEGER REFERENCES public.users(id) ON DELETE SET NULL,
+    updated_by_user_id INTEGER REFERENCES public.users(id) ON DELETE SET NULL,
+    source TEXT DEFAULT 'desktop',
+    display_settings JSONB DEFAULT '{}'::jsonb,
+    terms_json JSONB,
     notes TEXT,
-    created_by TEXT,
+    status TEXT DEFAULT 'Draft',
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS public.quotation_items (
-    id SERIAL PRIMARY KEY,
-    quotation_id INTEGER NOT NULL REFERENCES public.quotations(id) ON DELETE CASCADE,
-    product_id INTEGER REFERENCES public.products(id) ON DELETE SET NULL,
-    product_name TEXT,
-    sku TEXT,
+    id BIGSERIAL PRIMARY KEY,
+    quotation_id BIGINT NOT NULL REFERENCES public.quotations(id) ON DELETE CASCADE,
+    sl_no INTEGER NOT NULL DEFAULT 1,
+    image_path TEXT,
+    item_name TEXT,
+    specification TEXT,
+    unit TEXT DEFAULT 'pcs',
     quantity NUMERIC DEFAULT 1,
-    unit_price NUMERIC DEFAULT 0,
-    total_price NUMERIC DEFAULT 0
+    rate NUMERIC DEFAULT 0,
+    amount NUMERIC GENERATED ALWAYS AS (COALESCE(quantity, 0) * COALESCE(rate, 0)) STORED,
+    product_id BIGINT,
+    product_source TEXT
 );
 
 CREATE TABLE IF NOT EXISTS public.crm_customers (
@@ -724,11 +759,17 @@ CREATE TABLE IF NOT EXISTS public.make_orders (
     delivery_date TEXT,
     target_delivery_date TEXT,
     requested_delivery_date TEXT,
+    attachment_url TEXT,
+    total_price NUMERIC DEFAULT 0,
     invoice_attachment_urls JSONB DEFAULT '[]'::jsonb,
     pdf_urls TEXT[] DEFAULT '{}'::text[],
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.make_orders
+    ADD COLUMN IF NOT EXISTS attachment_url TEXT,
+    ADD COLUMN IF NOT EXISTS total_price NUMERIC DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS public.make_order_items (
     id BIGSERIAL PRIMARY KEY,
@@ -769,9 +810,15 @@ CREATE TABLE IF NOT EXISTS public.make_order_updates (
     note TEXT,
     photo_url TEXT,
     photo_urls JSONB DEFAULT '[]'::jsonb,
+    actor_name TEXT,
+    actor_role TEXT,
     updated_by TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.make_order_updates
+    ADD COLUMN IF NOT EXISTS actor_name TEXT,
+    ADD COLUMN IF NOT EXISTS actor_role TEXT;
 
 CREATE TABLE IF NOT EXISTS public.make_order_versions (
     id BIGSERIAL PRIMARY KEY,
@@ -806,9 +853,21 @@ CREATE TABLE IF NOT EXISTS public.make_order_parts (
     part_name TEXT NOT NULL,
     material TEXT,
     dimensions TEXT,
+    length TEXT,
+    width TEXT,
+    height TEXT,
+    notes TEXT,
+    sort_order INTEGER DEFAULT 0,
     quantity INTEGER DEFAULT 1,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE public.make_order_parts
+    ADD COLUMN IF NOT EXISTS length TEXT,
+    ADD COLUMN IF NOT EXISTS width TEXT,
+    ADD COLUMN IF NOT EXISTS height TEXT,
+    ADD COLUMN IF NOT EXISTS notes TEXT,
+    ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS public.make_order_approvals (
     id BIGSERIAL PRIMARY KEY,

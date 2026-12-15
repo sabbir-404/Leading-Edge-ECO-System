@@ -153,8 +153,13 @@ export interface ElectronAPI {
 
     // Quotations
     createQuotation: (payload: any) => Promise<any>;
+    updateQuotation: (payload: any) => Promise<any>;
+    duplicateQuotation: (id: number) => Promise<any>;
+    updateQuotationStatus: (payload: { id: number; status: string }) => Promise<any>;
     getQuotations: () => Promise<any[]>;
     getQuotation: (id: number) => Promise<any>;
+    quotationSearchCatalog: (query: string) => Promise<any[]>;
+    quotationExportPdf: (payload: { id?: number; quotation?: any }) => Promise<{ success: boolean; cancelled?: boolean; filePath?: string }>;
     deleteQuotation: (id: number) => Promise<any>;
 
     // Products (extended)

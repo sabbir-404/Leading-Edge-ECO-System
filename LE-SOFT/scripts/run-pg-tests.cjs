@@ -47,6 +47,21 @@ function compose(args) {
     });
 }
 
+async function ensureClusterRoles(connStr) {
+    const baselinePath = path.join(root, 'database', 'dev', '000_local_dev_roles_and_baseline.sql');
+    if (!fs.existsSync(baselinePath)) return;
+    const rolePreamble = fs.readFileSync(baselinePath, 'utf8').split('-- 2. Core ERP')[0];
+    if (!rolePreamble || !rolePreamble.includes('CREATE ROLE')) return;
+    const { Client } = require('pg');
+    const client = new Client({ connectionString: connStr });
+    await client.connect();
+    try {
+        await client.query(rolePreamble);
+    } finally {
+        await client.end().catch(() => {});
+    }
+}
+
 async function main() {
     validateLocalTestDatabase(connectionString);
     let started = false;
@@ -57,7 +72,16 @@ async function main() {
         started = true;
     }
 
-    const env = { ...process.env };
+    try {
+        await ensureClusterRoles(connectionString);
+    } catch (error) {
+        if (started) {
+            compose(['down', '-v', '--remove-orphans']);
+        }
+        throw error;
+    }
+
+    const env = { ...process.env, LE_SOFT_TEST_PG: '1' };
     for (const key of [
         'SUPABASE_STAGING_DB_URL', 'DATABASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY',
         'SUPABASE_SERVICE_ROLE_KEY', 'NAS_URL', 'NAS_JWT_TOKEN', 'NAS_STORAGE_URL',
@@ -78,6 +102,10 @@ const vitest = path.join(root, 'node_modules', 'vitest', 'vitest.mjs');
         'tests/integration/tombstone-authorization.pg-integration.test.ts',
         'tests/integration/supabase-quota-rpc.pg-integration.test.ts',
         'tests/integration/inventory-decrement-idempotency.pg-integration.test.ts',
+        'tests/integration/permission-levels-workflow.pg-integration.test.ts',
+        'tests/integration/make-order-cleanup.pg-integration.test.ts',
+        'tests/integration/quotation-builder.pg-integration.test.ts',
+        'tests/integration/shared-auth-parity.pg-integration.test.ts',
         ...process.argv.slice(2),
     ], { cwd: root, env, stdio: 'inherit', windowsHide: true });
     const code = await new Promise((resolve) => {

@@ -464,8 +464,13 @@ contextBridge.exposeInMainWorld('electron', {
 
     // ─── QUOTATION MODULE ───
     createQuotation: (payload: any) => ipcRenderer.invoke('create-quotation', payload),
+    updateQuotation: (payload: any) => ipcRenderer.invoke('update-quotation', payload),
+    duplicateQuotation: (id: number) => ipcRenderer.invoke('duplicate-quotation', id),
+    updateQuotationStatus: (payload: { id: number; status: string }) => ipcRenderer.invoke('update-quotation-status', payload),
     getQuotations: () => ipcRenderer.invoke('get-quotations'),
     getQuotation: (id: number) => ipcRenderer.invoke('get-quotation', id),
+    quotationSearchCatalog: (query: string) => ipcRenderer.invoke('quotation-search-catalog', query),
+    quotationExportPdf: (payload: { id?: number; quotation?: any }) => ipcRenderer.invoke('quotation-export-pdf', payload),
     deleteQuotation: (id: number) => ipcRenderer.invoke('delete-quotation', id),
 
     // ─── CUSTOMER LEDGER & EXCHANGES ───

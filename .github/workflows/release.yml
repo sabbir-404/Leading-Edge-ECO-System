@@ -9,7 +9,7 @@ on:
       version:
         description: 'Release version without leading v'
         required: true
-        default: '1.9.3-test.2'
+        default: '1.9.3-test.3'
       prerelease:
         description: 'Mark GitHub release as prerelease'
         type: boolean
@@ -41,7 +41,7 @@ jobs:
           elif [[ -n "$RELEASE_VERSION" ]]; then
             tag="v${RELEASE_VERSION}"
           else
-            tag="v1.9.3-test.2"
+            tag="v1.9.3-test.3"
           fi
 
           title="LE-SOFT ${tag#v}"

@@ -35,6 +35,7 @@ DECLARE
     v_login text;
     v_user public.users%ROWTYPE;
     v_group jsonb;
+    v_group_active boolean := true;
 BEGIN
     v_request_role := COALESCE(
         NULLIF(current_setting('request.jwt.claim.role', true), ''),
@@ -58,6 +59,7 @@ BEGIN
       FROM public.users AS u
      WHERE lower(u.username) = lower(v_login)
         OR (u.email IS NOT NULL AND lower(u.email) = lower(v_login))
+     ORDER BY (lower(u.username) = lower(v_login)) DESC, u.id ASC
      LIMIT 1;
 
     IF NOT FOUND THEN
@@ -68,25 +70,33 @@ BEGIN
         RETURN;
     END IF;
 
+    IF v_user.group_id IS NOT NULL THEN
+        SELECT coalesce(g.is_active, true),
+               jsonb_build_object(
+                   'id', g.id,
+                   'name', g.name,
+                   'description', g.description,
+                   'permissions', g.permissions,
+                   'is_active', g.is_active
+               )
+          INTO v_group_active, v_group
+          FROM public.user_groups AS g
+         WHERE g.id = v_user.group_id
+         LIMIT 1;
+
+        IF v_group_active IS NOT TRUE THEN
+            RETURN;
+        END IF;
+    END IF;
+
     IF v_user.password_hash IS NULL OR v_user.password_hash = '' THEN
         RETURN;
     END IF;
 
-    -- Verify bcrypt hash inside PostgreSQL; password_hash never leaves the database
-    IF extensions.crypt(p_password, v_user.password_hash) IS DISTINCT FROM v_user.password_hash THEN
+    -- Verify hash inside PostgreSQL via canonical verifier (supports $2a$/$2b$/$2y$); password_hash never leaves DB
+    IF NOT le_portal_private.erp_verify_password_hash(p_password, v_user.password_hash) THEN
         RETURN;
     END IF;
-
-    SELECT jsonb_build_object(
-        'id', g.id,
-        'name', g.name,
-        'description', g.description,
-        'permissions', g.permissions,
-        'is_active', g.is_active
-    )
-      INTO v_group
-      FROM public.user_groups AS g
-     WHERE g.id = v_user.group_id;
 
     RETURN QUERY
     SELECT

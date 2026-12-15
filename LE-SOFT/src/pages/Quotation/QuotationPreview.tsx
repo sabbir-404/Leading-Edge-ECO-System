@@ -1,35 +1,16 @@
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Printer, ArrowLeft } from 'lucide-react';
+import { Printer, ArrowLeft, Download, Edit2 } from 'lucide-react';
 import { resolveImageSrc } from '../../utils/imageSrc';
 import { getPrintPageSize } from '../../utils/printPageSize';
+import { canManageAllQuotations, canWriteQuotations, getUser } from '../../utils/permissions';
+import { useToast } from '../../context/ToastContext';
+import {
+  calculateQuotationTotals,
+  normalizeQuotationDisplaySettings,
+} from '../../utils/quotationMath';
+import logoBlack from '../../assets/logo-black.png';
 import './Quotation.css';
-
-// ── Number to words (Bangladeshi) ─────────────────────────────────────────────
-const ones = ['','One','Two','Three','Four','Five','Six','Seven','Eight','Nine',
-               'Ten','Eleven','Twelve','Thirteen','Fourteen','Fifteen','Sixteen',
-               'Seventeen','Eighteen','Nineteen'];
-const tens = ['','','Twenty','Thirty','Forty','Fifty','Sixty','Seventy','Eighty','Ninety'];
-
-function numToWords(n: number): string {
-  if (n === 0) return 'Zero';
-  n = Math.round(n);
-  const crore = Math.floor(n / 10000000); n %= 10000000;
-  const lakh  = Math.floor(n / 100000);  n %= 100000;
-  const thou  = Math.floor(n / 1000);    n %= 1000;
-  const hund  = Math.floor(n / 100);     n %= 100;
-
-  const twoDigit = (x: number) =>
-    x < 20 ? ones[x] : tens[Math.floor(x/10)] + (x%10 ? ' ' + ones[x%10] : '');
-
-   let result = '';
-  if (crore) result += twoDigit(crore) + ' Crore ';
-  if (lakh)  result += twoDigit(lakh)  + ' Lakh ';
-  if (thou)  result += twoDigit(thou)  + ' Thousand ';
-  if (hund)  result += ones[hund]       + ' Hundred ';
-  if (n > 0) result += twoDigit(n);
-  return result.trim();
-}
 
 // ── Safe inline formatter (no raw HTML injection) ─────────────────────────────
 function renderStarBoldSegments(text: string, keyPrefix: string): ReactNode[] {
@@ -81,37 +62,110 @@ export function renderBold(input: string, allowBasicBoldTags = true): ReactNode 
 export default function QuotationPreview() {
   const { id } = useParams<{ id?: string }>();
   const navigate = useNavigate();
+  const { showToast } = useToast();
   const [data, setData] = useState<any>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
+
+  const canWrite = canWriteQuotations();
+  const canManageAll = canManageAllQuotations();
+  const currentUser = getUser();
+  const currentUserId = Number(currentUser.id || currentUser.userId || 0);
+  const currentUsername = String(currentUser.username || '').trim().toLowerCase();
+  const currentFullName = String(currentUser.full_name || localStorage.getItem('user_name') || '').trim().toLowerCase();
 
   useEffect(() => {
+    setLoadError(null);
     if (id && id !== 'preview') {
-      // Load from DB
-      (window as any).electron.getQuotation(Number(id)).then((q: any) => setData(q)).catch(console.error);
+      window.electron?.getQuotation?.(Number(id))
+        .then((q: any) => setData(q))
+        .catch((err: any) => setLoadError(err?.message || 'Unable to load quotation preview.'));
     } else {
-      // Load from sessionStorage (preview mode)
       const raw = sessionStorage.getItem('quotation_preview');
-      if (raw) setData(JSON.parse(raw));
+      if (raw) {
+        setData(JSON.parse(raw));
+      } else {
+        setLoadError('No preview draft found.');
+      }
     }
   }, [id]);
 
-  if (!data) return (
-    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', color: '#888' }}>
-      Loading preview...
-    </div>
+  const items = useMemo(() => data?.items || data?.quotation_items || [], [data]);
+  const displaySettings = useMemo(
+    () => normalizeQuotationDisplaySettings(data?.displaySettings ?? data?.display_settings),
+    [data]
   );
 
-  const items = data.items || data.quotation_items || [];
-  const terms = data.terms || data.terms_json || [];
-  const grandTotal = data.grandTotal ?? data.grand_total ?? 0;
-  const fittingCharge = data.fittingCharge ?? data.fitting_charge ?? 0;
-  const deliveryCharge = data.deliveryCharge ?? data.delivery_charge ?? 0;
-  const discount = data.discount ?? 0;
+  const totals = useMemo(() => {
+    if (!data) {
+      return calculateQuotationTotals({ items: [] });
+    }
+    return calculateQuotationTotals({
+      items,
+      fittingCharge: data.fittingCharge ?? data.fitting_charge ?? 0,
+      deliveryCharge: data.deliveryCharge ?? data.delivery_charge ?? 0,
+      discountType: data.discountType ?? data.discount_type ?? 'fixed',
+      discountValue: data.discountValue ?? data.discount_value ?? data.discount ?? 0,
+      advanceType: data.advanceType ?? data.advance_type ?? 'percent',
+      advanceValue: data.advanceValue ?? data.advance_value ?? 80,
+    });
+  }, [data, items]);
+
+  if (loadError) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', alignItems: 'center', justifyContent: 'center', height: '100vh', color: '#475569' }}>
+        <p>{loadError}</p>
+        <button className="quot-btn-secondary" onClick={() => navigate('/quotations')}>Back to Quotations</button>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', color: '#888' }}>
+        Loading preview...
+      </div>
+    );
+  }
+
+  const baseTerms: string[] = Array.isArray(data.terms) ? data.terms : (Array.isArray(data.terms_json) ? data.terms_json : []);
+  const effectiveTerms = [...baseTerms];
+  if (displaySettings.showAdvance && totals.advanceRequired > 0) {
+    const advLabel = totals.advanceType === 'percent'
+      ? `${totals.advanceValue}% (${Math.round(totals.advanceRequired).toLocaleString()} BDT)`
+      : `${Math.round(totals.advanceRequired).toLocaleString()} BDT`;
+    effectiveTerms.push(
+      `<b>Required Advance Payment:</b> A required advance payment of ${advLabel} must be paid to confirm this quotation and initiate the order.`
+    );
+  }
+
+  const canEditThisQuotation = Boolean(id && id !== 'preview' && canWrite && (
+    canManageAll ||
+    (Number(data.created_by_user_id || 0) > 0 && Number(data.created_by_user_id) === currentUserId) ||
+    (String(data.prepared_by || '').trim().toLowerCase() === currentUsername) ||
+    (String(data.prepared_by || '').trim().toLowerCase() === currentFullName)
+  ));
 
   const formatDate = (d?: string) => {
     if (!d) return '—';
     return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '.');
   };
   const quotationPageSize = getPrintPageSize('quotation');
+
+  const handleExportPdf = async () => {
+    setExportingPdf(true);
+    try {
+      const payload = id && id !== 'preview' ? { id: Number(id) } : { quotation: data };
+      const res = await window.electron?.quotationExportPdf?.(payload);
+      if (res?.success) {
+        showToast('Official quotation PDF exported.', 'success');
+      }
+    } catch (e: any) {
+      showToast(e?.message || 'Unable to export quotation PDF.', 'error');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
 
   return (
     <div className={`quot-preview-page print-size-${quotationPageSize.toLowerCase()}`} style={{ background: '#e5e7eb', minHeight: '100vh', padding: '1.5rem' }}>
@@ -120,32 +174,30 @@ export default function QuotationPreview() {
           @page { size: ${quotationPageSize}; margin: ${quotationPageSize === 'A5' ? '7mm' : '10mm'}; }
         }
       `}</style>
-      {/* ── Toolbar ─────────────────────────────────────────── */}
       <div className="quot-preview-topbar">
-        <button className="quot-btn-secondary" onClick={() => navigate(-1)}>
-          <ArrowLeft size={16} /> Back
+        <button className="quot-btn-secondary" onClick={() => navigate('/quotations')}>
+          <ArrowLeft size={16} /> Back to List
         </button>
         <div style={{ display: 'flex', gap: '0.75rem' }}>
-          {id && id !== 'preview' && (
+          {canEditThisQuotation && (
             <button className="quot-btn-secondary" onClick={() => navigate(`/quotations/edit/${id}`)}>
-              Edit
+              <Edit2 size={15} /> Edit
             </button>
           )}
+          <button className="quot-btn-secondary" onClick={handleExportPdf} disabled={exportingPdf}>
+            <Download size={15} /> {exportingPdf ? 'Exporting...' : 'Download PDF'}
+          </button>
           <button className="quot-btn-primary" onClick={() => window.print()}>
-            <Printer size={16} /> Print / Save PDF
+            <Printer size={16} /> Print
           </button>
         </div>
       </div>
 
-      {/* ══════════════════════════════════════
-           PAGE 1
-         ══════════════════════════════════════ */}
+      {/* ══ PAGE 1 ══ */}
       <div className="quot-sheet" id="quot-page-1">
-        {/* Header */}
         <div className="qs-header">
           <div className="qs-logo-area">
-            <h2>LE<span style={{ color: '#d1d5db' }}>ADING</span></h2>
-            <div className="qs-logo-sub">E &nbsp;&nbsp; D &nbsp;&nbsp; G &nbsp;&nbsp; E</div>
+            <img src={logoBlack} alt="Leading Edge" style={{ maxHeight: '13mm', width: 'auto', display: 'block' }} />
           </div>
 
           <div className="qs-title-area">
@@ -154,7 +206,7 @@ export default function QuotationPreview() {
               <tbody>
                 <tr>
                   <td>QUOTE</td>
-                  <td>{data.quoteNumber || data.quote_number || '—'}</td>
+                  <td>{data.quoteNumber || data.quote_number || 'PREVIEW'}</td>
                 </tr>
                 <tr>
                   <td>DATE</td>
@@ -169,130 +221,146 @@ export default function QuotationPreview() {
           </div>
         </div>
 
-        {/* Customer + Concerned */}
         <div className="qs-customer-block">
           <div className="qs-cust-col">
             <div className="qs-cust-header">CUSTOMER INFO</div>
             <div className="qs-cust-body">
               {(data.companyName || data.company_name) && <div>Company Name: <strong>{data.companyName || data.company_name}</strong></div>}
-              <div>Name: <strong>{data.customerName || data.customer_name}</strong></div>
+              <div>Name: <strong>{data.customerName || data.customer_name || 'N/A'}</strong></div>
               <div>Address: {data.customerAddress || data.customer_address || 'N/A'}</div>
-              <div>Mobile: <strong>{data.customerMobile || data.customer_mobile}</strong></div>
+              <div>Mobile: <strong>{data.customerMobile || data.customer_mobile || 'N/A'}</strong></div>
               <div>Email: {data.customerEmail || data.customer_email || 'N/A'}</div>
             </div>
           </div>
           <div className="qs-concern-col">
             <div className="qs-concern-header">CONCERNED PERSON</div>
             <div className="qs-concern-body" style={{ textAlign: 'right' }}>
-              <div>{data.concernedName || data.concerned_name || 'X'}</div>
+              <div><strong>{data.concernedName || data.concerned_name || 'Sales Consultant'}</strong></div>
               <div>{data.concernedPhone || data.concerned_phone}</div>
               <div>{data.concernedEmail || data.concerned_email}</div>
             </div>
           </div>
         </div>
 
-        {/* Product Table */}
         <table className="qs-product-table">
           <thead>
             <tr>
               <th style={{ width: '6mm' }}>SL</th>
-              <th style={{ width: '33mm' }}>Picture</th>
+              <th style={{ width: '32mm' }}>Picture</th>
               <th>Specification</th>
-              <th style={{ width: '13mm' }}>Unit</th>
-              <th style={{ width: '13mm' }}>Quantity</th>
-              <th style={{ width: '16mm' }}>Rate</th>
-              <th style={{ width: '18mm' }}>Amount</th>
+              {displaySettings.showUnit && <th style={{ width: '13mm' }}>Unit</th>}
+              {displaySettings.showQty && <th style={{ width: '13mm' }}>Quantity</th>}
+              {displaySettings.showRate && <th style={{ width: '16mm' }}>Rate</th>}
+              {displaySettings.showAmount && <th style={{ width: '18mm' }}>Amount</th>}
             </tr>
           </thead>
           <tbody>
             {items.map((item: any, idx: number) => {
               const imgSrc = item.imagePreview || resolveImageSrc(item.image_path);
-              const qty = item.quantity || item.qty || 0;
-              const rate = item.rate || 0;
+              const qty = Number(item.quantity || item.qty || 0);
+              const rate = Number(item.rate || 0);
               const amt = qty * rate;
               return (
-                <tr key={idx} style={{ height: '32mm' }}>
+                <tr key={idx} style={{ height: '30mm' }}>
                   <td className="sl-cell">{item.sl_no || idx + 1}</td>
-                  <td className="pic-cell">
-                    {imgSrc ? <img src={imgSrc} alt="" /> : null}
-                  </td>
+                  <td className="pic-cell">{imgSrc ? <img src={imgSrc} alt="" /> : null}</td>
                   <td className="spec-cell">
+                    {item.item_name && <div style={{ marginBottom: '2px' }}><strong>{item.item_name}</strong></div>}
                     {(item.specification || '').split('\n').map((line: string, li: number) => (
                       <div key={li}>{renderBold(line, false)}</div>
                     ))}
                   </td>
-                  <td>{item.unit || 'pcs'}</td>
-                  <td>{qty || ''}</td>
-                  <td>{rate ? rate.toLocaleString() : ''}</td>
-                  <td>{amt ? amt.toLocaleString() : ''}</td>
+                  {displaySettings.showUnit && <td>{item.unit || 'pcs'}</td>}
+                  {displaySettings.showQty && <td>{qty || ''}</td>}
+                  {displaySettings.showRate && <td>{rate ? rate.toLocaleString() : '0'}</td>}
+                  {displaySettings.showAmount && <td>{amt ? amt.toLocaleString() : '0'}</td>}
                 </tr>
               );
             })}
           </tbody>
         </table>
 
-        {/* Summary */}
         <table className="qs-summary-table">
           <tbody>
-            <tr>
-              <td style={{ border: 'none', flex: 1 }}></td>
-              <td className="label-cell">Fitting charge</td>
-              <td className="value-cell">{fittingCharge.toLocaleString()}</td>
-            </tr>
-            <tr>
-              <td style={{ border: 'none' }}></td>
-              <td className="label-cell">Delivery charge</td>
-              <td className="value-cell">{deliveryCharge.toLocaleString()}</td>
-            </tr>
-            <tr>
-              <td style={{ border: 'none' }}></td>
-              <td className="label-cell">Discount</td>
-              <td className="value-cell">{discount.toLocaleString()}</td>
-            </tr>
-            <tr className="qs-total-row">
-              <td style={{ border: 'none' }}></td>
-              <td className="label-cell">Total Cost</td>
-              <td className="value-cell">{grandTotal.toLocaleString()}</td>
-            </tr>
+            {displaySettings.showSubtotal && (
+              <tr>
+                <td style={{ border: 'none', flex: 1 }}></td>
+                <td className="label-cell">Subtotal</td>
+                <td className="value-cell">{totals.subtotal.toLocaleString()}</td>
+              </tr>
+            )}
+            {displaySettings.showFitting && (
+              <tr>
+                <td style={{ border: 'none' }}></td>
+                <td className="label-cell">Fitting charge</td>
+                <td className="value-cell">{totals.fittingCharge.toLocaleString()}</td>
+              </tr>
+            )}
+            {displaySettings.showDelivery && (
+              <tr>
+                <td style={{ border: 'none' }}></td>
+                <td className="label-cell">Delivery charge</td>
+                <td className="value-cell">{totals.deliveryCharge.toLocaleString()}</td>
+              </tr>
+            )}
+            {displaySettings.showDiscount && (
+              <tr>
+                <td style={{ border: 'none' }}></td>
+                <td className="label-cell">
+                  Discount{totals.discountType === 'percent' && totals.discountValue > 0 ? ` (${totals.discountValue}%)` : ''}
+                </td>
+                <td className="value-cell">-{totals.discountDeducted.toLocaleString()}</td>
+              </tr>
+            )}
+            {displaySettings.showGrandTotal && (
+              <tr className="qs-total-row">
+                <td style={{ border: 'none' }}></td>
+                <td className="label-cell">Total Cost</td>
+                <td className="value-cell">{totals.grandTotal.toLocaleString()}</td>
+              </tr>
+            )}
           </tbody>
         </table>
+
         <div className="qs-total-words">
-          <strong>Total (In Word):</strong> {numToWords(grandTotal)} taka only
+          <strong>Total (In Word):</strong> {totals.totalInWords}
         </div>
+        {displaySettings.showAdvance && (
+          <div className="qs-advance-box">
+            <strong>Advance Payment Required:</strong>{' '}
+            {totals.advanceType === 'percent'
+              ? `${totals.advanceValue}% (${Math.round(totals.advanceRequired).toLocaleString()} BDT)`
+              : `${Math.round(totals.advanceRequired).toLocaleString()} BDT`}
+          </div>
+        )}
 
         <div className="qs-page-num">Page 1 of 2</div>
       </div>
 
-      {/* ══════════════════════════════════════
-           PAGE 2 (Terms)
-         ══════════════════════════════════════ */}
+      {/* ══ PAGE 2 (Terms) ══ */}
       <div className="quot-sheet" id="quot-page-2" style={{ marginTop: '1rem', pageBreakBefore: 'always' }}>
-        {/* Terms */}
         <div className="qs-terms-section">
           <div className="qs-terms-title">Terms &amp; Condition:</div>
           <ol className="qs-terms-list">
-            {terms.map((t: string, i: number) => (
+            {effectiveTerms.map((t: string, i: number) => (
               <li key={i}>{renderBold(t)}</li>
             ))}
           </ol>
         </div>
 
-        {/* Prepared By */}
         <div className="qs-prepared-by">
           <div className="qs-pb-label">Prepared by</div>
           <div className="qs-pb-name">{data.preparedBy || data.prepared_by}</div>
           <div style={{ fontSize: '8pt' }}>{data.preparedByRole || data.prepared_by_role}</div>
         </div>
 
-        {/* Electronic note */}
         <div className="qs-electronic-note">
           *THIS QUOTATION HAS BEEN ELECTRONICALLY GENERATED AND DOES NOT REQUIRE A SIGNATURE FOR AUTHENTICATION
         </div>
 
-        {/* Footer */}
         <div className="qs-footer">
-          © <strong>LEADING EDGE 2021</strong> | 78/1 Amtoli Chairman Bari Road, Mohakhali, Dhaka-1212. 01959 902 550-55. sales@leadingedge.com.bd<br />
-          Facebook: facebook.com/leadingedgebd &nbsp;||&nbsp; For Web: www.leadingedge.com.bd
+          &copy; <strong>LEADING EDGE</strong> | 78/1 Amtoli Chairman Bari Road, Mohakhali, Dhaka-1212. 01959 902 550-55. sales@leadingedge.com.bd<br />
+          For Web: www.leadingedge.com.bd
         </div>
 
         <div className="qs-page-num">Page 2 of 2</div>

@@ -543,15 +543,27 @@ export class MakeSearchService {
      * Searches order header fields, order items, and links with catalog products.
      * Critical: Searching for a product returns ALL orders containing that product.
      */
+    public static escapeFilterTerm(term?: string | null): string {
+        if (!term) return '';
+        return String(term)
+            .replace(/[,()\\*%']/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    /**
+     * Searches all MAKE orders by catalog/item attributes and header fields.
+     */
     public static async searchOrders(params: {
         query?: string;
         status?: string;
         limit?: number;
     }): Promise<any[]> {
         const rawQuery = (params.query || '').trim();
+        const safeRawQuery = this.escapeFilterTerm(rawQuery);
         const normQuery = this.normalize(rawQuery);
         const strippedQuery = this.stripPunctuation(rawQuery);
-        const limit = params.limit || 200;
+        const limit = Math.min(Math.max(Number(params.limit) || 200, 1), 500);
 
         // If no search query, return default order list
         if (!normQuery) {
@@ -563,16 +575,17 @@ export class MakeSearchService {
             if (params.status && params.status !== 'All') {
                 q = q.eq('status', params.status);
             }
-            if (params.limit) {
-                q = q.limit(params.limit);
-            }
+            q = q.limit(limit);
 
             const { data, error } = await q;
             if (error) throw toError(error, 'Failed to search MAKE orders.');
             return await enrichMakeOrders(supabase, data || []);
         }
 
-        const queryTokens = normQuery.split(/\s+/).filter(t => t.length > 0);
+        const queryTokens = normQuery
+            .split(/\s+/)
+            .map(t => this.escapeFilterTerm(t))
+            .filter(t => t.length > 0);
         const matchedOrderIds = new Set<number>();
 
         // 1. Whole-Catalog Product Resolution:
@@ -631,11 +644,11 @@ export class MakeSearchService {
             }
 
             // Check stripped/exact match for order number or phone
-            if (strippedQuery) {
+            if (strippedQuery && safeRawQuery) {
                 const { data: exactRows } = await supabase
                     .from('make_orders')
                     .select('id')
-                    .or(`order_number.ilike.%${rawQuery}%,customer_phone.ilike.%${rawQuery}%`);
+                    .or(`order_number.ilike.%${safeRawQuery}%,customer_phone.ilike.%${safeRawQuery}%`);
 
                 (exactRows || []).forEach((r: any) => {
                     if (r.id) matchedOrderIds.add(Number(r.id));

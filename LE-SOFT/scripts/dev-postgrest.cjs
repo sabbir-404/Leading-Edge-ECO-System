@@ -187,6 +187,20 @@ async function verifyContracts() {
         throw new Error(`Authenticated PostgREST check failed with HTTP ${authRes.status}`);
     }
 
+    const permCols = runPsqlQuery(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'permission_levels' AND column_name IN ('workflow_key','workflow_step')"
+    );
+    if (Number(permCols) !== 2) {
+        throw new Error('permission_levels is missing workflow_key / workflow_step columns in local dev database.');
+    }
+
+    const quotCols = runPsqlQuery(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'quotations' AND column_name IN ('discount_type','advance_type','display_settings','created_by_user_id')"
+    );
+    if (Number(quotCols) !== 4) {
+        throw new Error('quotations is missing Quotation Builder parity columns in local dev database.');
+    }
+
     const rpcList = runPsqlQuery(
         "SELECT string_agg(proname, ',' ORDER BY proname) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND proname IN ('erp_authenticate_operator','erp_revoke_operator_session','erp_validate_operator_session','portal_authenticate_staff','apply_inventory_decrement')"
     );

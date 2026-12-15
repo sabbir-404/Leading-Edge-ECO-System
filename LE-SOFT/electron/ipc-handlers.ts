@@ -53,6 +53,7 @@ import { enrichMakeOrders, fetchUserFullNamesById } from './services/make/orderR
 import { buildLedgerNotesWithMetadata, parseLedgerMetadataFromNotes } from './utils/ledgerMetadata';
 import { generateNextProductCode, safeOptionalListQuery } from './utils/productSchema';
 import { buildSchemaSafeBillFields } from './utils/billingSchema';
+import { QuotationService } from './services/quotation/QuotationService';
 import {
     FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
     FRIENDLY_SERVICE_UNAVAILABLE_MESSAGE,
@@ -6027,101 +6028,42 @@ export function registerHandlers() {
 
     ipcMain.handle('create-quotation', async (_e, payload) => {
         const session = requireSession();
-        const actor = session.fullName || session.username;
-        const actorRole = session.role;
-        const {
-            quoteDate, validUntil, companyName, customerName, customerAddress,
-            customerMobile, customerEmail, concernedName, concernedPhone, concernedEmail,
-            fittingCharge, deliveryCharge, discount, grandTotal,
-            termsJson, items
-        } = payload;
+        return await QuotationService.createQuotation(payload, session, writeAuditLog);
+    });
 
-        const quotRow = encryptObject({
-            company_name: companyName || '',
-            customer_name: customerName || '',
-            customer_address: customerAddress || '',
-            customer_mobile: customerMobile || '',
-            customer_email: customerEmail || '',
-            concerned_name: concernedName || '',
-            concerned_phone: concernedPhone || '',
-            concerned_email: concernedEmail || '',
-            prepared_by: actor,
-            prepared_by_role: actorRole,
-        });
+    ipcMain.handle('update-quotation', async (_e, payload) => {
+        const session = requireSession();
+        return await QuotationService.updateQuotation(payload, session, writeAuditLog);
+    });
 
-        const { data: quot, error } = await supabase.from('quotations').insert({
-            quote_number: '',   // trigger fills this
-            quote_date: quoteDate,
-            valid_until: validUntil,
-            fitting_charge: fittingCharge || 0,
-            delivery_charge: deliveryCharge || 0,
-            discount: discount || 0,
-            grand_total: grandTotal || 0,
-            terms_json: termsJson || [],
-            status: 'Draft',
-            ...quotRow,
-        }).select('id,quote_number').single();
+    ipcMain.handle('duplicate-quotation', async (_e, id: number) => {
+        const session = requireSession();
+        return await QuotationService.duplicateQuotation(id, session, writeAuditLog);
+    });
 
-        if (error) throw error;
-
-        // Insert items
-        if (items && items.length > 0) {
-            const itemRows = items
-                .filter((i: any) => i.specification || i.rate)
-                .map((i: any) => ({
-                    quotation_id: quot.id,
-                    sl_no: i.sl_no,
-                    image_path: i.image_path || null,
-                    specification: i.specification || '',
-                    unit: i.unit || 'pcs',
-                    quantity: i.quantity || 1,
-                    rate: i.rate || 0,
-                }));
-            if (itemRows.length > 0) {
-                const { error: itemErr } = await supabase.from('quotation_items').insert(itemRows);
-                if (itemErr) console.warn('[Quotation] Item insert error:', itemErr.message);
-            }
-        }
-
-        await writeAuditLog({
-            module: 'CRM',
-            action: 'QUOTATION_CREATED',
-            entity_type: 'quotation',
-            entity_id: quot.id,
-            description: `Created quotation #${quot.id} (${quot.quote_number})`,
-            performed_by: actor,
-        });
-
-        return { id: quot.id, quoteNumber: quot.quote_number };
+    ipcMain.handle('update-quotation-status', async (_e, payload: { id: number; status: string }) => {
+        const session = requireSession();
+        return await QuotationService.updateQuotationStatus(payload?.id, payload?.status, session, writeAuditLog);
     });
 
     ipcMain.handle('get-quotations', async () => {
-        requireSession();
-        const { data, error } = await supabase
-            .from('quotations')
-            .select('id,quote_number,quote_date,valid_until,customer_name,company_name,grand_total,status')
-            .order('created_at', { ascending: false });
-        if (error) throw error;
-        return decryptRows(data || []);
+        const session = requireSession();
+        return await QuotationService.listQuotations(session);
     });
 
     ipcMain.handle('get-quotation', async (_e, id: number) => {
-        requireSession();
-        const { data: quot, error } = await supabase
-            .from('quotations')
-            .select('*')
-            .eq('id', id)
-            .single();
-        if (error) throw error;
+        const session = requireSession();
+        return await QuotationService.getQuotationById(id, session);
+    });
 
-        const { data: items } = await supabase
-            .from('quotation_items')
-            .select('*')
-            .eq('quotation_id', id)
-            .order('sl_no');
+    ipcMain.handle('quotation-search-catalog', async (_e, query: string) => {
+        const session = requireSession();
+        return await QuotationService.searchCatalogProducts(query, session);
+    });
 
-        const decrypted = decryptObject(quot);
-        return { ...decrypted, items: items || [] };
+    ipcMain.handle('quotation-export-pdf', async (_e, payload: { id?: number; quotation?: any }) => {
+        const session = requireSession();
+        return await QuotationService.exportPdfToFile(payload, session);
     });
 
     ipcMain.handle('delete-quotation', async (_e, id: number) => {
@@ -6144,19 +6086,84 @@ export function registerHandlers() {
     });
 
     // ═══ PERMISSION LEVELS ════════════════════════════════════════════════════
+    const isMissingWorkflowColumnError = (err: any): boolean => {
+        if (!err) return false;
+        const code = String(err.code || '').trim();
+        const msg = String(err.message || '').toLowerCase();
+        return (code === '42703' || code === 'PGRST204')
+            && (msg.includes('workflow_key') || msg.includes('workflow_step'));
+    };
+
+    const sanitizePermissionLevelPayload = (payload: any, isCreate: boolean) => {
+        const cleanWorkflowKey = typeof payload?.workflow_key === 'string' && payload.workflow_key.trim()
+            ? payload.workflow_key.trim()
+            : null;
+        const rawStep = payload?.workflow_step;
+        const cleanWorkflowStep = rawStep !== undefined && rawStep !== null && rawStep !== ''
+            && Number.isFinite(Number(rawStep))
+            ? Math.trunc(Number(rawStep))
+            : null;
+
+        if (isCreate) {
+            const featureName = String(payload?.feature_name || '').trim();
+            const featureKey = String(payload?.feature_key || '').trim();
+            if (!featureName || !featureKey) {
+                throw new Error('Feature name and feature key are required.');
+            }
+            return {
+                feature_name: featureName,
+                feature_key: featureKey,
+                description: typeof payload?.description === 'string' ? payload.description.trim() : '',
+                approver_role: typeof payload?.approver_role === 'string' && payload.approver_role.trim()
+                    ? payload.approver_role.trim()
+                    : null,
+                approver_user_id: payload?.approver_user_id ? Number(payload.approver_user_id) || null : null,
+                workflow_key: cleanWorkflowKey,
+                workflow_step: cleanWorkflowStep,
+                is_active: payload?.is_active !== undefined ? Boolean(payload.is_active) : true,
+            };
+        }
+
+        const updates: Record<string, any> = { updated_at: new Date().toISOString() };
+        if (payload?.feature_name !== undefined) updates.feature_name = String(payload.feature_name || '').trim();
+        if (payload?.feature_key !== undefined) updates.feature_key = String(payload.feature_key || '').trim();
+        if (payload?.description !== undefined) updates.description = String(payload.description || '').trim();
+        if (payload?.approver_role !== undefined) {
+            updates.approver_role = typeof payload.approver_role === 'string' && payload.approver_role.trim()
+                ? payload.approver_role.trim()
+                : null;
+        }
+        if (payload?.approver_user_id !== undefined) {
+            updates.approver_user_id = payload.approver_user_id ? Number(payload.approver_user_id) || null : null;
+        }
+        if (payload?.workflow_key !== undefined) updates.workflow_key = cleanWorkflowKey;
+        if (payload?.workflow_step !== undefined) updates.workflow_step = cleanWorkflowStep;
+        if (payload?.is_active !== undefined) updates.is_active = Boolean(payload.is_active);
+        return updates;
+    };
+
     ipcMain.handle('get-permission-levels', async () => {
         requireSession();
-        const { data, error } = await supabase
+        let res = await supabase
             .from('permission_levels')
             .select('*, approver:approver_user_id(full_name, username)')
             .order('workflow_key', { ascending: true, nullsFirst: false })
             .order('workflow_step', { ascending: true, nullsFirst: false })
             .order('feature_name');
-        if (error) throw error;
-        // Map approver to include the user's name
-        return decryptRows(data || []).map((p: any) => ({
+        if (res.error && isMissingWorkflowColumnError(res.error)) {
+            console.warn('[permission-levels] workflow_key/workflow_step missing on target DB; falling back to feature_name sort.');
+            res = await supabase
+                .from('permission_levels')
+                .select('*, approver:approver_user_id(full_name, username)')
+                .order('feature_name');
+        }
+        if (res.error) throw res.error;
+        // Map approver to include the user's name and keep workflow keys predictable
+        return decryptRows(res.data || []).map((p: any) => ({
             ...p,
-            approver_user_name: p.approver ? (p.approver.full_name || p.approver.username) : null
+            workflow_key: p.workflow_key ?? null,
+            workflow_step: p.workflow_step ?? null,
+            approver_user_name: p.approver ? (p.approver.full_name || p.approver.username) : null,
         }));
     });
 
@@ -6165,19 +6172,14 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required.');
         }
-        const { feature_name, feature_key, description, approver_role, approver_user_id, workflow_key, workflow_step } = payload;
-        const { data, error } = await supabase.from('permission_levels').insert({
-            feature_name,
-            feature_key,
-            description: description || '',
-            approver_role: approver_role || null,
-            approver_user_id: approver_user_id || null,
-            workflow_key: workflow_key || null,
-            workflow_step: workflow_step || null,
-            is_active: true
-        }).select('id').single();
-        if (error) throw error;
-        return { success: true, id: data.id };
+        const row = sanitizePermissionLevelPayload(payload, true);
+        let res = await supabase.from('permission_levels').insert(row).select('id').single();
+        if (res.error && isMissingWorkflowColumnError(res.error)) {
+            const { workflow_key: _wk, workflow_step: _ws, ...legacyRow } = row;
+            res = await supabase.from('permission_levels').insert(legacyRow).select('id').single();
+        }
+        if (res.error) throw res.error;
+        return { success: true, id: res.data.id };
     });
 
     ipcMain.handle('update-permission-level', async (_e, payload) => {
@@ -6185,10 +6187,17 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required.');
         }
-        const { id, ...updates } = payload;
-        updates.updated_at = new Date().toISOString();
-        const { error } = await supabase.from('permission_levels').update(updates).eq('id', id);
-        if (error) throw error;
+        const id = Number(payload?.id);
+        if (!Number.isInteger(id) || id <= 0) {
+            throw new Error('Invalid permission level ID.');
+        }
+        const updates = sanitizePermissionLevelPayload(payload, false);
+        let res = await supabase.from('permission_levels').update(updates).eq('id', id);
+        if (res.error && isMissingWorkflowColumnError(res.error)) {
+            const { workflow_key: _wk, workflow_step: _ws, ...legacyUpdates } = updates;
+            res = await supabase.from('permission_levels').update(legacyUpdates).eq('id', id);
+        }
+        if (res.error) throw res.error;
         return { success: true };
     });
 
@@ -6197,7 +6206,11 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Administrator access required.');
         }
-        const { error } = await supabase.from('permission_levels').delete().eq('id', id);
+        const levelId = Number(id);
+        if (!Number.isInteger(levelId) || levelId <= 0) {
+            throw new Error('Invalid permission level ID.');
+        }
+        const { error } = await supabase.from('permission_levels').delete().eq('id', levelId);
         if (error) throw error;
         return { success: true };
     });
