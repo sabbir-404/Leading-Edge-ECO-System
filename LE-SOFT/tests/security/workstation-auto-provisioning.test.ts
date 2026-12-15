@@ -295,6 +295,7 @@ describe('Automatic TrueNAS Workstation Provisioning & Zero-Manual-JWT Lifecycle
         const repoRoot = path.resolve(__dirname, '../..');
         const nsh = fs.readFileSync(path.join(repoRoot, 'build', 'uninstall.nsh'), 'utf8');
         expect(nsh).toContain('${ifNot} ${isUpdated}');
+        expect(nsh).not.toMatch(/RMDir\s+\/r\s+["']\$APPDATA\\(?:LESOFT|le-soft)/i);
 
         const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
         expect(pkg.build?.win?.target).toBe('nsis');
@@ -302,6 +303,7 @@ describe('Automatic TrueNAS Workstation Provisioning & Zero-Manual-JWT Lifecycle
         expect(pkg.build?.mac?.target).toEqual(expect.arrayContaining(['dmg', 'zip']));
         expect(pkg.build?.files).not.toContain('.env*');
         expect(pkg.build?.files).not.toContain('supabase-config.json');
+        expect(pkg.build?.files).toEqual(expect.arrayContaining(['!**/*.local', '!**/.env*', '!**/*.pem']));
 
         // Confirm Migration 010 SQL + rollback exist and keep web_anon revoked
         const mig010 = fs.readFileSync(

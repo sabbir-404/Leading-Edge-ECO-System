@@ -109,6 +109,7 @@ function parseVaultExpiryMs(value: unknown): number | null {
 export async function saveSession(user: {
     id: number;
     username: string;
+    email?: string | null;
     full_name?: string;
     role: string;
     password_hash: string;
@@ -124,6 +125,7 @@ export async function saveSession(user: {
         const payload = JSON.stringify({
             id: user.id,
             username: user.username,
+            email: user.email || null,
             full_name: user.full_name || '',
             role: user.role,
             password_hash: user.password_hash,
@@ -219,8 +221,11 @@ export async function loadSession(credentials: {
             return null;
         }
 
-        // Username must match (case-insensitive)
-        if (payload.username?.toLowerCase() !== credentials.username.trim().toLowerCase()) {
+        // Username or email must match (case-insensitive)
+        const normalizedLogin = credentials.username.trim().toLowerCase();
+        const storedUsername = typeof payload.username === 'string' ? payload.username.trim().toLowerCase() : '';
+        const storedEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+        if (normalizedLogin !== storedUsername && (!storedEmail || normalizedLogin !== storedEmail)) {
             console.log('[VAULT] Username mismatch in vault.');
             return null;
         }

@@ -3,8 +3,9 @@
  * Local isolated PostgreSQL + PostgREST development environment manager for LE-SOFT.
  *
  * Commands:
- *   node scripts/dev-postgrest.cjs up        Start local PG + PostgREST, apply real migrations (069..094 + 007..009) & synthetic dev seed
- *   node scripts/dev-postgrest.cjs down      Stop local dev containers (preserves dev volume)
+ *   node scripts/dev-postgrest.cjs up                  Start local PG + PostgREST, apply real migrations (069..094 + 007..009) & synthetic dev seed
+ *   node scripts/dev-postgrest.cjs ensure-dev-accounts Ensure synthetic dev accounts (incl. dev_superadmin) & local gitignored credential file
+ *   node scripts/dev-postgrest.cjs down                Stop local dev containers (preserves dev volume)
  *   node scripts/dev-postgrest.cjs reset     Destroy ONLY the isolated lesoft-dev volume and re-initialize cleanly
  *   node scripts/dev-postgrest.cjs status    Verify container health, PostgREST readiness, roles, and required RPCs
  *   node scripts/dev-postgrest.cjs logs      Print recent logs from postgres-dev and postgrest-dev
@@ -224,9 +225,119 @@ async function cmdUp() {
     runPsqlQuery("NOTIFY pgrst, 'reload schema';");
     await waitForPostgrest(30000);
     const verified = await verifyContracts();
+    ensureDevAccounts();
 
     console.log(`[dev-postgrest] Local PostgreSQL (127.0.0.1:${pgPort}/lesoft_dev) & PostgREST (http://127.0.0.1:${postgrestPort}) READY.`);
     console.log(`[dev-postgrest] Verified web_anon fail-closed (HTTP ${verified.anonUsersStatus}), nas_authenticated OK (HTTP ${verified.authCompaniesStatus}), RPCs: ${verified.rpcs.join(', ')}.`);
+}
+
+function generateSecureDevPassword() {
+    const token = crypto.randomBytes(18).toString('base64url');
+    return `DevSup!${token}`;
+}
+
+function writeDevCredentialsFile(superadminPassword) {
+    const credsPath = path.join(root, '.dev-credentials.local');
+    const content = [
+        '# LE-SOFT Local Development Credentials (GITIGNORED — LOCAL DOCKER DEV ONLY)',
+        '# NEVER commit this file, copy it to production, or package it in installers.',
+        '# Note: Production TrueNAS accounts (e.g. sabbirsuperadmin) do NOT exist in lesoft_dev.',
+        '',
+        `DEV_SUPERADMIN_USERNAME=dev_superadmin`,
+        `DEV_SUPERADMIN_PASSWORD=${superadminPassword}`,
+        `DEV_SUPERADMIN_EMAIL=dev_superadmin@localhost.invalid`,
+        '',
+        '# Other seeded synthetic local accounts (database/dev/999_local_dev_seed.sql):',
+        '#   dev_admin    / DevLocalAdmin!2026     (role: admin)',
+        '#   dev_sales    / DevLocalSales!2026     (role: salesman)',
+        '#   dev_sales2   / DevLocalSales2!2026    (role: salesperson)',
+        '#   dev_designer / DevLocalDesigner!2026  (role: furniture_designer)',
+        '#   dev_factory  / DevLocalFactory!2026   (role: factory_manager)',
+        '#   dev_auditor  / DevLocalAuditor!2026   (role: make_auditor)',
+        '',
+    ].join('\n');
+    fs.writeFileSync(credsPath, content, { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(credsPath, 0o600); } catch {}
+    return credsPath;
+}
+
+function readExistingDevSuperadminPassword() {
+    const credsPath = path.join(root, '.dev-credentials.local');
+    if (!fs.existsSync(credsPath)) return null;
+    try {
+        const raw = fs.readFileSync(credsPath, 'utf8');
+        const match = raw.match(/^\s*DEV_SUPERADMIN_PASSWORD\s*=\s*(.+?)\s*$/m);
+        return match && match[1] ? match[1].trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Ensures the isolated local Docker PostgreSQL database contains an active synthetic
+ * `dev_superadmin` account with a securely generated local-only password stored in
+ * gitignored `LE-SOFT/.dev-credentials.local` (never logged or committed).
+ */
+function ensureDevAccounts() {
+    assertLocalDevOnly();
+    ensureDockerAvailable();
+
+    const hasGroup = runPsqlQuery("SELECT count(*) FROM public.user_groups WHERE name = 'Dev Superadmin Group';");
+    if (Number(hasGroup) === 0) {
+        const seedPath = path.join(root, 'database', 'dev', '999_local_dev_seed.sql');
+        runPsqlFile(seedPath);
+    }
+
+    const existingUserCount = Number(runPsqlQuery("SELECT count(*) FROM public.users WHERE username = 'dev_superadmin';") || '0');
+    let devSuperPassword = readExistingDevSuperadminPassword();
+
+    if (existingUserCount === 0 || !devSuperPassword) {
+        devSuperPassword = generateSecureDevPassword();
+        const tag = `ledev_${crypto.randomBytes(8).toString('hex')}`;
+        const sql = `
+BEGIN;
+INSERT INTO public.user_groups (name, description, permissions, is_active)
+VALUES (
+    'Dev Superadmin Group',
+    'Synthetic local development full-privilege superadmin group',
+    '{"all":true,"masters":true,"vouchers":true,"inventory":true,"billing":true,"quotations":true,"make":true,"shipping":true,"hrm":true,"crm":true,"users":true,"settings":true,"website":true,"reports":true,"can_approve_make_order":true,"can_edit_cost_price":true,"can_edit_sale_price":true}'::jsonb,
+    TRUE
+)
+ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO public.users (username, password_hash, full_name, role, group_id, email, is_active, force_logout)
+VALUES (
+    'dev_superadmin',
+    le_portal_private.erp_hash_password($${tag}$${devSuperPassword}$${tag}$),
+    'Local Dev Superadmin',
+    'superadmin',
+    (SELECT id FROM public.user_groups WHERE name = 'Dev Superadmin Group' LIMIT 1),
+    'dev_superadmin@localhost.invalid',
+    1,
+    FALSE
+)
+ON CONFLICT (username) DO UPDATE SET
+    password_hash = EXCLUDED.password_hash,
+    role = 'superadmin',
+    group_id = EXCLUDED.group_id,
+    email = EXCLUDED.email,
+    is_active = 1,
+    force_logout = FALSE;
+COMMIT;
+`;
+        const res = dockerCompose(
+            ['exec', '-T', 'postgres-dev', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'lesoft_dev_admin', '-d', 'lesoft_dev'],
+            { capture: true, input: sql }
+        );
+        if (res.error || res.status !== 0) {
+            throw new Error(`Failed provisioning synthetic dev_superadmin in local dev DB: ${res.stderr || res.stdout}`);
+        }
+        writeDevCredentialsFile(devSuperPassword);
+    } else if (!fs.existsSync(path.join(root, '.dev-credentials.local'))) {
+        writeDevCredentialsFile(devSuperPassword);
+    }
+
+    return { credsFile: path.join(root, '.dev-credentials.local') };
 }
 
 function cmdDown() {
@@ -278,6 +389,11 @@ if (require.main === module) {
     Promise.resolve()
         .then(() => {
             if (command === 'up') return cmdUp();
+            if (command === 'ensure-dev-accounts') {
+                const res = ensureDevAccounts();
+                console.log(`[dev-postgrest] Local synthetic dev accounts verified. Credentials file: ${res.credsFile}`);
+                return;
+            }
             if (command === 'down') return cmdDown();
             if (command === 'reset') return cmdReset();
             if (command === 'status') return cmdStatus();
@@ -299,6 +415,7 @@ module.exports = {
     mintLocalDevJwt,
     waitForPostgrest,
     verifyContracts,
+    ensureDevAccounts,
     postgrestPort,
     pgPort,
 };

@@ -440,4 +440,19 @@ describe('Strict Technical Information Visibility Policy', () => {
             expect(jsSrc).toContain('isSuperadmin');
         });
     });
+
+    describe('5. Local Dev Provisioning & Testing Release Safety Guards', () => {
+        it('keeps local dev superadmin credentials out of git and configures prerelease isolation', () => {
+            const gitignoreSrc = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+            const seedSrc = fs.readFileSync(path.join(repoRoot, 'database', 'dev', '999_local_dev_seed.sql'), 'utf8');
+            const mainSrc = fs.readFileSync(path.join(repoRoot, 'electron', 'main.ts'), 'utf8');
+            const devPgSrc = fs.readFileSync(path.join(repoRoot, 'scripts', 'dev-postgrest.cjs'), 'utf8');
+
+            expect(gitignoreSrc).toContain('.dev-credentials.local');
+            expect(seedSrc).toContain("'Dev Superadmin Group'");
+            expect(seedSrc).not.toContain('DevSup!');
+            expect(devPgSrc).toContain('function ensureDevAccounts()');
+            expect(mainSrc).toContain('autoUpdater.allowPrerelease = isPrereleaseVersion(app.getVersion())');
+        });
+    });
 });

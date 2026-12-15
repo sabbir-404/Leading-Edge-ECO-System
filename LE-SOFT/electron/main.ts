@@ -16,7 +16,7 @@ import { MediaProtocolService } from './services/media/MediaProtocolService';
 import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
 import { WatchdogService } from './services/WatchdogService';
-import { getManualUpdateFeedUrl, selectManualUpdateRelease, type GitHubReleaseLike } from './services/updater/versionCompare';
+import { getManualUpdateFeedUrl, isPrereleaseVersion, selectManualUpdateRelease, type GitHubReleaseLike } from './services/updater/versionCompare';
 import { getRuntimeEnvironment } from './runtime-environment';
 import { initializeWorkstationProvisioning } from './services/auth/WorkstationEnrollmentService';
 
@@ -74,6 +74,7 @@ function setupAutoUpdater() {
         autoUpdater.logger = updaterLogger;
         autoUpdater.autoDownload = false;       // Let the user decide to download
         autoUpdater.autoInstallOnAppQuit = true; // Install silently on next quit
+        autoUpdater.allowPrerelease = isPrereleaseVersion(app.getVersion());
     } catch (e: any) {
         console.warn('Failed to configure autoUpdater:', e);
         appendUpdaterLog(`[Updater ERROR] Failed to configure autoUpdater: ${sanitizeUpdaterLog(e.message)}`);

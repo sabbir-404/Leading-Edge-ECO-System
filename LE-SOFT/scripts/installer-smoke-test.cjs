@@ -125,11 +125,21 @@ function verifyInstallation(targetDir) {
     console.log(`[VERIFY] LESOFT.exe size: ${(exeStat.size / (1024 * 1024)).toFixed(2)} MB`);
     console.log(`[VERIFY] app.asar size: ${(asarStat.size / (1024 * 1024)).toFixed(2)} MB`);
 
+    const baseVersion = targetVersion.split('-')[0];
     const versionMatches = versionOutput.startsWith(targetVersion) ||
                            fileVersionOutput.startsWith(targetVersion) ||
-                           (versionOutput.startsWith(targetVersion.split('-')[0]) && fileVersionOutput === targetVersion);
+                           (versionOutput.startsWith(baseVersion) && (fileVersionOutput === targetVersion || fileVersionOutput.startsWith(baseVersion)));
     if (!versionMatches) {
         throw new Error(`Expected ProductVersion or FileVersion to match '${targetVersion}', got ProductVersion='${versionOutput}', FileVersion='${fileVersionOutput}'`);
+    }
+
+    const sqliteNodePath = path.join(targetDir, 'resources', 'app.asar.unpacked', 'node_modules', 'better-sqlite3', 'build', 'Release', 'better_sqlite3.node');
+    if (!fs.existsSync(sqliteNodePath)) {
+        throw new Error(`Native addon better_sqlite3.node missing at ${sqliteNodePath}`);
+    }
+    const header = fs.readFileSync(sqliteNodePath).subarray(0, 2);
+    if (header[0] !== 0x4d || header[1] !== 0x5a) {
+        throw new Error(`Native addon better_sqlite3.node is not a valid Windows PE binary: ${sqliteNodePath}`);
     }
 
     return {
@@ -185,10 +195,22 @@ async function runTestSuite() {
         throw new Error(`Uninstaller not found at ${uninstallerPath}`);
     }
 
+    // Create a synthetic canary customer file in %APPDATA%\LESOFT to verify uninstall preserves customer data
+    const appDataDir = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    const lesoftUserData = path.join(appDataDir, 'LESOFT');
+    fs.mkdirSync(lesoftUserData, { recursive: true });
+    const canaryFile = path.join(lesoftUserData, '.installer-smoke-canary.json');
+    fs.writeFileSync(canaryFile, JSON.stringify({ preserved: true, createdAt: Date.now() }), 'utf8');
+
     // Run uninstaller silently
     console.log(`Executing uninstaller from: ${uninstallerPath}`);
     // Note: NSIS uninstaller copies itself to temp and runs, but with _?=$INSTDIR it waits synchronously
     await runProcessWithTimeout(uninstallerPath, ['/S', '/currentuser', `_?=${freshDir}`], freshDir, 45000, 'Test-7D-Uninstall');
+
+    if (!fs.existsSync(canaryFile)) {
+        throw new Error(`Uninstaller deleted preserved user data canary at ${canaryFile}`);
+    }
+    try { fs.rmSync(canaryFile, { force: true }); } catch (e) {}
     
     // Clean remaining freshDir if any
     try { fs.rmSync(freshDir, { recursive: true, force: true }); } catch (e) {}

@@ -1,7 +1,7 @@
 {
   "name": "le-soft",
   "private": true,
-  "version": "1.9.2",
+  "version": "1.9.3-test.1",
   "description": "Leading Edge ECO-System Software",
   "author": "Leading Edge <leadingedge.com.bd>",
   "type": "module",
@@ -115,7 +115,12 @@
     },
     "files": [
       "resource/**/*",
-      "core/**/*"
+      "core/**/*",
+      "!**/*.local",
+      "!**/.env*",
+      "!**/*.pem",
+      "!**/*.dpapi",
+      "!**/*.db*"
     ],
     "extraResources": [
       {

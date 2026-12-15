@@ -63,6 +63,7 @@ supabase-config.json
 .env.*
 !.env.example
 !.env.*.example
+.dev-credentials.local
 tests/fixtures/temp_userdata*
 tmp_make_test_userdata/
 __no_such_userdata__/

@@ -96,7 +96,7 @@ npm run dev:db:reset
 npm run dev:db:down
 ```
 
-Synthetic local-only development accounts are defined in [`LE-SOFT/database/dev/999_local_dev_seed.sql`](../LE-SOFT/database/dev/999_local_dev_seed.sql) (`dev_admin`, `dev_sales`, `dev_inactive`) and hashed with the real `le_portal_private.erp_hash_password` function. Never copy production user records or password hashes into the local database.
+Synthetic local-only development accounts are defined in [`LE-SOFT/database/dev/999_local_dev_seed.sql`](../LE-SOFT/database/dev/999_local_dev_seed.sql) (`dev_admin`, `dev_sales`, `dev_sales2`, `dev_designer`, `dev_factory`, `dev_auditor`, `dev_inactive`) and hashed with the real `le_portal_private.erp_hash_password` function. `npm run electron:dev` (`scripts/dev-postgrest.cjs ensure-dev-accounts`) also provisions a synthetic `dev_superadmin` account (`role: 'superadmin'`) with a securely generated random password saved in gitignored `LE-SOFT/.dev-credentials.local` (`0600`). Production TrueNAS accounts (`sabbirsuperadmin`, etc.) are intentionally absent from `lesoft_dev` — never copy production user records or password hashes into the local database.
 
 ---
 

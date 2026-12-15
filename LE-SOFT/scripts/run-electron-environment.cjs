@@ -271,7 +271,9 @@ if (mode === 'development' && !viteOnly && devBackend !== 'supabase') {
     // Mint a short-lived local-only HS256 nas_authenticated JWT in memory for Electron main process.
     // Never written to .env and never exposed through Vite VITE_* variables.
     env.LE_LOCAL_DEV_NAS_JWT = devPg.mintLocalDevJwt(12 * 3600);
+    const devAcctResult = devPg.ensureDevAccounts();
     console.log(`Verified isolated local PostgreSQL + PostgREST development backend at ${localPostgrestUrl}.`);
+    console.log(`Local dev credentials saved in ${path.relative(root, devAcctResult.credsFile)} (production TrueNAS logins do not work in local dev).`);
 } else if (mode === 'development' && devBackend === 'supabase' && isLocalSupabaseEndpoint(env.SUPABASE_URL)) {
     try {
         const cli = resolvePackageBin('supabase', 'supabase');

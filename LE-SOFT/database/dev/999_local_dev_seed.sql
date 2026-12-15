@@ -47,6 +47,12 @@ WHERE NOT EXISTS (SELECT 1 FROM public.groups g WHERE g.name = v.name);
 -- 3. Synthetic User Groups
 INSERT INTO public.user_groups (name, description, permissions, is_active) VALUES
 (
+    'Dev Superadmin Group',
+    'Synthetic local development full-privilege superadmin group',
+    '{"all":true,"masters":true,"vouchers":true,"inventory":true,"billing":true,"quotations":true,"make":true,"shipping":true,"hrm":true,"crm":true,"users":true,"settings":true,"website":true,"reports":true,"can_approve_make_order":true,"can_edit_cost_price":true,"can_edit_sale_price":true}'::jsonb,
+    TRUE
+),
+(
     'Dev Admin Group',
     'Synthetic local development full-access administrator group',
     '{"masters":true,"vouchers":true,"inventory":true,"billing":true,"quotations":true,"make":true,"shipping":true,"hrm":true,"crm":true,"users":true,"settings":true,"website":true,"reports":true,"can_approve_make_order":true,"can_edit_cost_price":true,"can_edit_sale_price":true}'::jsonb,

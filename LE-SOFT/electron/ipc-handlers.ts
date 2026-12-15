@@ -294,23 +294,28 @@ async function checkAndSeedSuperAdmin() {
     console.log('[SEED] Skipping desktop superadmin auto-seeding (server-side provisioned without desktop service_role).');
 }
 
-// ── Brute-force helpers (re-exported from main or duplicated) ────────────────
+// ── Brute-force helpers (normalized case-insensitively like PostgreSQL & vault) ──
 const loginAttempts: Map<string, { count: number; lastAttempt: number }> = new Map();
+function normalizeLoginKey(username: string): string {
+    return String(username || '').trim().toLowerCase();
+}
 function checkBruteForce(username: string) {
-    const rec = loginAttempts.get(username);
+    const key = normalizeLoginKey(username);
+    const rec = loginAttempts.get(key);
     if (!rec) return { locked: false };
     const minutesSince = (Date.now() - rec.lastAttempt) / 60000;
     if (rec.count >= 5 && minutesSince < 15) {
         return { locked: true, remaining: Math.ceil(15 - minutesSince) };
     }
-    if (minutesSince >= 15) loginAttempts.delete(username);
+    if (minutesSince >= 15) loginAttempts.delete(key);
     return { locked: false };
 }
 function recordFailedLogin(username: string) {
-    const rec = loginAttempts.get(username) || { count: 0, lastAttempt: 0 };
-    loginAttempts.set(username, { count: rec.count + 1, lastAttempt: Date.now() });
+    const key = normalizeLoginKey(username);
+    const rec = loginAttempts.get(key) || { count: 0, lastAttempt: 0 };
+    loginAttempts.set(key, { count: rec.count + 1, lastAttempt: Date.now() });
 }
-function resetLoginAttempts(username: string) { loginAttempts.delete(username); }
+function resetLoginAttempts(username: string) { loginAttempts.delete(normalizeLoginKey(username)); }
 
 // ── MySQL pool (website integration) ─────────────────────────────────────────
 let mysqlPool: mysql.Pool | null = null;
@@ -3630,6 +3635,7 @@ export function registerHandlers() {
             await saveSession({
                 id: row.id,
                 username: row.username,
+                email: row.email ?? null,
                 full_name: row.full_name,
                 role: row.role,
                 password_hash: offlineVerifierHash,

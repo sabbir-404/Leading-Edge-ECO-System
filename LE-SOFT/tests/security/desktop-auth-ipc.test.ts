@@ -406,4 +406,36 @@ describe('Desktop Auth IPC End-to-End Handler Boundaries', () => {
         expect(blockedOverwrite.success).toBe(false);
         expect(blockedOverwrite.error).not.toMatch(/TrueNAS|Cloudflare|JWT/i);
     });
+
+    it('normalizes brute-force lockouts and login tracking case-insensitively across attempts', async () => {
+        const authHandler = ipcHandlers.get('authenticate-user')!;
+        mockConfig = {
+            nasTunnelUrl: 'https://db.lenas.me',
+            nasUrl: 'http://100.88.85.6:3001',
+            cfAccessClientId: 'test-client-id.access',
+            cfAccessClientSecret: 'test-secret-value',
+            nasJwtToken: VALID_TEST_JWT,
+        };
+        mockJwtDiag = { status: 'valid', role: 'nas_authenticated', expiresAtIso: '2118-01-01T00:00:00.000Z', detail: 'Valid' };
+        mockFailoverStatus = {
+            activeNasUrl: 'http://100.88.85.6:3001',
+            connectionTier: 'nas_public',
+            isNasReachable: true,
+            nasAuthorizationError: false,
+        };
+
+        for (const variant of ['Dev_CaseTest', '  dev_casetest ', 'DEV_CASETEST', 'Dev_CaseTest', 'dev_caseTest']) {
+            rpcMock.mockResolvedValueOnce({
+                data: { authenticated: false, error_code: 'INVALID_CREDENTIALS', message: 'Invalid username or password.' },
+                error: null,
+            });
+            const denied = await authHandler({}, { username: variant, password: 'WrongPassword!' });
+            expect(denied.success).toBe(false);
+            expect(denied.errorCode).toBe('INVALID_CREDENTIALS');
+        }
+
+        const locked = await authHandler({}, { username: 'dev_casetest', password: 'AnyPassword!' });
+        expect(locked.success).toBe(false);
+        expect(locked.error).toMatch(/Too many failed attempts/i);
+    });
 });

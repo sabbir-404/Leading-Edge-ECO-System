@@ -9,85 +9,75 @@ on:
       version:
         description: 'Release version without leading v'
         required: true
-        default: '1.9.1'
+        default: '1.9.3-test.1'
+      prerelease:
+        description: 'Mark GitHub release as prerelease'
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: write
 
 jobs:
-  build-macos:
-    runs-on: macos-latest
-
-    defaults:
-      run:
-        working-directory: LE-SOFT
-
+  prepare-release:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
         with:
           submodules: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: LE-SOFT/package-lock.json
-
-      - name: Install Dependencies
-        run: npm ci --ignore-scripts
-
-      - name: Install Native Modules for Electron
-        run: |
-          if [ -d "node_modules/cpu-features" ]; then
-            node -e "const fs=require('fs'), cp=require('child_process'); fs.writeFileSync('node_modules/cpu-features/buildcheck.gypi', cp.execSync('node buildcheck.js', {cwd: 'node_modules/cpu-features'}));"
-          fi
-          npx electron-builder install-app-deps
-
-      - name: Build macOS Release
-        run: npm run dist:mac
-
-      - name: Publish macOS Release Assets
+      - name: Create Release Container (Prerelease-Safe)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ github.event.inputs.version || '1.9.1' }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
           RELEASE_REPO: ${{ github.repository }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             tag="${GITHUB_REF_NAME}"
-          else
+          elif [[ -n "$RELEASE_VERSION" ]]; then
             tag="v${RELEASE_VERSION}"
+          else
+            tag="v1.9.3-test.1"
           fi
 
           title="LE-SOFT ${tag#v}"
-          notes="LE-SOFT ${tag#v} release."
-
-          if ! gh release view "$tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$RELEASE_REPO" --target "$GITHUB_SHA" --title "$title" --notes "$notes" || true
+          is_pre="false"
+          if [[ "$tag" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+            is_pre="true"
           fi
 
-          gh release upload "$tag" \
-            release/*.dmg \
-            release/*.zip \
-            release/latest-mac.yml \
-            --repo "$RELEASE_REPO" \
-            --clobber
+          notes_file="$(mktemp)"
+          if [[ "$is_pre" == "true" ]]; then
+            printf '%s\n' \
+              "LE-SOFT Testing Release ${tag#v} (Pre-release)" \
+              "" \
+              "- Primary target: Windows x64 NSIS Installer (\`LESOFT-Setup-${tag#v}.exe\`)" \
+              "- Secondary target: macOS Apple Silicon (\`LESOFT-${tag#v}-arm64.dmg\` / \`.zip\`)" \
+              "- Frozen \`v1.9.2\` release artifacts remain untouched." \
+              "- Marked as GitHub pre-release so production stable installs are not auto-upgraded." \
+              "" \
+              "### Installation & Testing Notes" \
+              "1. Download and run \`LESOFT-Setup-${tag#v}.exe\` on Windows x64 (or \`.dmg\` on macOS)." \
+              "2. Activate with an Ed25519 V2 License Key for your Machine ID (\`LE-XXXX-XXXX-XXXX\`)." \
+              "3. Sign in with your TrueNAS ERP account (automatic workstation enrollment over Tailscale/LAN runs on first sign-in without manual NAS JWT entry)." > "$notes_file"
+          else
+            printf 'LE-SOFT %s release.\n' "${tag#v}" > "$notes_file"
+          fi
 
-
-      - name: Upload macOS Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: LESOFT-macOS
-          path: |
-            LE-SOFT/release/*.dmg
-            LE-SOFT/release/*.zip
-            LE-SOFT/release/latest-mac.yml
-          if-no-files-found: warn
+          if ! gh release view "$tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            if [[ "$is_pre" == "true" ]]; then
+              gh release create "$tag" --repo "$RELEASE_REPO" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file" --prerelease
+            else
+              gh release create "$tag" --repo "$RELEASE_REPO" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file"
+            fi
+          fi
 
   build-windows:
-    needs: build-macos
+    needs: prepare-release
     runs-on: windows-latest
 
     defaults:
@@ -104,7 +94,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+          cache: 'npm'
           cache-dependency-path: LE-SOFT/package-lock.json
 
       - name: Install Dependencies
@@ -122,31 +112,59 @@ jobs:
         env:
           npm_config_arch: x64
 
+      - name: Lint on Windows
+        run: npm run lint
+
+      - name: Type-check Electron Main on Windows
+        run: npx tsc --noEmit -p tsconfig.electron.json
+
+      - name: Type-check and Build Renderer on Windows
+        run: npm run build:check
+
+      - name: Run Automated Vitest Suite on Windows
+        run: npm test
+        env:
+          CI: true
+          LE_SOFT_ENVIRONMENT: testing
+
       - name: Build Windows Release
         run: npm run dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Windows NSIS Installer Smoke Test
+        run: npm run test:installer
+
+      - name: Generate Windows SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = Get-ChildItem release -File | Where-Object { $_.Name -match '\.(exe|blockmap)$|^latest\.yml$' }
+          $lines = foreach ($a in ($assets | Sort-Object Name)) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $a.FullName).Hash.ToLowerInvariant()
+            "$h  $($a.Name)"
+          }
+          $lines | Out-File -FilePath release/SHA256SUMS-windows.txt -Encoding ascii
+          Get-Content release/SHA256SUMS-windows.txt
 
       - name: Publish Windows Release Assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ github.event.inputs.version || '1.9.1' }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $tag = $env:GITHUB_REF_NAME
           }
-          else {
+          elseif ($env:RELEASE_VERSION) {
             $tag = "v$env:RELEASE_VERSION"
           }
-
-          $title = "LE-SOFT $($tag.TrimStart('v'))"
-          $notes = "LE-SOFT $($tag.TrimStart('v')) release."
-
-          # The macOS job runs first and creates/publishes the release. On tag
-          # pushes, electron-builder also uploads the Windows assets. Avoid
-          # probing/creating a duplicate release here; create attempts can fail
-          # with HTTP 422 when the tagged release already exists.
+          else {
+            $pkgVersion = (Get-Content package.json | ConvertFrom-Json).version
+            $tag = "v$pkgVersion"
+          }
 
           $exe = (Get-ChildItem release -Filter 'LESOFT-Setup-*.exe' | Select-Object -First 1).FullName
           if (-not $exe) {
@@ -154,8 +172,9 @@ jobs:
           }
           $blockmap = (Get-ChildItem release -Filter '*.blockmap' | Select-Object -First 1).FullName
           $latest = (Get-ChildItem release -Filter 'latest.yml' | Select-Object -First 1).FullName
+          $sums = (Get-ChildItem release -Filter 'SHA256SUMS-windows.txt' | Select-Object -First 1).FullName
 
-          gh release upload "$tag" "$exe" "$blockmap" "$latest" --repo "$env:RELEASE_REPO" --clobber
+          gh release upload "$tag" "$exe" "$blockmap" "$latest" "$sums" --repo "$env:RELEASE_REPO" --clobber
 
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
@@ -165,4 +184,79 @@ jobs:
             LE-SOFT/release/*.exe
             LE-SOFT/release/*.exe.blockmap
             LE-SOFT/release/latest.yml
+            LE-SOFT/release/SHA256SUMS-windows.txt
+          if-no-files-found: warn
+
+  build-macos:
+    needs: prepare-release
+    runs-on: macos-latest
+
+    defaults:
+      run:
+        working-directory: LE-SOFT
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: LE-SOFT/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install Native Modules for Electron
+        run: |
+          if [ -d "node_modules/cpu-features" ]; then
+            node -e "const fs=require('fs'), cp=require('child_process'); fs.writeFileSync('node_modules/cpu-features/buildcheck.gypi', cp.execSync('node buildcheck.js', {cwd: 'node_modules/cpu-features'}));"
+          fi
+          npx electron-builder install-app-deps
+
+      - name: Build macOS Release
+        run: npm run dist:mac
+
+      - name: Generate macOS SHA-256 Checksums
+        run: |
+          shasum -a 256 release/*.dmg release/*.zip release/latest-mac.yml | sed 's|release/||g' > release/SHA256SUMS-macos.txt
+          cat release/SHA256SUMS-macos.txt
+
+      - name: Publish macOS Release Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "$RELEASE_VERSION" ]]; then
+            tag="v${RELEASE_VERSION}"
+          else
+            pkg_version=$(node -p "require('./package.json').version")
+            tag="v${pkg_version}"
+          fi
+
+          gh release upload "$tag" \
+            release/*.dmg \
+            release/*.zip \
+            release/latest-mac.yml \
+            release/SHA256SUMS-macos.txt \
+            --repo "$RELEASE_REPO" \
+            --clobber
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LESOFT-macOS
+          path: |
+            LE-SOFT/release/*.dmg
+            LE-SOFT/release/*.zip
+            LE-SOFT/release/latest-mac.yml
+            LE-SOFT/release/SHA256SUMS-macos.txt
           if-no-files-found: warn

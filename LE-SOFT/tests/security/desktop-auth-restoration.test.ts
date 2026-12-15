@@ -175,5 +175,34 @@ describe('Desktop Authentication Restoration & Hardening Regressions', () => {
             expect(sbSrc).toContain("code: 'CF_ACCESS_DENIED'");
             expect(sbSrc).toContain("export async function ensureNasReadyForAuth");
         });
+
+        it('supports case-insensitive username and email matching in encrypted offline session vault', async () => {
+            const passwordHash = bcrypt.hashSync('DevVault#2026!', 10);
+            await saveSession({
+                id: 101,
+                username: 'dev_superadmin',
+                email: 'dev_superadmin@localhost.invalid',
+                full_name: 'Local Dev Superadmin',
+                role: 'superadmin',
+                password_hash: passwordHash,
+                permissions: { all: true },
+                group_id: 1,
+                expires_at: new Date(Date.now() + DEFAULT_VAULT_TTL_MS).toISOString(),
+            });
+
+            const emailUnlock = await loadSession({
+                username: '  DEV_SUPERADMIN@localhost.invalid ',
+                password: 'DevVault#2026!',
+            });
+            expect(emailUnlock?.offlineMode).toBe(true);
+            expect(emailUnlock?.user?.username).toBe('dev_superadmin');
+            expect(emailUnlock?.user?.role).toBe('superadmin');
+
+            const wrongPass = await loadSession({
+                username: 'dev_superadmin@localhost.invalid',
+                password: 'WrongPassword!',
+            });
+            expect(wrongPass).toBeNull();
+        });
     });
 });
