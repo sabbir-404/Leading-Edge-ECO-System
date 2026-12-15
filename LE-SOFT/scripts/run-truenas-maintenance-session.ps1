@@ -92,6 +92,22 @@ function Confirm-OperatorStep([string]$PromptText) {
     }
 }
 
+function Get-Sha256Hex([string]$LiteralPath) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($LiteralPath)
+        try {
+            return ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha256.Dispose()
+    }
+}
+
 function Invoke-KeyParityGate {
     if (-not (Test-Path -LiteralPath $KeyPath)) {
         throw "Dedicated TrueNAS SSH private key not found: $KeyPath"
@@ -117,7 +133,7 @@ function Invoke-TrueNasInteractiveBash([string]$ScriptBody, [switch]$CaptureOutp
     [System.IO.File]::WriteAllText($localScriptFile, $normalized, $utf8NoBom)
 
     try {
-        $scriptSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $localScriptFile).Hash.ToLowerInvariant()
+        $scriptSha = Get-Sha256Hex $localScriptFile
         scp -i $KeyPath -o IdentitiesOnly=yes -- $localScriptFile "${target}:${remoteScriptFile}"
         if ($LASTEXITCODE -ne 0) {
             throw "scp upload of remote maintenance script failed with exit code $LASTEXITCODE"
@@ -216,7 +232,7 @@ function Test-BackupManifestHashes([string]$TargetDir) {
         if ($item.Length -le 0) {
             throw "Backup file is zero bytes (corrupt/empty): $fullPath"
         }
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $fullPath).Hash.ToLowerInvariant()
+        $actual = Get-Sha256Hex $fullPath
         if ($actual -ne $expHash) {
             throw "Checksum mismatch on ${fileName}: expected=$expHash actual=$actual"
         }
@@ -693,9 +709,9 @@ echo "IX_POSTGRES_ARCHIVED_OK=`$ARCH"
         foreach ($p in @($m007Path, $m008Path, $m009Path)) {
             if (-not (Test-Path -LiteralPath $p)) { throw "Required migration file missing: $p" }
         }
-        $h007 = (Get-FileHash -Algorithm SHA256 -LiteralPath $m007Path).Hash.ToLowerInvariant()
-        $h008 = (Get-FileHash -Algorithm SHA256 -LiteralPath $m008Path).Hash.ToLowerInvariant()
-        $h009 = (Get-FileHash -Algorithm SHA256 -LiteralPath $m009Path).Hash.ToLowerInvariant()
+        $h007 = Get-Sha256Hex $m007Path
+        $h008 = Get-Sha256Hex $m008Path
+        $h009 = Get-Sha256Hex $m009Path
         if ($h007 -ne '9dea9720ed21301d4cc5506cb2df26566c7a8887976426a8612c0406138573cb') {
             throw "Unexpected SHA-256 on 007: $h007"
         }
@@ -889,8 +905,8 @@ echo "  4) Shred $HOME/.lesoft_private_snapshots/pgrst_uri_instructions.txt and 
             throw "Refusing Workers deploy without -PostgrestAuthVerified confirming PostgREST authenticator transition and authorization tests passed."
         }
         Confirm-OperatorStep "Confirm PostgREST authenticator cutover & authorization checks verified before deploying NAS Storage & Pull Worker scripts"
-        $stHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $storageSrc).Hash.ToLowerInvariant()
-        $pwHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $pullWorkerSrc).Hash.ToLowerInvariant()
+        $stHash = Get-Sha256Hex $storageSrc
+        $pwHash = Get-Sha256Hex $pullWorkerSrc
         if ($stHash -ne '009e197a3505f4be7529e6be4f1544f2e5981bb1f3a3e54b154e51552705fcbb') {
             throw "Unexpected nas-storage-server.js SHA-256: $stHash"
         }

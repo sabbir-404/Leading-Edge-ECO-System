@@ -70,14 +70,17 @@ function createFakeBackupFixture(rootDir: string, ts = '20261123_000001', withRe
 function runPs51WithMockPath(args: string[], mockBinDir: string, tmpDir: string, stdinInput = '') {
     const basePath = process.env.PATH || process.env.Path || '';
     const nextPath = `${mockBinDir};${basePath}`;
+    const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: nextPath,
+        Path: nextPath,
+        TEMP: tmpDir,
+        TMP: tmpDir,
+    };
+    // Isolate Windows PowerShell 5.1 from PowerShell 7 PSModulePath on modern Windows runners
+    delete env.PSModulePath;
     return spawnSync(PS51_EXE, ['-NoProfile', '-File', ...args], {
-        env: {
-            ...process.env,
-            PATH: nextPath,
-            Path: nextPath,
-            TEMP: tmpDir,
-            TMP: tmpDir,
-        },
+        env,
         input: stdinInput,
         encoding: 'utf-8',
     });

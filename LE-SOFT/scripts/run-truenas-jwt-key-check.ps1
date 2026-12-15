@@ -38,7 +38,19 @@ if ($rawScript -match 'eyJhbGci|sb_secret|sbp_|BEGIN (RSA |EC |OPENSSH )?PRIVATE
     throw "Refusing transfer: unexpected secret-like literal detected in $LocalScript"
 }
 
-$localSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $LocalScript).Hash.ToLowerInvariant()
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $stream = [System.IO.File]::OpenRead($LocalScript)
+    try {
+        $localSha256 = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+finally {
+    $sha256.Dispose()
+}
 $token = ([guid]::NewGuid().ToString('N')).Substring(0, 8)
 $remoteTmp = "/tmp/lesoft_verify_jwt_compat_${token}.py"
 $remoteWrapper = "/tmp/lesoft_verify_jwt_wrap_${token}.sh"

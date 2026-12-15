@@ -9,7 +9,7 @@ on:
       version:
         description: 'Release version without leading v'
         required: true
-        default: '1.9.3-test.1'
+        default: '1.9.3-test.2'
       prerelease:
         description: 'Mark GitHub release as prerelease'
         type: boolean
@@ -41,7 +41,7 @@ jobs:
           elif [[ -n "$RELEASE_VERSION" ]]; then
             tag="v${RELEASE_VERSION}"
           else
-            tag="v1.9.3-test.1"
+            tag="v1.9.3-test.2"
           fi
 
           title="LE-SOFT ${tag#v}"
@@ -109,6 +109,11 @@ jobs:
             node -e "const fs=require('fs'), cp=require('child_process'); fs.writeFileSync('node_modules/cpu-features/buildcheck.gypi', cp.execSync('node buildcheck.js', {cwd: 'node_modules/cpu-features'}));"
           }
           npx electron-builder install-app-deps
+        env:
+          npm_config_arch: x64
+
+      - name: Install Electron Runtime for Tests
+        run: node node_modules/electron/install.js
         env:
           npm_config_arch: x64
 
