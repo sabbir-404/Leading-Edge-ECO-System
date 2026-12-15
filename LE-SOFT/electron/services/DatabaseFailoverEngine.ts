@@ -32,7 +32,9 @@ import { app, BrowserWindow } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { getRuntimeEnvironment, isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../runtime-environment';
+import { SessionManager } from '../session-manager';
 import { isApprovedCloudflareDbTunnelUrl } from '../utils/cloudflareTunnel';
+import { isSuperadminSession } from '../utils/visibilityPolicy';
 
 export type DatabaseTarget = 'nas';
 export type CircuitBreakerState = 'healthy' | 'degraded' | 'recovering' | 'offline';
@@ -382,6 +384,7 @@ export class DatabaseFailoverEngine {
     }
 
     private broadcastStatus(): void {
+        if (!isSuperadminSession(SessionManager.getSession())) return;
         const status = this.getStatus();
         try {
             BrowserWindow.getAllWindows().forEach(win => {

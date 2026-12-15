@@ -24,7 +24,9 @@ import { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseQuotaManager } from '../quota/SupabaseQuotaManager';
 import { getCfAccessHeaders, getNasStorageAuthHeaders, getNasStorageCandidates } from '../../supabase';
 import { isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
+import { SessionManager } from '../../session-manager';
 import { isApprovedCloudflareTunnelUrl } from '../../utils/cloudflareTunnel';
+import { isSuperadminSession } from '../../utils/visibilityPolicy';
 
 export type UploadStatus = 
     | 'staged_local'
@@ -1101,6 +1103,7 @@ export class DurableUploadService {
     }
 
     private broadcastUploadStatus(): void {
+        if (!isSuperadminSession(SessionManager.getSession())) return;
         const stats = this.getPendingUploadStats();
         try {
             BrowserWindow.getAllWindows().forEach(win => {

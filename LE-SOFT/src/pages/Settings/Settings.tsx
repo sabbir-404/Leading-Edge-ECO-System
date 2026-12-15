@@ -20,12 +20,12 @@ type SettingsTab = 'profile' | 'system_hardware' | 'payment_methods' | 'database
 
 const TAB_LIST: { id: SettingsTab; label: string; icon: React.ReactNode; adminOnly?: boolean; superadminOnly?: boolean }[] = [
     { id: 'profile',            label: 'Profile',             icon: <User size={18} />       },
-    { id: 'versions',           label: 'App Versions & Devices', icon: <MonitorPlay size={18} />, adminOnly: true },
-    { id: 'diagnostics',        label: 'System Diagnostics',  icon: <AlertTriangle size={18} />, adminOnly: true },
+    { id: 'versions',           label: 'App Versions & Devices', icon: <MonitorPlay size={18} />, superadminOnly: true },
+    { id: 'diagnostics',        label: 'System Diagnostics',  icon: <AlertTriangle size={18} />, superadminOnly: true },
     { id: 'system_hardware',    label: 'System & Hardware',    icon: <SettingsIcon size={18} />},
-    { id: 'policy',             label: 'Policy',              icon: <Lock size={18} />, adminOnly: true },
-    { id: 'payment_methods',    label: 'Payment Methods',      icon: <DollarSign size={18} />, adminOnly: true },
-    { id: 'database_api',       label: 'Database & API',      icon: <Database size={18} />   },
+    { id: 'policy',             label: 'Policy',              icon: <Lock size={18} />, superadminOnly: true },
+    { id: 'payment_methods',    label: 'Payment Methods',      icon: <DollarSign size={18} />, superadminOnly: true },
+    { id: 'database_api',       label: 'Database Status',     icon: <Database size={18} />, superadminOnly: true },
     { id: 'license_generator',  label: 'License Generator',   icon: <Key size={18} />, superadminOnly: true },
     { id: 'about',              label: 'About',               icon: <Info size={18} />       },
 ];
@@ -124,22 +124,10 @@ const Settings: React.FC = () => {
         return `${key.substring(0, 4)}-****-****-${key.substring(key.length - 4)}`;
     };
 
-    // ── Database status & admin unlock ────────────────────────────────────────
-    const [dbConnected, setDbConnected] = useState<boolean | null>(null);
-    const [websiteStatus, setWebsiteStatus] = useState<any>(null);
-    const [websiteStatusLoading, setWebsiteStatusLoading] = useState(false);
-    const [nasConnectionState, setNasConnectionState] = useState<any>({
-        connectionState: 'supabase',
-        activeNasUrl: null,
-        isNasOnline: false,
-        supabaseAdminConfigured: false
-    });
-    const [clickCount, setClickCount] = useState(0);
-    const [clickTimer, setClickTimer] = useState<NodeJS.Timeout | null>(null);
-    const [showAdminUnlock, setShowAdminUnlock] = useState(false);
-    const [adminUnlocked, setAdminUnlocked] = useState(false);
-    const [unlockPassword, setUnlockPassword] = useState('');
-    const [unlockError, setUnlockError] = useState('');
+    // ── Database status (Superadmin only) ────────────────────────────────────
+    const [dbHealthSnapshot, setDbHealthSnapshot] = useState<any>(null);
+    const [dbHealthLoading, setDbHealthLoading] = useState(false);
+    const [dbHealthError, setDbHealthError] = useState('');
 
     // ── Device Versions (Superadmin) ──────────────────────────────────────────
     const [deviceSessions, setDeviceSessions] = useState<any[]>([]);
@@ -283,59 +271,30 @@ const Settings: React.FC = () => {
                 maxExchangesPerBill: result.max_exchanges_per_bill || 1,
             });
         }).catch(() => {}).finally(() => setSettingsLoading(false));
-        checkDbConnection();
-        checkNasConnectionState();
+        checkSettingsLoad();
         return () => cleanup?.();
     }, []);
 
-    const checkDbConnection = async () => {
-        setDbConnected(null);
-        try { const res = await window.electron.pingSupabase?.(); setDbConnected(res?.connected === true); }
-        catch { setDbConnected(false); }
+    const checkSettingsLoad = () => {
+        // Non-technical settings initialized above; health checks are invoked only for superadmins in Database Status tab.
     };
 
-    const checkWebsiteStatus = async () => {
-        setWebsiteStatusLoading(true);
+    const refreshDatabaseStatus = async (forceRefresh = true) => {
+        if (!isSuperadmin()) return;
+        setDbHealthLoading(true);
+        setDbHealthError('');
         try {
-            const result = await window.electron.checkWebsiteStatus?.();
-            setWebsiteStatus(result || { checkedAt: new Date().toISOString(), sites: [] });
-        } catch {
-            setWebsiteStatus({ checkedAt: new Date().toISOString(), sites: [] });
-        } finally {
-            setWebsiteStatusLoading(false);
-        }
-    };
-
-    const checkNasConnectionState = async () => {
-        try {
-            if (window.electron.getDbConnectionState) {
-                const res = await window.electron.getDbConnectionState();
-                setNasConnectionState(res || {
-                    connectionState: 'supabase',
-                    activeNasUrl: null,
-                    isNasOnline: false
-                });
+            const snap = await window.electron.getSuperadminDatabaseStatus?.({ forceRefresh });
+            if (snap) {
+                setDbHealthSnapshot(snap);
+            } else {
+                setDbHealthError('Unable to retrieve live status snapshot.');
             }
-        } catch (e) {
-            console.error('Failed to get connection state:', e);
+        } catch (e: any) {
+            setDbHealthError(e?.message || 'Unable to retrieve live status.');
+        } finally {
+            setDbHealthLoading(false);
         }
-    };
-
-    const handleHeaderClick = () => {
-        setClickCount(prev => prev + 1);
-        if (clickTimer) clearTimeout(clickTimer);
-        const t = setTimeout(() => setClickCount(0), 1500);
-        setClickTimer(t);
-        if (clickCount + 1 === 11) { clearTimeout(t); setClickCount(0); if (!adminUnlocked) setShowAdminUnlock(true); }
-    };
-
-    const handleUnlockSubmit = async () => {
-        setUnlockError('');
-        try {
-            const res = await window.electron.verifyAdminPassword?.({ password: unlockPassword });
-            if (res?.success) { setAdminUnlocked(true); setShowAdminUnlock(false); setUnlockPassword(''); }
-            else setUnlockError(res?.error || 'Incorrect Admin Password');
-        } catch { setUnlockError('Error verifying password'); }
     };
 
     const handleProfileSave = async () => {
@@ -369,107 +328,21 @@ const Settings: React.FC = () => {
     const [geminiKey, setGeminiKey] = useState('');
     const [aiKeySaving, setAiKeySaving] = useState(false);
 
-    // ── NAS Configuration ──────────────────────────────────────────────────────
-    const [nasLocalHost, setNasLocalHost] = useState('192.168.1.14');
-    const [nasTunnelDbUrl, setNasTunnelDbUrl] = useState('https://db.lenas.me');
-    const [nasTunnelStorageUrl, setNasTunnelStorageUrl] = useState('https://storage.lenas.me');
-    const [nasJwtToken, setNasJwtToken] = useState('');
-    const [hasNasJwtToken, setHasNasJwtToken] = useState(false);
-    const [nasJwtDiag, setNasJwtDiag] = useState<{ status: string; role: string | null; expiresAtIso: string | null; detail: string } | null>(null);
-    const [cfClientId, setCfClientId] = useState('');
-    const [cfClientSecret, setCfClientSecret] = useState('');
-    const [showCfSecret, setShowCfSecret] = useState(false);
-    const [nasConfigSaving, setNasConfigSaving] = useState(false);
-    const [nasConfigMsg, setNasConfigMsg] = useState('');
-
     useEffect(() => {
-        if (activeTab === 'database_api') {
-            window.electron.getAiKey?.().then((key: string) => setGeminiKey(key || ''));
-            checkNasConnectionState();
-            checkDbConnection();
-            checkWebsiteStatus();
-            
-            // Load current NAS settings
-            window.electron.getSupabaseConfig?.().then((cfg: any) => {
-                if (cfg) {
-                    const parseHost = (urlStr: string, fallback: string) => {
-                        if (!urlStr) return fallback;
-                        try { return new URL(urlStr).hostname; }
-                        catch { return urlStr.replace(/^https?:\/\//, '').split(':')[0] || fallback; }
-                    };
-                    setNasLocalHost(parseHost(cfg.nasLocalUrl, '192.168.1.14'));
-                    setNasTunnelDbUrl(cfg.nasTunnelUrl || 'https://db.lenas.me');
-                    setNasTunnelStorageUrl(cfg.nasTunnelStorageUrl || 'https://storage.lenas.me');
-                    setHasNasJwtToken(cfg.hasNasJwtToken === true);
-                    setNasJwtDiag(cfg.nasJwtDiagnostics || null);
-                    setCfClientId(cfg.cfAccessClientId || '');
-                    // Show masked secret if one exists (don't reveal the actual value)
-                    setCfClientSecret(cfg.cfAccessClientSecret ? '••••••••••••••••••••••••••••••••' : '');
-                }
-            }).catch(console.error);
+        const superadminAllowed = isSuperadmin();
+        const activeMeta = TAB_LIST.find(t => t.id === activeTab);
+        if ((activeMeta?.superadminOnly || activeMeta?.adminOnly) && !superadminAllowed) {
+            setActiveTab('profile');
+            return;
+        }
+        if (activeTab === 'database_api' && superadminAllowed) {
+            void refreshDatabaseStatus(true);
+            const timer = setInterval(() => {
+                void refreshDatabaseStatus(true);
+            }, 15000);
+            return () => clearInterval(timer);
         }
     }, [activeTab]);
-
-    const handleSaveNasConfig = async () => {
-        setNasConfigSaving(true);
-        setNasConfigMsg('');
-        try {
-            const normalizeHost = (input: string) => {
-                const val = input.trim();
-                if (!val) return '';
-                try { return new URL(val.startsWith('http') ? val : `http://${val}`).hostname; }
-                catch { return val.replace(/^https?:\/\//, '').split('/')[0].split(':')[0]; }
-            };
-
-            const localHost = normalizeHost(nasLocalHost) || '192.168.1.14';
-            const tunnelDb  = nasTunnelDbUrl.trim() || 'https://db.lenas.me';
-            const tunnelSt  = nasTunnelStorageUrl.trim() || 'https://storage.lenas.me';
-
-            // Only send CF credentials if they were actually changed (not the masked placeholder)
-            const cfIdToSave     = cfClientId.trim();
-            const cfSecretToSave = cfClientSecret.startsWith('\u2022') ? undefined : cfClientSecret.trim();
-            const nasJwtToSave = nasJwtToken.trim();
-
-            const savePayload: Record<string, string | undefined> = {
-                nasLocalUrl:        `http://${localHost}:3001`,
-                nasLocalStorageUrl: `http://${localHost}:8081`,
-                nasTunnelUrl:        tunnelDb,
-                nasTunnelStorageUrl: tunnelSt,
-                cfAccessClientId:    cfIdToSave || undefined,
-            };
-            if (cfSecretToSave !== undefined) {
-                savePayload.cfAccessClientSecret = cfSecretToSave;
-            }
-            if (nasJwtToSave) {
-                savePayload.nasJwtToken = nasJwtToSave;
-            }
-
-            const res = await window.electron.saveSupabaseConfig(savePayload);
-
-            if (res?.success) {
-                if (nasJwtToSave) {
-                    setHasNasJwtToken(true);
-                    setNasJwtToken('');
-                }
-                window.electron.getSupabaseConfig?.().then((updated: any) => {
-                    if (updated) {
-                        setHasNasJwtToken(updated.hasNasJwtToken === true);
-                        setNasJwtDiag(updated.nasJwtDiagnostics || null);
-                    }
-                }).catch(() => {});
-                showToast('NAS Server settings saved!', 'success');
-                setNasConfigMsg('Saved! Connectivity check will run automatically.');
-                setTimeout(() => { checkNasConnectionState(); }, 1000);
-            } else {
-                showToast(res?.error || 'Failed to save NAS settings', 'error');
-                setNasConfigMsg(`Error: ${res?.error || 'Failed to save'}`);
-            }
-        } catch (e: any) {
-            showToast(e.message || 'Error saving settings', 'error');
-            setNasConfigMsg(`Error: ${e.message}`);
-        }
-        setNasConfigSaving(false);
-    };
 
     const handleSaveAiKey = async () => {
         setAiKeySaving(true);
@@ -562,16 +435,13 @@ const Settings: React.FC = () => {
                 {/* Tab strip */}
                 <div style={{ display: 'flex', gap: '0.35rem', overflowX: 'auto', marginBottom: '1.5rem', padding: '4px', background: 'var(--input-bg)', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
                     {TAB_LIST.filter(t => {
-                        const role = (localStorage.getItem('user_role') || '').toLowerCase();
-                        if (t.id === 'diagnostics') return role === 'admin' || role === 'superadmin';
-                        if (t.superadminOnly) return role === 'superadmin';
-                        if (!t.adminOnly) return true;
-                        return role === 'superadmin';
+                        if (t.superadminOnly || t.adminOnly) return isSuperadmin();
+                        return true;
                     }).map(tab => (
                         <button
                             key={tab.id}
                             onClick={() => {
-                                if (tab.superadminOnly && !isSuperadmin()) return;
+                                if ((tab.superadminOnly || tab.adminOnly) && !isSuperadmin()) return;
                                 setActiveTab(tab.id);
                             }}
                             style={{
@@ -591,13 +461,13 @@ const Settings: React.FC = () => {
                 <AnimatePresence mode="wait">
                     <motion.div key={activeTab} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
 
-                        {/* ── DIAGNOSTICS TAB ─────────────────────────── */}
-                        {activeTab === 'diagnostics' && (
+                        {/* ── DIAGNOSTICS TAB (Superadmin only) ────────── */}
+                        {activeTab === 'diagnostics' && isSuperadmin() && (
                             <DiagnosticsTab />
                         )}
 
-                        {/* ── VERSIONS TAB ─────────────────────────────── */}
-                        {activeTab === 'versions' && (
+                        {/* ── VERSIONS TAB (Superadmin only) ───────────── */}
+                        {activeTab === 'versions' && isSuperadmin() && (
                             <>
                                 <div style={card}>
                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
@@ -1100,13 +970,15 @@ const Settings: React.FC = () => {
                                                 </div>
                                                 <input type="checkbox" checked={notifSettings.updateNotifications} onChange={e => setNotifSettings({ ...notifSettings, updateNotifications: e.target.checked })} style={{ width: '18px', height: '18px', accentColor: 'var(--accent-color)', cursor: 'pointer' }} />
                                             </div>
-                                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.85rem 1rem', background: 'var(--input-bg)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
-                                                <div>
-                                                    <div style={{ fontWeight: 600, fontSize: '0.88rem' }}>System &amp; Connection Status</div>
-                                                    <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>TrueNAS connection recovery alerts</div>
+                                            {isSuperadmin() && (
+                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0.85rem 1rem', background: 'var(--input-bg)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                                                    <div>
+                                                        <div style={{ fontWeight: 600, fontSize: '0.88rem' }}>Service Health Alerts</div>
+                                                        <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Administrative service availability and recovery alerts</div>
+                                                    </div>
+                                                    <input type="checkbox" checked={notifSettings.connectionNotifications} onChange={e => setNotifSettings({ ...notifSettings, connectionNotifications: e.target.checked })} style={{ width: '18px', height: '18px', accentColor: 'var(--accent-color)', cursor: 'pointer' }} />
                                                 </div>
-                                                <input type="checkbox" checked={notifSettings.connectionNotifications} onChange={e => setNotifSettings({ ...notifSettings, connectionNotifications: e.target.checked })} style={{ width: '18px', height: '18px', accentColor: 'var(--accent-color)', cursor: 'pointer' }} />
-                                            </div>
+                                            )}
                                         </div>
                                     )}
 
@@ -1119,259 +991,132 @@ const Settings: React.FC = () => {
 
 
 
-                        {/* ── DATABASE & API TAB ────────────────────────────────── */}
-                        {activeTab === 'database_api' && (
+                        {/* ── DATABASE STATUS TAB (Superadmin only) ─────────────── */}
+                        {activeTab === 'database_api' && isSuperadmin() && (
                             <>
                                 <div style={card}>
-                                    <div style={cardHeader}>
-                                        <div style={iconBox('#10b981', 'rgba(16,185,129,0.12)')}><Server size={20} /></div>
-                                        <div>
-                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Cloud Database Status</h2>
-                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Supabase connection health</p>
-                                        </div>
-                                    </div>
-                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1.25rem', marginBottom: '1.5rem' }}>
-                                        {/* TrueNAS Primary Database & Storage Card */}
-                                        <div style={{ padding: '1.25rem', borderRadius: '12px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                                <Server size={16} color="#8b5cf6" />
-                                                <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-primary)' }}>TrueNAS Primary PostgreSQL &amp; Storage</span>
-                                            </div>
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                                                <div style={{ width: '12px', height: '12px', borderRadius: '50%',
-                                                    background: !nasConnectionState.isNasOnline ? '#ef4444' : nasConnectionState.connectionState === 'nas_local' ? '#10b981' : '#3b82f6',
-                                                    boxShadow: `0 0 6px ${!nasConnectionState.isNasOnline ? '#ef4444' : nasConnectionState.connectionState === 'nas_local' ? '#10b981' : '#3b82f6'}`,
-                                                }} />
-                                                <div>
-                                                    <p style={{ margin: 0, fontWeight: 600, fontSize: '0.85rem' }}>
-                                                        {!nasConnectionState.isNasOnline ? 'Offline (Local SQLite Outbox Active)' : nasConnectionState.nasAuthorizationError ? 'Online · access rejected' : 'Connected'}
-                                                    </p>
-                                                    <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                                                        {!nasConnectionState.isNasOnline ? 'TrueNAS primary server is unreachable; writes queue safely in local SQLite until reconnected.' : nasConnectionState.nasAuthorizationError ? 'NAS is reachable; PostgREST database token was rejected.' : 'Primary PostgreSQL server online & operational'}
-                                                    </p>
+                                    <div style={{ ...cardHeader, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                                            <div style={iconBox('#10b981', 'rgba(16,185,129,0.12)')}><Database size={20} /></div>
+                                            <div>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                                    <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Database Status</h2>
+                                                    {dbHealthSnapshot && (
+                                                        <span style={{
+                                                            padding: '2px 10px',
+                                                            borderRadius: '999px',
+                                                            fontSize: '0.74rem',
+                                                            fontWeight: 700,
+                                                            textTransform: 'uppercase',
+                                                            background: dbHealthSnapshot.overallState === 'healthy'
+                                                                ? 'rgba(16,185,129,0.15)'
+                                                                : dbHealthSnapshot.overallState === 'degraded'
+                                                                    ? 'rgba(245,158,11,0.15)'
+                                                                    : 'rgba(239,68,68,0.15)',
+                                                            color: dbHealthSnapshot.overallState === 'healthy'
+                                                                ? '#10b981'
+                                                                : dbHealthSnapshot.overallState === 'degraded'
+                                                                    ? '#f59e0b'
+                                                                    : '#ef4444',
+                                                        }}>
+                                                            {dbHealthSnapshot.overallState}
+                                                        </span>
+                                                    )}
                                                 </div>
+                                                <p style={{ margin: '2px 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                                                    Live health checks for business database, file storage, and portal services (auto-refreshes every 15s while open)
+                                                </p>
                                             </div>
                                         </div>
-                                    </div>
-
-                                    {/* Active Primary Connection Info */}
-                                    <div style={{ padding: '1rem', borderRadius: '10px', background: 'rgba(249,115,22,0.08)', border: '1px dashed var(--accent-color)', marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                                        <Info size={18} color="var(--accent-color)" />
-                                        <div style={{ fontSize: '0.85rem' }}>
-                                            <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>Active Database: </span>
-                                            <span style={{ color: 'var(--text-secondary)' }}>
-                                                {nasConnectionState.isNasOnline ? (
-                                                    <>
-                                                        <strong>TrueNAS Primary PostgreSQL</strong> (Direct &amp; Tunnel PostgREST authoritative storage; Supabase Cloud runtime dependency removed).
-                                                    </>
-                                                ) : (
-                                                    <>
-                                                        <strong>Offline Durable Outbox</strong> (Local SQLite staging active; syncs automatically to TrueNAS on reconnect).
-                                                    </>
-                                                )}
-                                            </span>
-                                        </div>
-                                    </div>
-
-                                    <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
-                                        <button onClick={() => { checkDbConnection(); checkNasConnectionState(); }} style={{ padding: '0.5rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--hover-bg)', color: 'var(--text-primary)', cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}>
-                                            <RefreshCw size={14} /> Refresh Health Checks
+                                        <button
+                                            onClick={() => void refreshDatabaseStatus(true)}
+                                            disabled={dbHealthLoading}
+                                            style={{ padding: '0.55rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--hover-bg)', color: 'var(--text-primary)', cursor: dbHealthLoading ? 'wait' : 'pointer', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.85rem' }}
+                                        >
+                                            <RefreshCw size={14} className={dbHealthLoading ? 'animate-spin' : ''} /> {dbHealthLoading ? 'Checking…' : 'Refresh Status'}
                                         </button>
                                     </div>
 
-                                    {adminUnlocked && (
-                                        <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} style={{ marginTop: '1.25rem' }}>
-                                            <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: 'rgba(16,185,129,0.08)', border: '1px solid rgba(16,185,129,0.22)', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                                                Administrative operations use scoped TrueNAS server RPCs with your signed-in operator session. Supabase Cloud runtime dependencies are completely decommissioned.
-                                            </div>
-                                        </motion.div>
+                                    {dbHealthError && (
+                                        <div style={{ padding: '0.85rem 1rem', borderRadius: '10px', background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.25)', color: '#ef4444', fontSize: '0.84rem', marginBottom: '1rem' }}>
+                                            {dbHealthError}
+                                        </div>
+                                    )}
+
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem', marginBottom: '1.25rem' }}>
+                                        {(['database', 'storage', 'portal', 'website'] as const).map((key) => {
+                                            const item = dbHealthSnapshot?.services?.[key];
+                                            const status = item?.status || 'unavailable';
+                                            const badgeColor = status === 'healthy' ? '#10b981' : status === 'degraded' ? '#f59e0b' : '#ef4444';
+                                            const badgeBg = status === 'healthy' ? 'rgba(16,185,129,0.12)' : status === 'degraded' ? 'rgba(245,158,11,0.12)' : 'rgba(239,68,68,0.12)';
+                                            const fallbackName = key === 'database' ? 'Main Business Database' : key === 'storage' ? 'Storage Service' : key === 'portal' ? 'Staff Portal Website' : 'Company Website';
+                                            return (
+                                                <div key={key} style={{ padding: '1.1rem', borderRadius: '12px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                                            {key === 'portal' || key === 'website' ? <Globe size={16} color={badgeColor} /> : <Server size={16} color={badgeColor} />}
+                                                            <strong style={{ fontSize: '0.92rem', color: 'var(--text-primary)' }}>{item?.name || fallbackName}</strong>
+                                                        </div>
+                                                        <span style={{ padding: '2px 8px', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: badgeBg, color: badgeColor, textTransform: 'capitalize' }}>
+                                                            {dbHealthLoading && !item ? 'Checking' : (item?.statusLabel || status)}
+                                                        </span>
+                                                    </div>
+
+                                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                                                        <div>
+                                                            <div style={{ opacity: 0.7 }}>Response</div>
+                                                            <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                                                {item?.responseStatus != null ? `HTTP ${item.responseStatus}` : 'No response'}
+                                                            </div>
+                                                        </div>
+                                                        <div>
+                                                            <div style={{ opacity: 0.7 }}>Latency</div>
+                                                            <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                                                {item ? `${item.latencyMs} ms` : '—'}
+                                                            </div>
+                                                        </div>
+                                                        <div>
+                                                            <div style={{ opacity: 0.7 }}>Last Check</div>
+                                                            <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                                                                {item?.lastCheckedAt ? new Date(item.lastCheckedAt).toLocaleTimeString() : '—'}
+                                                            </div>
+                                                        </div>
+                                                        <div>
+                                                            <div style={{ opacity: 0.7 }}>Last Healthy</div>
+                                                            <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                                                                {item?.lastSuccessfulCheckAt ? new Date(item.lastSuccessfulCheckAt).toLocaleTimeString() : 'Not recorded'}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                    {status !== 'healthy' && item?.diagnostic && (
+                                                        <div style={{ padding: '0.55rem 0.75rem', borderRadius: '8px', background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.2)', fontSize: '0.76rem', color: '#ef4444', lineHeight: 1.45 }}>
+                                                            <strong>Diagnostics:</strong> {item.diagnostic}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+
+                                    {dbHealthSnapshot?.summary && (
+                                        <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', padding: '0.85rem 1rem', borderRadius: '10px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                                            <span><strong style={{ color: 'var(--text-primary)' }}>Pending Sync Operations:</strong> {dbHealthSnapshot.summary.outboxPending}</span>
+                                            <span><strong style={{ color: dbHealthSnapshot.summary.deadLetterCount > 0 ? '#ef4444' : 'var(--text-primary)' }}>Requires Attention:</strong> {dbHealthSnapshot.summary.deadLetterCount}</span>
+                                            <span><strong style={{ color: 'var(--text-primary)' }}>Pending File Uploads:</strong> {dbHealthSnapshot.summary.pendingUploads}</span>
+                                            <span style={{ marginLeft: 'auto' }}><Clock size={12} style={{ verticalAlign: 'middle', marginRight: '4px' }} />Checked {new Date(dbHealthSnapshot.checkedAt).toLocaleString()}</span>
+                                        </div>
                                     )}
                                 </div>
 
-                                <div style={{ ...card, marginTop: '1rem' }}>
-                                    <div style={cardHeader}>
-                                        <div style={iconBox('#0ea5e9', 'rgba(14,165,233,0.12)')}><Globe size={20} /></div>
-                                        <div style={{ flex: 1 }}>
-                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Website Status</h2>
-                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Public reachability for the staff portal and main website</p>
-                                        </div>
-                                        <button onClick={checkWebsiteStatus} disabled={websiteStatusLoading} style={{ padding: '0.5rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--hover-bg)', color: 'var(--text-primary)', cursor: websiteStatusLoading ? 'wait' : 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}>
-                                            <RefreshCw size={14} className={websiteStatusLoading ? 'animate-spin' : ''} /> {websiteStatusLoading ? 'Checking…' : 'Check websites'}
-                                        </button>
-                                    </div>
-                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem' }}>
-                                        {['staff-portal', 'main-website'].map(id => {
-                                            const site = websiteStatus?.sites?.find((item: any) => item.id === id);
-                                            const color = !site ? '#f59e0b' : site.status === 'online' ? '#10b981' : site.status === 'degraded' ? '#f59e0b' : '#ef4444';
-                                            return <div key={id} style={{ padding: '1rem', borderRadius: '10px', background: 'var(--input-bg)', border: '1px solid var(--border-color)' }}>
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.4rem' }}><Globe size={15} color={color} /><strong style={{ fontSize: '0.88rem' }}>{site?.label || (id === 'staff-portal' ? 'Staff Portal' : 'Main Website')}</strong></div>
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}><span style={{ width: 9, height: 9, borderRadius: '50%', background: color }} /><span style={{ fontWeight: 600, fontSize: '0.84rem' }}>{websiteStatusLoading ? 'Checking…' : site ? site.status[0].toUpperCase() + site.status.slice(1) : 'Not checked'}</span></div>
-                                                <p style={{ margin: '0.35rem 0 0', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{site ? `${site.statusCode ?? 'No response'} · ${site.responseTimeMs} ms` : 'Checks public HTTP availability only; it does not validate sign-in or database access.'}</p>
-                                            </div>;
-                                        })}
-                                    </div>
-                                    <p style={{ margin: '0.75rem 0 0', fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
-                                        {websiteStatus?.checkedAt ? `Last checked ${new Date(websiteStatus.checkedAt).toLocaleString()}. ` : ''}This check does not submit credentials or test portal database authentication.
-                                    </p>
-                                </div>
-
-                                {/* TrueNAS Server Connection Settings - Hidden unless Superadmin or Easter Egg Unlocked */}
-                                {(isSuperadmin() || adminUnlocked) && (
-                                    <div style={card}>
-                                        <div style={cardHeader}>
-                                            <div style={iconBox('#8b5cf6', 'rgba(139,92,246,0.12)')}><Server size={20} /></div>
-                                            <div>
-                                                <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>TrueNAS Server Configuration</h2>
-                                                <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Configure how LE-SOFT connects to the NAS database</p>
-                                            </div>
-                                        </div>
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-
-                                            <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: hasNasJwtToken ? 'rgba(34,197,94,0.06)' : 'rgba(251,146,60,0.06)', border: `1px solid ${hasNasJwtToken ? 'rgba(34,197,94,0.2)' : 'rgba(251,146,60,0.25)'}` }}>
-                                                <p style={{ margin: '0 0 0.6rem', fontSize: '0.78rem', fontWeight: 700, color: hasNasJwtToken ? '#22c55e' : '#f97316', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                                    NAS database authorization — {hasNasJwtToken ? 'credential configured' : 'credential required'}
-                                                    {nasJwtDiag && nasJwtDiag.status !== 'valid' ? ` (${nasJwtDiag.status})` : ''}
-                                                </p>
-                                                {nasJwtDiag && (
-                                                    <p style={{ margin: '0 0 0.5rem', fontSize: '0.74rem', color: nasJwtDiag.status === 'valid' ? '#22c55e' : '#f97316' }}>
-                                                        {nasJwtDiag.detail}
-                                                        {nasJwtDiag.expiresAtIso ? ` (Expires: ${nasJwtDiag.expiresAtIso})` : ''}
-                                                    </p>
-                                                )}
-                                                <p style={{ margin: '0 0 0.65rem', fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                                                    PostgREST needs a NAS-issued JWT with the application database role. The TrueNAS login password, Supabase anon key, and service-role key are not valid here. The JWT is encrypted with Windows secure storage and never returned to the renderer. Leave this field blank to keep the saved token.
-                                                </p>
-                                                <input
-                                                    style={input}
-                                                    type="password"
-                                                    value={nasJwtToken}
-                                                    onChange={e => setNasJwtToken(e.target.value)}
-                                                    placeholder={hasNasJwtToken ? 'Saved securely — enter a new JWT to rotate it' : 'Paste NAS database JWT'}
-                                                    autoComplete="new-password"
-                                                    spellCheck={false}
-                                                />
-                                            </div>
-
-                                            {/* Tier 1: Local LAN */}
-                                            <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: 'rgba(34,197,94,0.06)', border: '1px solid rgba(34,197,94,0.2)' }}>
-                                                <p style={{ margin: '0 0 0.6rem', fontSize: '0.78rem', fontWeight: 700, color: '#22c55e', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Tier 1 — Local LAN (in-office, fastest)</p>
-                                                <span style={label}>Local NAS IP / Hostname</span>
-                                                <input
-                                                    style={input}
-                                                    type="text"
-                                                    value={nasLocalHost}
-                                                    onChange={e => setNasLocalHost(e.target.value)}
-                                                    placeholder="e.g. 192.168.1.14"
-                                                />
-                                                <p style={{ margin: '0.3rem 0 0', fontSize: '0.7rem', color: 'var(--text-secondary)' }}>
-                                                    DB: <code style={{ fontFamily: 'monospace' }}>http://{nasLocalHost || '192.168.1.14'}:3001</code>
-                                                    {' · '}Storage: <code style={{ fontFamily: 'monospace' }}>http://{nasLocalHost || '192.168.1.14'}:8081</code>
-                                                </p>
-                                            </div>
-
-                                            {/* Tier 2: Cloudflare Tunnel */}
-                                            <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: 'rgba(251,146,60,0.06)', border: '1px solid rgba(251,146,60,0.25)' }}>
-                                                <p style={{ margin: '0 0 0.6rem', fontSize: '0.78rem', fontWeight: 700, color: '#f97316', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Tier 2 — Cloudflare Tunnel (remote, no VPN needed)</p>
-                                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                                                    <div>
-                                                        <span style={label}>Tunnel Database URL</span>
-                                                        <input
-                                                            style={input}
-                                                            type="text"
-                                                            value={nasTunnelDbUrl}
-                                                            onChange={e => setNasTunnelDbUrl(e.target.value)}
-                                                            placeholder="https://db.lenas.me"
-                                                        />
-                                                        <p style={{ margin: '0.3rem 0 0', fontSize: '0.7rem', color: 'var(--text-secondary)' }}>PostgREST via Cloudflare Tunnel</p>
-                                                    </div>
-                                                    <div>
-                                                        <span style={label}>Tunnel Storage URL</span>
-                                                        <input
-                                                            style={input}
-                                                            type="text"
-                                                            value={nasTunnelStorageUrl}
-                                                            onChange={e => setNasTunnelStorageUrl(e.target.value)}
-                                                            placeholder="https://storage.lenas.me"
-                                                        />
-                                                        <p style={{ margin: '0.3rem 0 0', fontSize: '0.7rem', color: 'var(--text-secondary)' }}>File storage server via Cloudflare Tunnel</p>
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            {/* Tier 3: Cloudflare Access Service Token */}
-                                            <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: 'rgba(139,92,246,0.06)', border: '1px solid rgba(139,92,246,0.25)' }}>
-                                                <p style={{ margin: '0 0 0.6rem', fontSize: '0.78rem', fontWeight: 700, color: '#8b5cf6', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                                    🔐 Tier 3 — Cloudflare Access Service Token (required for security)
-                                                </p>
-                                                <p style={{ margin: '0 0 0.8rem', fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                                                    These credentials are sent as headers with every tunnel request. Without them, Cloudflare blocks all access to the NAS — even if someone finds the URL.
-                                                </p>
-                                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                                                    <div>
-                                                        <span style={label}>CF-Access-Client-Id</span>
-                                                        <input
-                                                            style={input}
-                                                            type="text"
-                                                            value={cfClientId}
-                                                            onChange={e => setCfClientId(e.target.value)}
-                                                            placeholder="xxxxxxxxxxxxxxxx.access"
-                                                            autoComplete="off"
-                                                        />
-                                                        <p style={{ margin: '0.3rem 0 0', fontSize: '0.7rem', color: 'var(--text-secondary)' }}>From Cloudflare Zero Trust → Access → Service Tokens</p>
-                                                    </div>
-                                                    <div>
-                                                        <span style={label}>CF-Access-Client-Secret</span>
-                                                        <div style={{ display: 'flex', gap: '0.5rem' }}>
-                                                            <input
-                                                                style={{ ...input, flex: 1, fontFamily: showCfSecret ? 'monospace' : 'inherit' }}
-                                                                type={showCfSecret ? 'text' : 'password'}
-                                                                value={cfClientSecret}
-                                                                onChange={e => setCfClientSecret(e.target.value)}
-                                                                onFocus={() => { if (cfClientSecret.startsWith('•')) setCfClientSecret(''); }}
-                                                                placeholder="64-character secret"
-                                                                autoComplete="new-password"
-                                                            />
-                                                            <button
-                                                                onClick={() => setShowCfSecret(v => !v)}
-                                                                style={{ padding: '0 0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'transparent', cursor: 'pointer', color: 'var(--text-secondary)', flexShrink: 0 }}
-                                                                title={showCfSecret ? 'Hide secret' : 'Show secret'}
-                                                            >
-                                                                {showCfSecret ? <EyeOff size={15} /> : <Eye size={15} />}
-                                                            </button>
-                                                        </div>
-                                                        <p style={{ margin: '0.3rem 0 0', fontSize: '0.7rem', color: 'var(--text-secondary)' }}>Shown only once in Cloudflare — paste it here to save</p>
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.25rem' }}>
-                                                <div style={{ flex: 1 }}>
-                                                    {nasConfigMsg && (
-                                                        <p style={{ margin: 0, fontSize: '0.85rem', color: nasConfigMsg.includes('Error') ? '#ef4444' : '#22c55e', fontWeight: 600 }}>
-                                                            {nasConfigMsg}
-                                                        </p>
-                                                    )}
-                                                </div>
-                                                <button
-                                                    onClick={handleSaveNasConfig}
-                                                    disabled={nasConfigSaving}
-                                                    style={{ ...btn('var(--accent-color)'), whiteSpace: 'nowrap', opacity: nasConfigSaving ? 0.7 : 1 }}
-                                                >
-                                                    {nasConfigSaving ? 'Saving...' : 'Save NAS Settings'}
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                )}
-
                                 {/* Superadmin Only: Database Cleanup */}
-                                {localStorage.getItem('user_role') === 'superadmin' && (
+                                {isSuperadmin() && (
                                     <div style={card}>
                                         <div style={cardHeader}>
                                             <div style={iconBox('#ef4444', 'rgba(239,68,68,0.12)')}><AlertTriangle size={20} /></div>
                                             <div>
                                                 <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, color: '#ef4444' }}>Danger Zone: Clear Database</h2>
-                                                <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Irreversibly delete records from the cloud. Requires superadmin password.</p>
+                                                <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Irreversibly delete business data records. Requires superadmin password.</p>
                                             </div>
                                         </div>
                                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
@@ -1394,25 +1139,26 @@ const Settings: React.FC = () => {
                                     </div>
                                 )}
 
-                                {/* AI Integration Section - MOVED TO DATABASE & API */}
+                                {/* AI Integration Section (write-only input; never displays saved key) */}
                                 <div style={card}>
                                     <div style={cardHeader}>
                                         <div style={iconBox('#8b5cf6', 'rgba(139,92,246,0.12)')}><AtSign size={20} /></div>
                                         <div>
-                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>AI Integrations (Gemini API)</h2>
-                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Used for automated Market Price Analysis & Comparisons</p>
+                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>AI Integrations</h2>
+                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Automated Market Price Analysis & Comparisons</p>
                                         </div>
                                     </div>
                                     <div style={{ display: 'flex', gap: '1rem', flexDirection: 'column' }}>
                                         <div>
-                                            <span style={label}>Google Gemini API Key</span>
+                                            <span style={label}>Update AI API Key</span>
                                             <div style={{ display: 'flex', gap: '0.75rem' }}>
                                                 <input 
                                                     style={input} 
                                                     type="password" 
                                                     value={geminiKey} 
                                                     onChange={e => setGeminiKey(e.target.value)} 
-                                                    placeholder="Paste your Gemini API Key here..." 
+                                                    placeholder="Enter new AI API key to rotate..." 
+                                                    autoComplete="new-password"
                                                 />
                                                 <button 
                                                     onClick={handleSaveAiKey} 
@@ -1422,9 +1168,6 @@ const Settings: React.FC = () => {
                                                     {aiKeySaving ? 'Saving...' : 'Save AI Key'}
                                                 </button>
                                             </div>
-                                            <p style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                                                Don't have a key? Get one for free at <a href="https://aistudio.google.com/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-color)', textDecoration: 'none' }}>Google AI Studio</a>.
-                                            </p>
                                         </div>
                                     </div>
                                 </div>
@@ -1522,8 +1265,8 @@ const Settings: React.FC = () => {
                             </>
                         )}
 
-                        {/* ── POLICY TAB ────────────────────────────────────────── */}
-                        {activeTab === 'policy' && (
+                        {/* ── POLICY TAB (Superadmin only) ────────────────────── */}
+                        {activeTab === 'policy' && isSuperadmin() && (
                             <>
                                 <div style={card}>
                                     <div style={cardHeader}>
@@ -1564,7 +1307,7 @@ const Settings: React.FC = () => {
                                 <div style={card}>
                                     <div style={cardHeader}>
                                         <div style={iconBox('#eab308', 'rgba(234,179,8,0.12)')}><Info size={20} /></div>
-                                        <h2 onClick={handleHeaderClick} style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, cursor: 'default' }}>About LE SOFT</h2>
+                                        <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, cursor: 'default' }}>About LE SOFT</h2>
                                     </div>
                                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                                         {[
@@ -1665,37 +1408,9 @@ const Settings: React.FC = () => {
                 </AnimatePresence>
             </div>
 
-            {/* Admin Unlock Modal */}
-            {showAdminUnlock && (
-                <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999 }}>
-                    <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
-                        style={{ background: 'var(--card-bg)', padding: '2rem', borderRadius: '16px', border: '1px solid var(--border-color)', width: '90%', maxWidth: '400px', boxShadow: '0 20px 40px rgba(0,0,0,0.2)' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1.5rem' }}>
-                            <div style={iconBox('#f43f5e', 'rgba(244,63,94,0.12)')}><Lock size={22} /></div>
-                            <h2 style={{ margin: 0, fontSize: '1.3rem' }}>Admin Verification</h2>
-                        </div>
-                        <p style={{ margin: '0 0 1.25rem', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-                            Enter your Admin password to unlock Service Key settings.
-                        </p>
-                        <input type="password" placeholder="Password" value={unlockPassword}
-                            onChange={e => setUnlockPassword(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleUnlockSubmit()}
-                            style={{ ...input, marginBottom: '0.75rem' }} autoFocus />
-                        {unlockError && <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#ef4444', fontSize: '0.85rem', marginBottom: '1rem' }}>
-                            <AlertTriangle size={14} /> {unlockError}
-                        </div>}
-                        <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end' }}>
-                            <button onClick={() => { setShowAdminUnlock(false); setUnlockPassword(''); setUnlockError(''); }}
-                                style={{ padding: '0.7rem 1.25rem', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'transparent', color: 'var(--text-secondary)', cursor: 'pointer', fontWeight: 600 }}>
-                                Cancel
-                            </button>
-                            <button onClick={handleUnlockSubmit} style={btn('var(--accent-color)')}>Unlock</button>
-                        </div>
-                    </motion.div>
-                </div>
-            )}
         </DashboardLayout>
 
-        {clearDbModal && (
+        {clearDbModal && isSuperadmin() && (
             <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(4px)' }}>
                 <motion.div
                     initial={{ opacity: 0, scale: 0.95, y: 20 }}

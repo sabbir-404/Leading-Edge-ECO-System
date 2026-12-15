@@ -287,8 +287,9 @@
     }
 
     try {
+      const isSuper = Boolean(state.user?.isSuperadmin);
       const [sysStatus, statsData, productsData, ordersData, notifsData, costingData] = await Promise.all([
-        api('system-status').catch(() => null),
+        isSuper ? api('system-status').catch(() => null) : Promise.resolve(null),
         api('stats').catch(e => { console.warn('[LE-MAKE] Stats API notice:', e.message); return null; }),
         api('products' + (state.catalogSearch ? `?search=${encodeURIComponent(state.catalogSearch)}` : '')).catch(e => { console.warn('[LE-MAKE] Products API notice:', e.message); return []; }),
         api('orders').catch(e => { console.warn('[LE-MAKE] Orders API notice:', e.message); return []; }),
@@ -296,7 +297,7 @@
         state.user?.canReadCostingRequests ? api('costing-requests').catch(e => { console.warn('[LE-MAKE] Costing requests API notice:', e.message); return []; }) : Promise.resolve([])
       ]);
 
-      if (sysStatus) {
+      if (isSuper && sysStatus) {
         state.nasOnline = sysStatus.nas_online ?? true;
         state.activeTier = sysStatus.active_tier ?? 'cloudflare_tunnel';
         state.offlineSyncPendingCount = sysStatus.pending_sync_count ?? 0;
@@ -356,7 +357,10 @@
       }
     } catch (err) {
       state.loginForm.loading = false;
-      state.loginForm.error = err.message || 'Invalid username or password.';
+      const msg = String(err?.message || '');
+      state.loginForm.error = /truenas|postgres|postgrest|supabase|cloudflare|jwt|rpc|database/i.test(msg)
+        ? 'Unable to sign in right now. Please try again later or contact your administrator.'
+        : (msg || 'Invalid username or password.');
       render();
     }
   }
@@ -1488,16 +1492,16 @@
     const user = state.user || {};
 
     return `
-      ${!state.nasOnline ? `
+      ${user.isSuperadmin && !state.nasOnline ? `
         <div class="le-make-offline-banner">
           <div style="display: flex; align-items: center; gap: 10px;">
             <span style="font-size: 1.15rem;">⚠️</span>
             <div>
-              <strong>Offline Mode Active</strong> &mdash; Order submissions and catalog are active.
+              <strong>Service Offline</strong> &mdash; Order sync status degraded.
             </div>
           </div>
           <button type="button" class="le-make-btn le-make-btn-secondary le-make-btn-sm" style="background: rgba(255,255,255,0.95); white-space: nowrap;" onclick="window.LE_MAKE.retryNasConnection()">
-            🔄 Check Connection
+            🔄 Check Status
           </button>
         </div>
       ` : ''}
@@ -1662,7 +1666,7 @@
       <div class="le-make-panel">
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 1.5rem;">
           <div>
-            <h3 class="le-make-section-title" style="margin: 0 0 4px;">Catalog &amp; Product Database</h3>
+            <h3 class="le-make-section-title" style="margin: 0 0 4px;">Product Catalog</h3>
             <p style="margin: 0; font-size: 0.82rem; color: var(--le-color-muted);">Browse catalog models, technical specifications, dimensional sizes, and past order history.</p>
           </div>
 
@@ -3679,13 +3683,14 @@
     markAllNotificationsRead,
     requestNotificationPermission,
     retryNasConnection: async () => {
+      if (!state.user?.isSuperadmin) return;
       state.loading = true;
       render();
       try {
         const res = await api('sync-check', 'POST');
-        alert(`Connection Check:\n• Server Status: ${res.nas_online ? 'ONLINE' : 'OFFLINE'}\n• Orders Synced: ${res.synced_orders || 0}\n• Files Synced: ${res.synced_files || 0}`);
+        alert(`Service Status:\n• Primary Service: ${res.nas_online ? 'HEALTHY' : 'UNAVAILABLE'}\n• Orders Synced: ${res.synced_orders || 0}\n• Files Synced: ${res.synced_files || 0}`);
       } catch (e) {
-        alert('Connection check failed: ' + e.message);
+        alert('Status check failed: ' + e.message);
       }
       await fetchData();
     },

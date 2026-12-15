@@ -86,7 +86,7 @@ const SetupScreen: React.FC = () => {
                     <h2 style={{ fontSize: '1.5rem', marginTop: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
                         <ShieldCheck size={24} color="#f59e0b" /> Required Setup
                     </h2>
-                    <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Welcome to LE-SOFT! Please initialize your server connection.</p>
+                    <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Welcome to LE-SOFT! Enter your license key to activate this workstation.</p>
                 </div>
 
                 {error && (

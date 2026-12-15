@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Plus, Search, Trash2, Shield, Edit2, Check, X, Power } from 'lucide-react';
 import { motion } from 'framer-motion';
 import DashboardLayout from '../../components/DashboardLayout';
+import { sanitizeUiError } from '../../utils/userError';
 import '../Accounting/Masters/Masters.css';
 import './Users.css';
 
@@ -111,13 +112,12 @@ const UserGroupList: React.FC = () => {
             setEditDescription('');
             setPermSearch('');
             const issues = [
-                result?.websiteSync?.success === false ? `portal: ${result.websiteSync.message || 'retry after the network is available'}` : '',
-                result?.cloudSync?.success === false ? `Supabase: ${result.cloudSync.message || 'mirror update failed'}` : '',
+                result?.websiteSync?.success === false ? 'portal sync needs attention' : '',
             ].filter(Boolean);
-            setSyncNotice(issues.length ? `Group saved in the active database, but synchronization needs attention (${issues.join('; ')}).` : (result?.websiteSync?.message || 'Group settings saved and portal members synchronized.'));
+            setSyncNotice(issues.length ? 'Group saved, but portal synchronization needs attention.' : (result?.websiteSync?.message || 'Group settings saved and portal members synchronized.'));
             fetchGroups();
         } catch (error: any) {
-            setSyncNotice(`Group was not saved: ${error?.message || 'database update failed.'}`);
+            setSyncNotice(`Group was not saved: ${sanitizeUiError(error, 'please try again shortly.')}`);
         }
     };
 

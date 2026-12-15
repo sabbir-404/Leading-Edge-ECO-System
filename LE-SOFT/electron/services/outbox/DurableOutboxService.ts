@@ -22,7 +22,9 @@ import crypto from 'crypto';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseQuotaManager } from '../quota/SupabaseQuotaManager';
 import { encryptObject, encryptRowsAsync, decryptField } from '../../field-encryption';
+import { SessionManager } from '../../session-manager';
 import { isMissingSchemaError } from '../../utils/postgrestError';
+import { isSuperadminSession } from '../../utils/visibilityPolicy';
 
 export type OutboxStatus =
     | 'pending'
@@ -1378,6 +1380,7 @@ export class DurableOutboxService {
         if (this.outboxBroadcastTimer) return;
         this.outboxBroadcastTimer = setTimeout(() => {
             this.outboxBroadcastTimer = null;
+            if (!isSuperadminSession(SessionManager.getSession())) return;
             const stats = this.getOutboxStats();
             try {
                 BrowserWindow.getAllWindows().forEach(win => {

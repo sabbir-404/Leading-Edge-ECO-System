@@ -297,23 +297,15 @@ const UserGroupCreate: React.FC = () => {
             // @ts-ignore
             if (existingGroupId !== null) {
                 const result = await window.electron.updateUserGroup({ id: existingGroupId, name, description, permissions: { ...permissions, [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled } });
-                if (result?.websiteSync?.success === false || result?.cloudSync?.success === false) {
-                    const issues = [
-                        result?.websiteSync?.success === false ? `portal: ${result.websiteSync.message || 'retry after the network is available'}` : '',
-                        result?.cloudSync?.success === false ? `Supabase: ${result.cloudSync.message || 'mirror update failed'}` : '',
-                    ].filter(Boolean).join('; ');
-                    setError(`Group saved in the active database, but synchronization needs attention (${issues}).`);
+                if (result?.websiteSync?.success === false) {
+                    setError('Group saved, but portal member synchronization needs attention.');
                     return;
                 }
             } else {
                 const result = await window.electron.createUserGroup({ name, description, permissions: { ...permissions, [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled } });
-                const issues = [
-                    result?.cloudSync?.success === false ? `Supabase: ${result.cloudSync.message || 'mirror update failed'}` : '',
-                    result?.websiteSync?.success === false ? `portal: ${result.websiteSync.message || 'member sync failed'}` : '',
-                ].filter(Boolean).join('; ');
-                if (issues) {
+                if (result?.websiteSync?.success === false) {
                     if (result?.id) setExistingGroupId(Number(result.id));
-                    setError(`Group saved in the active database, but synchronization needs attention (${issues}).`);
+                    setError('Group saved, but portal member synchronization needs attention.');
                     return;
                 }
             }

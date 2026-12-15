@@ -17,6 +17,8 @@
 import { app, BrowserWindow, Notification } from 'electron';
 import fs from 'fs';
 import path from 'path';
+import { SessionManager } from '../session-manager';
+import { isSuperadminSession } from '../utils/visibilityPolicy';
 
 export interface NotificationSettings {
     enabled: boolean;
@@ -102,6 +104,9 @@ export class WindowsNotificationService {
         const category = options.category || 'system_status';
 
         // Check category-specific user toggles
+        if ((category === 'system_status' || category === 'connection_recovery') && !isSuperadminSession(SessionManager.getSession())) {
+            return false;
+        }
         if (category === 'new_order' && !this.settings.orderNotifications) return false;
         if (category === 'app_update' && !this.settings.updateNotifications) return false;
         if (category === 'system_status' && !this.settings.systemNotifications) return false;

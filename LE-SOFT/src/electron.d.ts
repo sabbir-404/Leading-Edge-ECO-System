@@ -353,9 +353,24 @@ export interface ElectronAPI {
     restoreDbBackup: (name: string) => Promise<any>;
     getDbMonitoring: () => Promise<any>;
 
-    // Database Health
+    // Database Health (Superadmin only)
     pingSupabase: () => Promise<any>;
     checkWebsiteStatus: () => Promise<{ checkedAt: string; sites: Array<{ id: string; label: string; url: string; status: 'online' | 'degraded' | 'offline'; statusCode: number | null; responseTimeMs: number }> }>;
+    getSuperadminDatabaseStatus?: (opts?: { forceRefresh?: boolean }) => Promise<{
+        checkedAt: string;
+        overallState: 'healthy' | 'degraded' | 'unavailable';
+        services: {
+            database: { id: string; name: string; status: 'healthy' | 'degraded' | 'unavailable'; statusLabel: string; responseStatus: number | null; latencyMs: number; lastCheckedAt: string | null; lastSuccessfulCheckAt: string | null; diagnostic: string | null };
+            storage: { id: string; name: string; status: 'healthy' | 'degraded' | 'unavailable'; statusLabel: string; responseStatus: number | null; latencyMs: number; lastCheckedAt: string | null; lastSuccessfulCheckAt: string | null; diagnostic: string | null };
+            portal: { id: string; name: string; status: 'healthy' | 'degraded' | 'unavailable'; statusLabel: string; responseStatus: number | null; latencyMs: number; lastCheckedAt: string | null; lastSuccessfulCheckAt: string | null; diagnostic: string | null };
+            website: { id: string; name: string; status: 'healthy' | 'degraded' | 'unavailable'; statusLabel: string; responseStatus: number | null; latencyMs: number; lastCheckedAt: string | null; lastSuccessfulCheckAt: string | null; diagnostic: string | null };
+        };
+        summary: {
+            outboxPending: number;
+            deadLetterCount: number;
+            pendingUploads: number;
+        };
+    }>;
 
     // Printing & Printers
     getPrinters: () => Promise<any[]>;

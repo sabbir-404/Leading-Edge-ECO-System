@@ -21,7 +21,9 @@ import path from 'path';
 import crypto from 'crypto';
 import { loadConfig, getCfAccessHeaders } from '../../supabase';
 import { isAllowedNonProductionEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
+import { SessionManager } from '../../session-manager';
 import { isApprovedCloudflareHostUrl } from '../../utils/cloudflareTunnel';
+import { isSuperadminSession } from '../../utils/visibilityPolicy';
 
 export type SafeConnectionStatus = 'Connected' | 'Reconnecting' | 'Degraded' | 'Offline';
 
@@ -355,9 +357,10 @@ export class NASConnectionManager {
     }
 
     /**
-     * Pushes safe connection status to all renderer windows without leaking internals.
+     * Pushes safe connection status only to superadmin renderer sessions.
      */
     private broadcastStatusToWindows(): void {
+        if (!isSuperadminSession(SessionManager.getSession())) return;
         const payload: SafeConnectionInfo = this.getSafeStatus();
         if (typeof BrowserWindow?.getAllWindows === 'function') {
             BrowserWindow.getAllWindows().forEach(win => {

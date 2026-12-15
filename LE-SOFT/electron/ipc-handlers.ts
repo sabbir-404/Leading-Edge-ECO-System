@@ -53,6 +53,11 @@ import { enrichMakeOrders, fetchUserFullNamesById } from './services/make/orderR
 import { buildLedgerNotesWithMetadata, parseLedgerMetadataFromNotes } from './utils/ledgerMetadata';
 import { generateNextProductCode, safeOptionalListQuery } from './utils/productSchema';
 import { buildSchemaSafeBillFields } from './utils/billingSchema';
+import {
+    FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
+    FRIENDLY_SERVICE_UNAVAILABLE_MESSAGE,
+    wrapIpcListenerForVisibility,
+} from './utils/visibilityPolicy';
 
 const BCRYPT_ROUNDS = 12;
 const HOSTINGER_UPLOAD_URL = process.env.HOSTINGER_UPLOAD_URL || 'https://leadingedge.com.bd/api/upload_image.php';
@@ -430,7 +435,10 @@ export function registerHandlers() {
         const _origHandle = (ipcMain as any).handle.bind(ipcMain);
         (ipcMain as any).handle = (channel: string, listener: any) => {
             try { ipcMain.removeHandler(channel); } catch (e) { /* ignore */ }
-            return _origHandle(channel, listener);
+            return _origHandle(
+                channel,
+                wrapIpcListenerForVisibility(channel, listener, () => SessionManager.getSession()),
+            );
         };
     } catch (e) {
         // If we can't patch, fall back to normal behavior — registration
@@ -478,11 +486,23 @@ export function registerHandlers() {
         return r === 'superadmin' || r === 'admin';
     }
 
+    /**
+     * Enforces superadmin-only access for technical infrastructure & database health handlers.
+     */
+    function requireSuperadmin(): UserSession {
+        const session = requireSession();
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Unauthorized: Superadmin access required.');
+        }
+        return session;
+    }
+
     // ═══ DATABASE HEALTH ═════════════════════════════════════════════════════
     ipcMain.handle('ping-supabase', async () => {
+        requireSuperadmin();
         try {
             if (!nasClient) {
-                return { connected: false, error: 'TrueNAS PostgREST client is not configured.' };
+                return { connected: false, error: 'Database client is not configured.' };
             }
             const { error } = await nasClient.from('companies').select('id').limit(1);
             if (error) return { connected: false, error: error.message };
@@ -492,7 +512,13 @@ export function registerHandlers() {
         }
     });
 
+    ipcMain.handle('get-superadmin-database-status', async (_e, opts?: { forceRefresh?: boolean }) => {
+        requireSuperadmin();
+        return await ConsolidatedHealthEngine.getInstance().getSuperadminDatabaseStatus(opts?.forceRefresh !== false);
+    });
+
     ipcMain.handle('check-website-status', async () => {
+        requireSuperadmin();
         const targets = [
             { id: 'staff-portal', label: 'Staff Portal', url: 'https://portal.leadingedge.com.bd/' },
             { id: 'main-website', label: 'Main Website', url: 'https://leadingedge.com.bd/' },
@@ -3628,7 +3654,7 @@ export function registerHandlers() {
                     return {
                         success: false,
                         errorCode: 'WORKSTATION_REVOKED',
-                        error: refreshRes.error || 'This workstation enrollment has been revoked by an administrator.',
+                        error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
                     };
                 }
 
@@ -3653,10 +3679,10 @@ export function registerHandlers() {
                     return { success: false, errorCode: enrollRes.errorCode, error: enrollRes.error || 'Invalid username or password.' };
                 }
                 if (enrollRes.errorCode === 'WORKSTATION_REVOKED' || enrollRes.errorCode === 'INVALID_LICENSE') {
-                    return { success: false, errorCode: enrollRes.errorCode, error: enrollRes.error };
+                    return { success: false, errorCode: enrollRes.errorCode, error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE };
                 }
                 if (enrollRes.errorCode === 'SERVER_ENROLLMENT_NOT_DEPLOYED') {
-                    return { success: false, errorCode: 'SERVER_ENROLLMENT_NOT_DEPLOYED', error: enrollRes.error };
+                    return { success: false, errorCode: 'SERVER_ENROLLMENT_NOT_DEPLOYED', error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE };
                 }
                 return null; // Unreachable -> allow encrypted offline vault fallback
             } catch {
@@ -3732,10 +3758,11 @@ export function registerHandlers() {
 
                 // Explicit Cloudflare Access denial — do not mask as network unreachable
                 if (rpcErrCode === 'CF_ACCESS_DENIED' || /Cloudflare Access denied|Cloudflare Access or proxy blocked/i.test(rpcErrMsg)) {
+                    console.warn('[AUTH] Gateway access denial during authentication');
                     return {
                         success: false,
                         errorCode: 'CF_ACCESS_DENIED',
-                        error: 'Cloudflare Access rejected this workstation’s network gateway credentials for db.lenas.me.'
+                        error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
                     };
                 }
 
@@ -3762,7 +3789,7 @@ export function registerHandlers() {
                     return {
                         success: false,
                         errorCode: 'NAS_JWT_INVALID',
-                        error: 'This workstation’s TrueNAS database credential is missing or expired and automatic enrollment could not complete.'
+                        error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
                     };
                 }
                 // Transient/offline network error falls through to encrypted offline vault
@@ -3770,10 +3797,11 @@ export function registerHandlers() {
             } catch (reqErr: any) {
                 const caughtMsg = String(reqErr?.message || reqErr || '');
                 if (/Cloudflare Access denied|Cloudflare Access or proxy blocked/i.test(caughtMsg)) {
+                    console.warn('[AUTH] Gateway access exception during authentication');
                     return {
                         success: false,
                         errorCode: 'CF_ACCESS_DENIED',
-                        error: 'Cloudflare Access rejected this workstation’s network gateway credentials for db.lenas.me.'
+                        error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
                     };
                 }
                 console.warn('[AUTH] TrueNAS authentication request error, checking encrypted offline vault:', caughtMsg);
@@ -3791,11 +3819,11 @@ export function registerHandlers() {
         }
 
         if (!activeNasClient) {
-            return { success: false, errorCode: 'NAS_NOT_CONFIGURED', error: 'TrueNAS PostgreSQL client is not configured and no matching offline session exists.' };
+            return { success: false, errorCode: 'NAS_NOT_CONFIGURED', error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE };
         }
 
         recordFailedLogin(username);
-        return { success: false, errorCode: 'NAS_UNREACHABLE', error: 'Could not reach TrueNAS authentication server or verify offline credentials.' };
+        return { success: false, errorCode: 'NAS_UNREACHABLE', error: FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE };
     });
 
     ipcMain.handle('validate-operator-session', async () => {
@@ -4047,6 +4075,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-db-connection-state', async () => {
+        requireSuperadmin();
         const { failoverEngine } = await import('./supabase');
         const status = failoverEngine.getStatus();
         return {
@@ -4063,15 +4092,15 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-db-status', async () => {
+        requireSuperadmin();
         const { failoverEngine } = await import('./supabase');
         return failoverEngine.getStatus();
     });
 
     ipcMain.handle('trigger-db-reconcile', async () => {
         const session = requireSession();
-        const role = (session.role || '').toLowerCase();
-        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
-            throw new Error('Forbidden: Manual database reconciliation requires Administrator or Manager privileges.');
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Forbidden: Database reconciliation requires Superadmin privileges.');
         }
         const { failoverEngine } = await import('./supabase');
         return await failoverEngine.reconcileFallbackWrites();
@@ -4079,8 +4108,8 @@ export function registerHandlers() {
 
     ipcMain.handle('trigger-retention-cleanup', async () => {
         const session = requireSession();
-        if (!isSessionAdminOrSuper(session)) {
-            throw new Error('Forbidden: Retention cleanup requires Administrator privileges.');
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Forbidden: Retention cleanup requires Superadmin privileges.');
         }
         const { failoverEngine } = await import('./supabase');
         return await failoverEngine.maintainSupabaseRetention();
@@ -4088,8 +4117,8 @@ export function registerHandlers() {
 
     ipcMain.handle('trigger-db-bootstrap', async () => {
         const session = requireSession();
-        if (!isSessionAdminOrSuper(session)) {
-            throw new Error('Forbidden: Database bootstrap requires Administrator privileges.');
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Forbidden: Database bootstrap requires Superadmin privileges.');
         }
         const { failoverEngine } = await import('./supabase');
         return await failoverEngine.bootstrapFallbackDataset();
@@ -4174,8 +4203,18 @@ export function registerHandlers() {
 
     ipcMain.handle('get-prelogin-connection-status', async () => {
         try {
+            const session = SessionManager.getSession();
+            if (!isSessionSuperadmin(session)) {
+                const full = await buildPreloginConnectionStatus(false);
+                return {
+                    serviceReady: Boolean(full.autoProvisioningReady && full.hasValidNasJwt && !full.nasAuthorizationError),
+                };
+            }
             return await buildPreloginConnectionStatus();
         } catch (e: any) {
+            if (!isSessionSuperadmin(SessionManager.getSession())) {
+                return { serviceReady: false };
+            }
             return {
                 environment: getRuntimeEnvironment(),
                 activeNasUrl: null,
@@ -4278,14 +4317,19 @@ export function registerHandlers() {
                 await sbMod.ensureNasReadyForAuth(3000);
             }
             const refreshed = await buildPreloginConnectionStatus(false);
-            return { success: true, status: refreshed };
+            return {
+                success: true,
+                status: isSessionSuperadmin(session)
+                    ? refreshed
+                    : { serviceReady: Boolean(refreshed.autoProvisioningReady && refreshed.hasValidNasJwt && !refreshed.nasAuthorizationError) },
+            };
         } catch (e: any) {
             return { success: false, error: e?.message || 'Failed to save workstation connection settings.' };
         }
     });
 
     ipcMain.handle('get-supabase-config', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             const cfg = loadConfig();
             // NEVER return privileged secrets to the renderer; desktop never holds service_role
@@ -4418,7 +4462,7 @@ export function registerHandlers() {
         const cloudSync: { success: boolean; message?: string; pendingCutover?: boolean } = {
             success: false,
             pendingCutover: true,
-            message: 'Cloud group mirror requires server-side sync daemon; TrueNAS primary updated.',
+            message: 'Primary records updated.',
         };
 
         const websiteSync = groupPermissions[portalSyncPermissionKey]
@@ -4441,7 +4485,7 @@ export function registerHandlers() {
         const nas = getScopedAdminNasClient();
         const opToken = SessionManager.getOperatorSessionToken();
         if (!nas) {
-            throw new Error('NAS primary PostgREST connection is required to update user groups.');
+            throw new Error(FRIENDLY_SERVICE_UNAVAILABLE_MESSAGE);
         }
         if (!opToken) {
             throw new Error('Unauthorized: Server-verified operator session token required.');
@@ -4477,7 +4521,7 @@ export function registerHandlers() {
         const cloudSync: { success: boolean; message?: string; pendingCutover?: boolean } = {
             success: false,
             pendingCutover: true,
-            message: 'Cloud group mirror requires server-side sync daemon; TrueNAS primary updated.',
+            message: 'Primary records updated.',
         };
 
         const websiteSync = await publishUserToWebsite({
@@ -5370,7 +5414,7 @@ export function registerHandlers() {
     // ═══ DB MONITORING ════════════════════════════════════════════════════
 
     ipcMain.handle('get-db-monitoring', async () => {
-        requireSession();
+        requireSuperadmin();
         const [products, bills, users, vouchers, makeOrders] = await Promise.all([
             supabase.from('products').select('id', { count: 'exact', head: true }),
             supabase.from('bills').select('id', { count: 'exact', head: true }),
@@ -5416,10 +5460,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('list-db-backups', async () => {
-        const session = requireSession();
-        if (!isSessionAdminOrSuper(session)) {
-            throw new Error('Unauthorized: Admin or Super Admin access required');
-        }
+        requireSuperadmin();
         try {
             return fs.readdirSync(getBackupDir()).filter((f: string) => f.startsWith('le-soft-backup-') && f.endsWith('.json')).map((f: string) => { const st = fs.statSync(path.join(getBackupDir(), f)); return { name: f, size: st.size, date: st.mtime.toISOString() }; }).sort((a: any, b: any) => b.date.localeCompare(a.date));
         } catch { return []; }
@@ -5571,7 +5612,10 @@ export function registerHandlers() {
     ipcMain.handle('restart-app', () => { app.relaunch(); app.exit(); });
 
     // ═══ NETWORK CONFIG (no-op stubs for Supabase-first mode) ═════════════
-    ipcMain.handle('get-network-config', async () => ({}));
+    ipcMain.handle('get-network-config', async () => {
+        requireSuperadmin();
+        return {};
+    });
     ipcMain.handle('save-network-config', async () => {
         const session = requireSession();
         if (!isSessionSuperadmin(session)) {
@@ -5579,7 +5623,10 @@ export function registerHandlers() {
         }
         return { success: true };
     });
-    ipcMain.handle('test-server-connection', async () => ({ success: false, error: 'Network config not applicable in Supabase mode' }));
+    ipcMain.handle('test-server-connection', async () => {
+        requireSuperadmin();
+        return { success: false, error: 'Network configuration check is managed automatically.' };
+    });
     ipcMain.handle('get-local-ip', async () => {
         const ifaces = os.networkInterfaces();
         for (const name of Object.keys(ifaces)) { for (const iface of ifaces[name] || []) { if (iface.family === 'IPv4' && !iface.internal) return iface.address; } }
@@ -7542,6 +7589,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-telemetry-status', async () => {
+        requireSuperadmin();
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
             return { success: true, data: TelemetryEngine.getInstance().getStatus() };
@@ -7551,6 +7599,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('set-telemetry-enabled', async (_e, enabled: boolean) => {
+        requireSuperadmin();
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
             TelemetryEngine.getInstance().setEnabled(enabled);
@@ -7561,6 +7610,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('send-diagnostic-test', async () => {
+        requireSuperadmin();
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
             const res = await TelemetryEngine.getInstance().sendDiagnosticTest();
@@ -7571,6 +7621,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('export-diagnostic-log', async () => {
+        requireSuperadmin();
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
             return await TelemetryEngine.getInstance().exportDiagnosticLog();
@@ -7580,12 +7631,9 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-admin-error-reports', async (_e, params: any) => {
-        const session = SessionManager.getSession();
-        if (!session) {
-            return { success: false, error: 'Unauthorized: Authentication required.' };
-        }
-        if (!isSessionAdminOrSuper(session)) {
-            return { success: false, error: 'Unauthorized: Admin or Superadmin role required.' };
+        const session = requireSession();
+        if (!isSessionSuperadmin(session)) {
+            return { success: false, error: 'Unauthorized: Superadmin role required.' };
         }
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
@@ -7596,12 +7644,9 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('prune-remote-reports', async (_e, params: any) => {
-        const session = SessionManager.getSession();
-        if (!session) {
-            return { success: false, error: 'Unauthorized: Authentication required.' };
-        }
-        if (!isSessionAdminOrSuper(session)) {
-            return { success: false, error: 'Unauthorized: Admin or Superadmin role required.' };
+        const session = requireSession();
+        if (!isSessionSuperadmin(session)) {
+            return { success: false, error: 'Unauthorized: Superadmin role required.' };
         }
         try {
             const { TelemetryEngine } = require('./services/telemetry/TelemetryEngine');
@@ -7613,11 +7658,18 @@ export function registerHandlers() {
 
     // ─── MEDIA & IMAGE DIAGNOSTICS ───
     ipcMain.handle('diagnose-image', async (_e, rawSrc: string) => {
-        requireSession();
+        const session = requireSession();
         try {
-            const { MediaProtocolService } = require('./services/media/MediaProtocolService');
-            return await MediaProtocolService.getInstance().diagnoseImage(rawSrc);
+            const { MediaProtocolService } = await import('./services/media/MediaProtocolService');
+            const diag = await MediaProtocolService.getInstance().diagnoseImage(rawSrc);
+            if (!isSessionSuperadmin(session)) {
+                return { exists: Boolean(diag?.exists), restricted: true };
+            }
+            return diag;
         } catch (e: any) {
+            if (!isSessionSuperadmin(session)) {
+                return { exists: false, restricted: true };
+            }
             return {
                 sourceType: 'unknown',
                 normalizedSource: '',
@@ -7663,6 +7715,7 @@ export function registerHandlers() {
 
     // ─── NAS SMART CONNECTION MANAGER ───
     ipcMain.handle('get-nas-connection-status', async () => {
+        requireSuperadmin();
         try {
             return NASConnectionManager.getInstance().getSafeStatus();
         } catch {
@@ -7709,7 +7762,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-stability-diagnostics', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             return WatchdogService.getInstance().getSanitizedDiagnostics();
         } catch {
@@ -7719,7 +7772,7 @@ export function registerHandlers() {
 
     // ─── SMART FAILOVER, DURABLE OUTBOX & 1GB QUOTA ───
     ipcMain.handle('get-outbox-status', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             return DurableOutboxService.getInstance().getStats();
         } catch {
@@ -7735,7 +7788,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-dead-letter-operations', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             return DurableOutboxService.getInstance().getDeadLetters();
         } catch {
@@ -7745,9 +7798,8 @@ export function registerHandlers() {
 
     ipcMain.handle('replay-dead-letter-operation', async (_e, id: string) => {
         const session = requireSession();
-        const role = (session.role || '').toLowerCase();
-        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
-            throw new Error('Forbidden: Administrator or Manager privileges required.');
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Forbidden: Superadmin privileges required.');
         }
         try {
             return { success: DurableOutboxService.getInstance().replayDeadLetter(id) };
@@ -7758,9 +7810,8 @@ export function registerHandlers() {
 
     ipcMain.handle('replay-all-dead-letters', async () => {
         const session = requireSession();
-        const role = (session.role || '').toLowerCase();
-        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
-            throw new Error('Forbidden: Administrator or Manager privileges required.');
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Forbidden: Superadmin privileges required.');
         }
         try {
             return { count: DurableOutboxService.getInstance().replayAllDeadLetters() };
@@ -7770,7 +7821,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-supabase-quota-status', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             return SupabaseQuotaManager.getInstance().getQuotaStatus();
         } catch {
@@ -7780,9 +7831,8 @@ export function registerHandlers() {
 
     ipcMain.handle('audit-supabase-quota', async () => {
         const session = requireSession();
-        const role = (session.role || '').toLowerCase();
-        if (!isSessionAdminOrSuper(session) && role !== 'manager') {
-            throw new Error('Forbidden: Administrator or Manager privileges required.');
+        if (!isSessionSuperadmin(session)) {
+            throw new Error('Forbidden: Superadmin privileges required.');
         }
         try {
             return await SupabaseQuotaManager.getInstance().auditUsage();
@@ -7792,7 +7842,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-consolidated-health', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             const engine = ConsolidatedHealthEngine.getInstance();
             return {
@@ -7805,7 +7855,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-pending-uploads', async () => {
-        requireSession();
+        requireSuperadmin();
         try {
             return DurableUploadService.getInstance().getStagedUploads();
         } catch {

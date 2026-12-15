@@ -341,29 +341,30 @@ describe('Desktop Auth IPC End-to-End Handler Boundaries', () => {
         );
     });
 
-    it('permits initial pre-login workstation setup ONLY while unconfigured and blocks unauthenticated overwrite once configured', async () => {
+    it('permits initial pre-login workstation setup ONLY while unconfigured without exposing technical prelogin fields', async () => {
         const statusHandler = ipcHandlers.get('get-prelogin-connection-status')!;
         const bootstrapHandler = ipcHandlers.get('save-initial-workstation-config')!;
 
-        // 1. Fresh workstation (missing NAS JWT) -> canBootstrapConnection = true
+        // 1. Fresh workstation pre-login status hides technical internals (JWT status, URLs, flags)
         const initialStatus = await statusHandler({});
-        expect(initialStatus.canBootstrapConnection).toBe(true);
-        expect(initialStatus.nasJwtStatus).toBe('missing');
+        expect(initialStatus).toEqual({ serviceReady: false });
+        expect(initialStatus.nasJwtStatus).toBeUndefined();
+        expect(initialStatus.nasTunnelUrl).toBeUndefined();
+        expect(initialStatus.activeNasUrl).toBeUndefined();
 
-        // Rejects attacker tunnel URL
+        // Rejects attacker tunnel URL without leaking technical details in error message
         const badUrl = await bootstrapHandler({}, { nasTunnelUrl: 'https://evil.example' });
         expect(badUrl.success).toBe(false);
-        expect(badUrl.error).toMatch(/approved TrueNAS Cloudflare Tunnel/i);
+        expect(badUrl.error).not.toMatch(/TrueNAS|Cloudflare|db\.lenas\.me/i);
 
         // Rejects serviceRoleKey
         const badServiceKey = await bootstrapHandler({}, { serviceRoleKey: 'secret' });
         expect(badServiceKey.success).toBe(false);
-        expect(badServiceKey.error).toMatch(/prohibited/i);
 
-        // Rejects invalid JWT role
+        // Rejects invalid JWT role without leaking JWT internals
         const badJwt = await bootstrapHandler({}, { nasJwtToken: 'a.b.c' });
         expect(badJwt.success).toBe(false);
-        expect(badJwt.error).toMatch(/Invalid NAS JWT/i);
+        expect(badJwt.error).not.toMatch(/JWT|TrueNAS|PostgREST/i);
 
         // Accepts valid approved tunnel + CF Access + valid nas_authenticated JWT
         const goodSave = await bootstrapHandler({}, {
@@ -373,6 +374,7 @@ describe('Desktop Auth IPC End-to-End Handler Boundaries', () => {
             nasJwtToken: VALID_TEST_JWT,
         });
         expect(goodSave.success).toBe(true);
+        expect(goodSave.status).toEqual(expect.objectContaining({ serviceReady: expect.any(Boolean) }));
         expect(saveSupabaseConfigMock).toHaveBeenCalledWith(expect.objectContaining({
             nasTunnelUrl: 'https://db.lenas.me',
             cfAccessClientId: 'test-client-id.access',
@@ -397,10 +399,11 @@ describe('Desktop Auth IPC End-to-End Handler Boundaries', () => {
         };
 
         const configuredStatus = await statusHandler({});
-        expect(configuredStatus.canBootstrapConnection).toBe(false);
+        expect(configuredStatus).toEqual({ serviceReady: true });
+        expect(configuredStatus.canBootstrapConnection).toBeUndefined();
 
         const blockedOverwrite = await bootstrapHandler({}, { nasTunnelUrl: 'https://db.lenas.me' });
         expect(blockedOverwrite.success).toBe(false);
-        expect(blockedOverwrite.error).toMatch(/Unauthorized: Workstation TrueNAS credentials are already configured/i);
+        expect(blockedOverwrite.error).not.toMatch(/TrueNAS|Cloudflare|JWT/i);
     });
 });

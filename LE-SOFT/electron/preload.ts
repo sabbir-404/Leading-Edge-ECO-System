@@ -297,9 +297,10 @@ contextBridge.exposeInMainWorld('electron', {
         return () => { ipcRenderer.removeAllListeners('redirect-to'); };
     },
 
-    // Database Health
+    // Database Health (Superadmin only in main process)
     pingSupabase: () => ipcRenderer.invoke('ping-supabase'),
     checkWebsiteStatus: () => ipcRenderer.invoke('check-website-status'),
+    getSuperadminDatabaseStatus: (opts?: { forceRefresh?: boolean }) => ipcRenderer.invoke('get-superadmin-database-status', opts),
 
     // ─── EMAIL ───
     emailGetInbox: (userId: number) => ipcRenderer.invoke('email-get-inbox', userId),

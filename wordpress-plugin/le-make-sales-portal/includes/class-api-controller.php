@@ -134,18 +134,18 @@ class LEMakeApiController {
             'permission_callback' => array($this, 'check_user_permission'),
         ));
 
-        // System & NAS Offline Failover Status
+        // System & Database Health Status (Superadmin only)
         register_rest_route($this->namespace, '/system-status', array(
             'methods'             => 'GET',
             'callback'            => array($this, 'get_system_status'),
-            'permission_callback' => array($this, 'check_user_permission'),
+            'permission_callback' => array($this, 'check_superadmin_permission'),
         ));
 
-        // Sync Check & Drain Trigger
+        // Sync Check & Drain Trigger (Superadmin only)
         register_rest_route($this->namespace, '/sync-check', array(
             'methods'             => 'POST',
             'callback'            => array($this, 'sync_check'),
-            'permission_callback' => array($this, 'check_user_permission'),
+            'permission_callback' => array($this, 'check_superadmin_permission'),
         ));
 
         // Attachment Upload (with offline buffering)
@@ -255,6 +255,17 @@ class LEMakeApiController {
         return is_user_logged_in() && (current_user_can('manage_options') || current_user_can('administrator'));
     }
 
+    /** Restrict database health, sync status, and infrastructure diagnostics to superadmins only. */
+    public function check_superadmin_permission() {
+        if (!is_user_logged_in()) {
+            return false;
+        }
+        if (class_exists('LE_Portal_Role_Manager')) {
+            return LE_Portal_Role_Manager::is_superadmin_user(wp_get_current_user());
+        }
+        return current_user_can('manage_options') || current_user_can('administrator');
+    }
+
     /**
      * Check permission for publishing or syncing users from software database
      */
@@ -323,11 +334,10 @@ class LEMakeApiController {
         $client_ip = sanitize_text_field((string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
         $nas_user = $nas_client->authenticate_user_by_login($username, $password, $client_ip, $client_ip);
 
-        // Fail closed when TrueNAS authentication boundary is unreachable or misconfigured
+        // Fail closed when authentication boundary is unreachable or misconfigured
         if (is_wp_error($nas_user)) {
             return new WP_REST_Response(array(
-                'error' => 'Authentication service is temporarily unavailable. Please retry when TrueNAS ERP connectivity is restored.',
-                'code'  => $nas_user->get_error_code()
+                'error' => 'Unable to sign in right now. Please try again later or contact your administrator.',
             ), 503);
         }
 
@@ -1194,6 +1204,9 @@ class LEMakeApiController {
     }
 
     public function get_system_status() {
+        if (!$this->check_superadmin_permission()) {
+            return new WP_REST_Response(array('error' => 'Forbidden: Superadmin access required.'), 403);
+        }
         $client = LEMakeNasDbClient::get_instance();
         $orders_queue = get_option('le_make_pending_orders_to_nas', array());
         $files_queue  = get_option('le_make_pending_file_transfers', array());
@@ -1207,7 +1220,6 @@ class LEMakeApiController {
             'nas_online'              => $client->is_nas_online(),
             'nas_authorization_error' => $client->get_nas_authorization_error(),
             'active_tier'             => $client->get_connection_tier(),
-            'active_url'              => $client->get_active_url(),
             'last_successful_sync_at' => get_option('le_make_last_successful_sync_at', null),
             'pending_orders'          => $orders_count,
             'pending_failed_orders'   => $failed_count,
@@ -1222,6 +1234,9 @@ class LEMakeApiController {
     }
 
     public function sync_check() {
+        if (!$this->check_superadmin_permission()) {
+            return new WP_REST_Response(array('error' => 'Forbidden: Superadmin access required.'), 403);
+        }
         $client = LEMakeNasDbClient::get_instance();
         $client->resolve_active_endpoint(true);
         $orders_synced = 0;
@@ -1741,7 +1756,7 @@ class LEMakeApiController {
             $service_key = $client->get_service_key();
 
             if (empty($service_key)) {
-                return new WP_REST_Response(array('error' => 'Private cloud media is unavailable: configure the Supabase service credential on the WordPress server.'), 503);
+                return new WP_REST_Response(array('error' => 'Media file is temporarily unavailable.'), 503);
             }
 
             $sb_res = wp_remote_get($target_sb_url, array(

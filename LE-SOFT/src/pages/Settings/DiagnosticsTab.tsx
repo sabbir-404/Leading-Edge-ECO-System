@@ -82,10 +82,11 @@ export const DiagnosticsTab: React.FC = () => {
     });
 
     const userRole = (localStorage.getItem('user_role') || '').toLowerCase();
-    const isAdminOrSuper = userRole === 'admin' || userRole === 'superadmin';
+    const isAdminOrSuper = userRole === 'superadmin';
 
     // ── Fetch Telemetry Health & Settings ──────────────────────────────────────
     const fetchStatus = useCallback(async () => {
+        if (!isAdminOrSuper) return;
         try {
             const res = await (window as any).electron?.getTelemetryStatus?.();
             if (res?.success && res.data) {
@@ -94,7 +95,7 @@ export const DiagnosticsTab: React.FC = () => {
         } catch (e: any) {
             console.warn('Failed to load telemetry status:', e.message);
         }
-    }, []);
+    }, [isAdminOrSuper]);
 
     // ── Fetch Admin Remote Reports ─────────────────────────────────────────────
     const fetchReports = useCallback(async () => {
@@ -265,6 +266,10 @@ export const DiagnosticsTab: React.FC = () => {
         gap: '4px',
         flex: 1
     };
+
+    if (!isAdminOrSuper) {
+        return null;
+    }
 
     return (
         <div>
@@ -438,7 +443,7 @@ export const DiagnosticsTab: React.FC = () => {
                                     Central Error & Incident Reports
                                 </h3>
                                 <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                                    Aggregated telemetry from all customer installations on Supabase Cloud.
+                                    Aggregated telemetry across monitored installations.
                                 </p>
                             </div>
                         </div>

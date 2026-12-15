@@ -153,12 +153,19 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { has
   }
   render() {
     if (this.state.hasError) {
+      const isSuper = (localStorage.getItem('user_role') || '').trim().toLowerCase() === 'superadmin';
       return (
         <div style={{ padding: '2rem', background: '#1e293b', color: '#f8fafc', minHeight: '100vh', fontFamily: 'Inter, sans-serif' }}>
           <h1 style={{ color: '#ef4444' }}>Something went wrong</h1>
-          <pre style={{ background: '#0f172a', padding: '1rem', borderRadius: '8px', overflow: 'auto' }}>
-            {this.state.error?.toString() || 'Unknown Error'}
-          </pre>
+          {isSuper ? (
+            <pre style={{ background: '#0f172a', padding: '1rem', borderRadius: '8px', overflow: 'auto' }}>
+              {this.state.error?.toString() || 'Unknown Error'}
+            </pre>
+          ) : (
+            <p style={{ color: '#cbd5e1', marginBottom: '1.25rem', lineHeight: 1.6 }}>
+              An unexpected issue occurred while loading this screen. Please reload the application or contact your administrator.
+            </p>
+          )}
           <button onClick={() => window.location.reload()} style={{ padding: '10px 20px', background: '#3b82f6', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer' }}>
             Reload Application
           </button>

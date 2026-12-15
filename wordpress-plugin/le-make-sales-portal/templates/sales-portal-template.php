@@ -15,6 +15,7 @@ if ($is_logged_in) {
     $user_roles = (array)$current_user->roles;
 
     $is_admin = current_user_can('administrator') || current_user_can('manage_options');
+    $is_superadmin = class_exists('LE_Portal_Role_Manager') ? LE_Portal_Role_Manager::is_superadmin_user($current_user) : $is_admin;
     $is_designer = in_array('make_designer', (array)$user_roles, true) || current_user_can('set_make_pricing');
     $is_factory_manager = in_array('make_factory_manager', (array)$user_roles, true) || in_array('factory_manager', (array)$user_roles, true) || current_user_can('update_production_status');
     $is_salesperson = in_array('make_salesperson', (array)$user_roles, true) || (!$is_admin && !$is_designer && !$is_factory_manager);
@@ -33,6 +34,7 @@ if ($is_logged_in) {
         'name'                => $current_user->display_name ?: $current_user->user_login,
         'email'               => $current_user->user_email,
         'roleName'            => $display_role,
+        'isSuperadmin'        => $is_superadmin,
         'isAdmin'             => $is_admin,
         'isDesigner'          => $is_designer,
         'isFactoryManager'    => $is_factory_manager,
@@ -79,7 +81,7 @@ window.LE_MAKE_CONFIG = <?php echo wp_json_encode($portal_config); ?>;
     <!-- Loading skeleton until Vanilla JS mounts -->
     <div class="le-make-loading-screen">
         <div class="le-make-spinner"></div>
-        <p>Connecting to LE-SOFT Production Database...</p>
+        <p>Loading workspace...</p>
     </div>
 </div>
 
