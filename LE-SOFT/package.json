@@ -51,7 +51,7 @@
     "jspdf": "^4.1.0",
     "jspdf-autotable": "^5.0.7",
     "lucide-react": "^0.363.0",
-    "mysql2": "^3.17.1",
+    "mysql2": "^3.25.0",
     "pg": "^8.21.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
