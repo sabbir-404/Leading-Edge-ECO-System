@@ -85,7 +85,7 @@
     "playwright-core": "^1.60.0",
     "puppeteer": "^24.43.1",
     "typescript": "^5.2.2",
-    "vite": "^6.4.2",
+    "vite": "^6.4.6",
     "vitest": "^4.1.10"
   },
   "build": {
