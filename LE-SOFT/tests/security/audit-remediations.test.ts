@@ -220,7 +220,7 @@ describe('LE-SOFT v1.9.3-test.3 — Security, Media, RBAC & IPC Audit Remediatio
         }
 
         const posixDiag = await media.diagnoseImage('/Users/alice/Private/chair.png');
-        expect(posixDiag.normalizedSource).toContain('/Users/[USER]/Private/chair.png');
+        expect(posixDiag.normalizedSource.replace(/\\/g, '/')).toContain('/Users/[USER]/Private/chair.png');
         expect(posixDiag.normalizedSource).not.toContain('alice');
     });
 

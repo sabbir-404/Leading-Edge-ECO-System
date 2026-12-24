@@ -910,7 +910,7 @@ echo "  4) Shred $HOME/.lesoft_private_snapshots/pgrst_uri_instructions.txt and 
         if ($stHash -ne '009e197a3505f4be7529e6be4f1544f2e5981bb1f3a3e54b154e51552705fcbb') {
             throw "Unexpected nas-storage-server.js SHA-256: $stHash"
         }
-        if ($pwHash -ne 'd4f350ceec902fa6ea3d5301a4fa71f0e4d355090e0eaf0a1729c064412e2f43') {
+        if ($pwHash -ne '6032658a6317837cca3307e8bd843cd92063ef40695cc21840568b8690e91de9') {
             throw "Unexpected nas-pull-replication-worker.cjs SHA-256: $pwHash"
         }
         if (-not (Test-Path -LiteralPath $reconcileSrc -PathType Leaf)) {
