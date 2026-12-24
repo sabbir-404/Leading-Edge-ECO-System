@@ -89,8 +89,10 @@ describe('MAKE Half-Screen Responsive Layout & Input Robustness Audit', () => {
       expect(placeOrderTsx).toContain('className="make-responsive-grid-4"');
     });
 
-    it('ensures custom dimensions grid uses auto-fit repeat to prevent overflow', () => {
-      expect(placeOrderTsx).toMatch(/gridTemplateColumns:\s*'repeat\(auto-fit,\s*minmax\(110px,\s*1fr\)\)'/);
+    it('displays catalog product size as a fixed non-editable field without custom size dropdown overflow', () => {
+      expect(placeOrderTsx).toContain('Fixed by Catalog');
+      expect(placeOrderTsx).toContain('Product Size');
+      expect(placeOrderTsx).not.toContain('+ Custom Size');
     });
 
     it('uses responsive flex wrap for item quantity and remarks', () => {

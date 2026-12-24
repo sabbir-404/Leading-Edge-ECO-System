@@ -10,7 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { app, BrowserWindow, dialog } from 'electron';
 import { supabase } from '../../supabase';
-import type { UserSession } from '../../session-manager';
+import { SessionManager, type UserSession } from '../../session-manager';
 import { decryptObject, decryptRows, encryptObject } from '../../field-encryption';
 import {
     isSuperadminSession,
@@ -106,17 +106,40 @@ function formatSafeInlineHtml(raw: unknown, allowBasicTags = true): string {
     return out;
 }
 
+function isApprovedLocalRenderPath(rawPath: string): boolean {
+    try {
+        const resolved = path.resolve(rawPath);
+        const appPath = typeof app?.getAppPath === 'function' ? app.getAppPath() : process.cwd();
+        const userDataPath = typeof app?.getPath === 'function' ? app.getPath('userData') : '';
+        const allowedRoots = [
+            userDataPath ? path.join(userDataPath, 'upload_staging') : '',
+            userDataPath ? path.join(userDataPath, 'image-cache') : '',
+            appPath ? path.join(appPath, 'resource') : '',
+            appPath ? path.join(appPath, 'src', 'assets') : '',
+            appPath ? path.join(appPath, 'Logo') : '',
+        ].filter(Boolean);
+        return allowedRoots.some((root) => {
+            const rel = path.relative(path.resolve(root), resolved);
+            return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+        });
+    } catch {
+        return false;
+    }
+}
+
 function sanitizeRenderImageUrl(rawPath: unknown): string {
     const val = String(rawPath || '').trim();
     if (!val) return '';
     if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(val)) return val;
     if (/^https?:\/\//i.test(val)) return val;
-    if (fs.existsSync(val)) {
+    if (isApprovedLocalRenderPath(val) && fs.existsSync(val)) {
         try {
-            const ext = path.extname(val).toLowerCase().replace('.', '') || 'png';
+            const real = fs.realpathSync(val);
+            if (!isApprovedLocalRenderPath(real)) return '';
+            const ext = path.extname(real).toLowerCase().replace('.', '') || 'png';
             const mime = ext === 'jpg' ? 'jpeg' : ext;
             if (!['png', 'jpeg', 'gif', 'webp'].includes(mime)) return '';
-            const buf = fs.readFileSync(val);
+            const buf = fs.readFileSync(real);
             if (buf.byteLength > 3 * 1024 * 1024) return '';
             return `data:image/${mime};base64,${buf.toString('base64')}`;
         } catch {
@@ -250,8 +273,10 @@ export class QuotationService {
                 String(item.image_path ?? item.imagePath ?? '').trim() !== ''
             ))
             .map((item, idx) => {
-                const qty = Math.max(0, Number(item.quantity ?? 1) || 0);
-                const rate = Math.max(0, Number(item.rate ?? 0) || 0);
+                const rawQty = Number(item.quantity ?? 1);
+                const rawRate = Number(item.rate ?? 0);
+                const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
+                const rate = Number.isFinite(rawRate) && rawRate >= 0 ? rawRate : 0;
                 const itemName = String(item.item_name ?? item.itemName ?? item.name ?? '').trim();
                 const specText = String(item.specification ?? item.specs ?? '').trim();
                 const fullSpec = itemName && specText && !specText.toLowerCase().startsWith('item name:')
@@ -350,6 +375,9 @@ export class QuotationService {
         const canCharges = this.canEditCharges(session);
 
         const cleanItems = this.normalizeItemsInput(payload?.items);
+        if (cleanItems.length === 0) {
+            throw new Error('Quotation must include at least one item.');
+        }
         const validDays = Math.max(1, Math.trunc(Number(payload?.validDays ?? payload?.valid_days ?? 5) || 5));
         const quoteDate = String(payload?.quoteDate ?? payload?.quote_date ?? new Date().toISOString().split('T')[0]).slice(0, 10);
         const validUntil = String(payload?.validUntil ?? payload?.valid_until ?? computeValidUntilDate(quoteDate, validDays)).slice(0, 10);
@@ -372,9 +400,7 @@ export class QuotationService {
             advanceType,
             advanceValue,
         });
-        const authoritativeGrandTotal = cleanItems.length > 0
-            ? totals.grandTotal
-            : Math.max(0, Number(payload?.grandTotal ?? payload?.grand_total ?? 0) || 0);
+        const authoritativeGrandTotal = totals.grandTotal;
 
         const displaySettings = normalizeQuotationDisplaySettings(payload?.displaySettings ?? payload?.display_settings);
 
@@ -419,50 +445,17 @@ export class QuotationService {
             display_settings: displaySettings,
         };
 
-        let insertRes = await supabase.from('quotations').insert(extendedHeader).select('id,quote_number').single();
-        if (insertRes.error && isMissingParityColumnError(insertRes.error)) {
-            insertRes = await supabase.from('quotations').insert(baseHeader).select('id,quote_number').single();
+        const operatorToken = SessionManager.getOperatorSessionToken();
+        if (!operatorToken) throw new Error('Unauthorized: verified operator session required.');
+        const createRes = await supabase.rpc('erp_create_quotation_atomic', {
+            p_session_token: operatorToken,
+            p_header: extendedHeader,
+            p_items: cleanItems,
+        });
+        if (createRes.error) {
+            throw formatErrorForSession(createRes.error, session, 'Unable to save quotation.');
         }
-        if (insertRes.error) {
-            throw formatErrorForSession(insertRes.error, session, 'Unable to save quotation.');
-        }
-
-        const quot = insertRes.data;
-
-        if (cleanItems.length > 0) {
-            const extendedItems = cleanItems.map((it) => ({
-                quotation_id: quot.id,
-                ...it,
-            }));
-            let itemRes = await supabase.from('quotation_items').insert(extendedItems);
-            if (itemRes.error && isMissingParityColumnError(itemRes.error)) {
-                const legacyItems = cleanItems.map((it) => ({
-                    quotation_id: quot.id,
-                    sl_no: it.sl_no,
-                    image_path: it.image_path,
-                    specification: it.item_name ? `${it.item_name}\n${it.specification}`.trim() : it.specification,
-                    unit: it.unit,
-                    quantity: it.quantity,
-                    rate: it.rate,
-                }));
-                itemRes = await supabase.from('quotation_items').insert(legacyItems);
-            }
-            if (itemRes.error) {
-                await supabase.from('quotations').delete().eq('id', quot.id);
-                throw formatErrorForSession(itemRes.error, session, 'Unable to save quotation line items.');
-            }
-        }
-
-        if (writeAuditLog) {
-            await writeAuditLog({
-                module: 'CRM',
-                action: 'QUOTATION_CREATED',
-                entity_type: 'quotation',
-                entity_id: quot.id,
-                description: `Created quotation #${quot.id} (${quot.quote_number || ''})`,
-                performed_by: actor,
-            });
-        }
+        const quot = createRes.data || {};
 
         return {
             id: quot.id,
@@ -500,10 +493,12 @@ export class QuotationService {
             throw new Error('Forbidden: You can only edit your own quotations.');
         }
 
-        const actor = session.fullName || session.username || 'Staff';
         const userId = Number(session.userId || session.id || 0) || null;
         const canCharges = this.canEditCharges(session);
         const cleanItems = this.normalizeItemsInput(payload?.items);
+        if (cleanItems.length === 0) {
+            throw new Error('Quotation must include at least one item.');
+        }
 
         const validDays = Math.max(1, Math.trunc(Number(payload?.validDays ?? payload?.valid_days ?? existing.valid_days ?? 5) || 5));
         const quoteDate = String(payload?.quoteDate ?? payload?.quote_date ?? existing.quote_date ?? new Date().toISOString().split('T')[0]).slice(0, 10);
@@ -537,9 +532,7 @@ export class QuotationService {
             advanceType,
             advanceValue,
         });
-        const authoritativeGrandTotal = cleanItems.length > 0
-            ? totals.grandTotal
-            : Math.max(0, Number(payload?.grandTotal ?? payload?.grand_total ?? existing.grand_total ?? 0) || 0);
+        const authoritativeGrandTotal = totals.grandTotal;
 
         const displaySettings = normalizeQuotationDisplaySettings(payload?.displaySettings ?? payload?.display_settings);
 
@@ -579,68 +572,22 @@ export class QuotationService {
             display_settings: displaySettings,
         };
 
-        let updateRes = await supabase
-            .from('quotations')
-            .update(extendedUpdates)
-            .eq('id', id)
-            .select('id,quote_number')
-            .single();
-        if (updateRes.error && isMissingParityColumnError(updateRes.error)) {
-            updateRes = await supabase
-                .from('quotations')
-                .update(baseUpdates)
-                .eq('id', id)
-                .select('id,quote_number')
-                .single();
-        }
-        if (updateRes.error) {
-            throw formatErrorForSession(updateRes.error, session, 'Unable to update quotation.');
-        }
-
-        // Replace items atomically after header succeeds
-        const { error: delItemsErr } = await supabase.from('quotation_items').delete().eq('quotation_id', id);
-        if (delItemsErr) {
-            throw formatErrorForSession(delItemsErr, session, 'Unable to update quotation items.');
-        }
-
-        if (cleanItems.length > 0) {
-            const extendedItems = cleanItems.map((it) => ({
-                quotation_id: id,
-                ...it,
-            }));
-            let itemRes = await supabase.from('quotation_items').insert(extendedItems);
-            if (itemRes.error && isMissingParityColumnError(itemRes.error)) {
-                const legacyItems = cleanItems.map((it) => ({
-                    quotation_id: id,
-                    sl_no: it.sl_no,
-                    image_path: it.image_path,
-                    specification: it.item_name ? `${it.item_name}\n${it.specification}`.trim() : it.specification,
-                    unit: it.unit,
-                    quantity: it.quantity,
-                    rate: it.rate,
-                }));
-                itemRes = await supabase.from('quotation_items').insert(legacyItems);
-            }
-            if (itemRes.error) {
-                throw formatErrorForSession(itemRes.error, session, 'Unable to save updated quotation items.');
-            }
-        }
-
-        if (writeAuditLog) {
-            await writeAuditLog({
-                module: 'CRM',
-                action: 'QUOTATION_UPDATED',
-                entity_type: 'quotation',
-                entity_id: id,
-                description: `Updated quotation #${id} (${updateRes.data?.quote_number || existing.quote_number || ''})`,
-                performed_by: actor,
-            });
-        }
+        const operatorToken = SessionManager.getOperatorSessionToken();
+        if (!operatorToken) throw new Error('Unauthorized: verified operator session required.');
+        const updateRes = await supabase.rpc('erp_update_quotation_atomic', {
+            p_session_token: operatorToken,
+            p_id: id,
+            p_expected_updated_at: existing.updated_at ?? null,
+            p_header: extendedUpdates,
+            p_items: cleanItems,
+        });
+        if (updateRes.error) throw formatErrorForSession(updateRes.error, session, 'Unable to update quotation. It may have changed; reload and retry.');
+        const result = updateRes.data || {};
 
         return {
             success: true,
             id,
-            quoteNumber: updateRes.data?.quote_number || existing.quote_number || '',
+            quoteNumber: result.quote_number || existing.quote_number || '',
             grandTotal: authoritativeGrandTotal,
         };
     }
@@ -761,7 +708,7 @@ export class QuotationService {
 
         const { data: existing, error: fetchErr } = await supabase
             .from('quotations')
-            .select('id, quote_number, status, prepared_by, created_by_user_id')
+            .select('id, quote_number, status, prepared_by, created_by_user_id, updated_at')
             .eq('id', quotId)
             .maybeSingle();
 
@@ -771,26 +718,16 @@ export class QuotationService {
             throw new Error('Forbidden: You can only update status on your own quotations.');
         }
 
-        const { error: updErr } = await supabase
-            .from('quotations')
-            .update({ status: cleanStatus, updated_at: new Date().toISOString() })
-            .eq('id', quotId);
-
-        if (updErr) {
-            throw formatErrorForSession(updErr, session, 'Unable to save quotation status.');
-        }
-
-        if (writeAuditLog) {
-            await writeAuditLog({
-                module: 'CRM',
-                action: 'QUOTATION_STATUS_UPDATED',
-                entity_type: 'quotation',
-                entity_id: quotId,
-                description: `Updated quotation #${quotId} status to ${cleanStatus}`,
-                performed_by: session.fullName || session.username || 'Staff',
-                old_value: existing.status,
-                new_value: cleanStatus,
-            });
+        const operatorToken = SessionManager.getOperatorSessionToken();
+        if (!operatorToken) throw new Error('Unauthorized: verified operator session required.');
+        const statusRes = await supabase.rpc('erp_update_quotation_status_atomic', {
+            p_session_token: operatorToken,
+            p_id: quotId,
+            p_expected_updated_at: existing.updated_at ?? null,
+            p_status: cleanStatus,
+        });
+        if (statusRes.error) {
+            throw formatErrorForSession(statusRes.error, session, 'Unable to save quotation status.');
         }
 
         return { success: true, status: cleanStatus };

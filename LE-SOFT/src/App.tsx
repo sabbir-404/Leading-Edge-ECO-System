@@ -1,6 +1,7 @@
-import React, { lazy, Suspense, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { MotionConfig } from 'framer-motion';
+import { AbilityContext, defineAbilityFor } from './security/ability';
 import ProtectedRoute from './components/ProtectedRoute';
 const Login = lazy(() => import('./pages/Auth/Login'));
 const SetupScreen = lazy(() => import('./pages/Auth/SetupScreen'));
@@ -54,8 +55,9 @@ const PermissionLevels = lazy(() => import('./pages/Users/PermissionLevels'));
 // Notifications
 const Notifications = lazy(() => import('./pages/Notifications/Notifications'));
 
-// Settings
+// Settings & Tutorial Centre
 const Settings = lazy(() => import('./pages/Settings/Settings'));
+const TutorialCentre = lazy(() => import('./pages/Tutorial/TutorialCentre'));
 import MakeTutorial from './components/tutorial/MakeTutorial';
 
 // Website Admin
@@ -85,6 +87,7 @@ const TrackOrders = lazy(() => import('./pages/Make/TrackOrders'));
 const MakeDashboard = lazy(() => import('./pages/Make/MakeDashboard'));
 const MakeCustomerLedger = lazy(() => import('./pages/Make/MakeCustomerLedger'));
 const MakeProductCatalog = lazy(() => import('./pages/Make/MakeProductCatalog'));
+const MakeProductParts = lazy(() => import('./pages/Make/MakeProductParts'));
 const MakeCostingRequests = lazy(() => import('./pages/Make/MakeCostingRequests'));
 
 
@@ -191,8 +194,8 @@ function App() {
 
   useKeyboardShortcuts({
     'Escape': () => {
-      // If we're at /dashboard or /, don't go back further
-      if (location.pathname !== '/dashboard' && location.pathname !== '/') {
+      // Never navigate backward from auth or root dashboard
+      if (location.pathname !== '/dashboard' && location.pathname !== '/' && location.pathname !== '/login') {
         navigate(-1);
       }
     },
@@ -203,6 +206,14 @@ function App() {
   });
 
   const isAuthPage = location.pathname === '/' || location.pathname === '/login' || location.pathname === '/setup';
+
+  const ability = useMemo(() => {
+    if (isAuthPage) return defineAbilityFor('', {});
+    const role = localStorage.getItem('user_role') || '';
+    let permissions: Record<string, any> = {};
+    try { permissions = JSON.parse(localStorage.getItem('user_permissions') || '{}'); } catch {}
+    return defineAbilityFor(role, permissions);
+  }, [isAuthPage, isAppReady, location.pathname]);
 
   // Auto-logout on idle — clears ALL session keys to prevent stale state (BUG-02 fix)
   const handleAutoLogout = () => {
@@ -283,6 +294,7 @@ function App() {
   }
 
   return (
+    <AbilityContext.Provider value={ability}>
     <ErrorBoundary>
       <ToastProvider>
         <NetworkProvider>
@@ -362,6 +374,9 @@ function App() {
         {/* Email System */}
         <Route path="/email" element={<ProtectedRoute><Email /></ProtectedRoute>} />
 
+        {/* Tutorial Centre */}
+        <Route path="/tutorial" element={<ProtectedRoute><TutorialCentre /></ProtectedRoute>} />
+
         {/* Settings */}
         <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
 
@@ -375,6 +390,7 @@ function App() {
         <Route path="/make/place-order" element={<ProtectedRoute><PlaceOrder /></ProtectedRoute>} />
         <Route path="/make/place-order/drafts" element={<ProtectedRoute><PlaceOrder /></ProtectedRoute>} />
         <Route path="/make/track" element={<ProtectedRoute><TrackOrders /></ProtectedRoute>} />
+        <Route path="/make/product-parts" element={<ProtectedRoute><MakeProductParts /></ProtectedRoute>} />
         <Route path="/make/customer-ledger" element={<ProtectedRoute><MakeCustomerLedger /></ProtectedRoute>} />
         <Route path="/make/requestion" element={<ProtectedRoute><MakeCostingRequests /></ProtectedRoute>} />
         <Route path="/make/requestion/process" element={<ProtectedRoute><MakeCostingRequests /></ProtectedRoute>} />
@@ -434,11 +450,12 @@ function App() {
 
       </Routes>
         </Suspense>
-      <MakeTutorial />
+      <MakeTutorial userId={isAuthPage ? null : localStorage.getItem('user_id')} />
         </MotionConfig>
       </NetworkProvider>
     </ToastProvider>
     </ErrorBoundary>
+    </AbilityContext.Provider>
   );
 }
 

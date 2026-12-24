@@ -386,12 +386,12 @@ export async function trySilentRefreshWorkstationJwt(): Promise<WorkstationRefre
                 return { refreshed: false, errorCode: 'NO_ENROLLMENT_ENDPOINT' };
             }
 
-            const timestamp = Date.now();
-            const nonce = crypto.randomBytes(16).toString('hex');
-            const payloadToSign = Buffer.from(`${stored.installationId}|${lic.machineId}|${timestamp}|${nonce}`, 'utf8');
-            const signature = crypto.sign(null, payloadToSign, devicePrivateKeyPem).toString('base64url');
-
             for (const baseUrl of endpoints) {
+                // Generate fresh signed proof per endpoint so multi-endpoint retries never replay a consumed nonce.
+                const timestamp = Date.now();
+                const nonce = crypto.randomBytes(16).toString('hex');
+                const payloadToSign = Buffer.from(`${stored.installationId}|${lic.machineId}|${timestamp}|${nonce}`, 'utf8');
+                const signature = crypto.sign(null, payloadToSign, devicePrivateKeyPem).toString('base64url');
                 try {
                     const res = await fetchJsonWithTimeout(
                         `${baseUrl}/api/workstation/refresh`,

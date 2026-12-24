@@ -579,7 +579,7 @@ export class DurableOutboxService {
                         if (classified.code === '42703' || classified.code === 'PGRST204' || classified.message.includes('installation_charge') || classified.message.includes('installation_note')) {
                             console.warn(`[Outbox] NAS schema warning (column missing on TrueNAS): ${classified.message}`);
                         }
-                        if (classified.isPermanent && (!isSbTarget || sbSuccess)) {
+                        if (classified.isPermanent) {
                             if (classified.code === '23503' || classified.message.includes('foreign key')) {
                                 this.markStatus(id, 'blocked_dependency', `Waiting for parent entity to commit to TrueNAS: ${classified.message}`);
                                 return;
@@ -764,7 +764,7 @@ export class DurableOutboxService {
                         p_quantity: Math.round(qty),
                     });
                     if (!rpcErr) {
-                        const applied = rpcData && typeof rpcData === 'object' && (rpcData as any).applied === false ? 0 : 1;
+                        const applied = rpcData && typeof rpcData === 'object' && ((rpcData as any).already_applied === true || (rpcData as any).applied === false) ? 0 : 1;
                         return { success: true, resolvedId: `dec_${pId}_${qty}`, affectedRows: applied };
                     }
                     const rpcCode = String(rpcErr?.code || '');

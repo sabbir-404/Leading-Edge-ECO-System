@@ -1332,9 +1332,14 @@ function recreateNasClient(url: string) {
             // Bounded 6000ms timeout for NAS requests to accommodate Tailscale WAN latency
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 6000);
+            const onUpstreamAbort = () => controller.abort();
 
             if (init?.signal) {
-                init.signal.addEventListener('abort', () => controller.abort());
+                if (init.signal.aborted) {
+                    controller.abort();
+                } else {
+                    init.signal.addEventListener('abort', onUpstreamAbort, { once: true });
+                }
             }
 
             const mergedInit: RequestInit = {
@@ -1346,7 +1351,6 @@ function recreateNasClient(url: string) {
             const t0 = Date.now();
             try {
                 const resp = await fetch(nasTargetUrl, mergedInit);
-                clearTimeout(timeoutId);
 
                 const contentType = resp.headers.get('content-type') || '';
                 const isHtmlBlock = contentType.includes('text/html');
@@ -1380,6 +1384,19 @@ function recreateNasClient(url: string) {
                     );
                 }
                 if (isAuthBlocked && !isHtmlBlock) {
+                    // A valid PostgREST response can use HTTP 401/403 for a
+                    // SQL function's authorization denial. Preserve SQLSTATE
+                    // responses for the caller; only gateway/JWT failures
+                    // should mark the NAS credential itself as rejected.
+                    let deniedBody: any = null;
+                    try {
+                        const deniedText = await resp.clone().text();
+                        deniedBody = deniedText ? JSON.parse(deniedText) : null;
+                    } catch {}
+                    const deniedCode = String(deniedBody?.code || '').toUpperCase();
+                    if (/^[0-9A-Z]{5}$/.test(deniedCode) && !['28000', '28P01'].includes(deniedCode)) {
+                        return resp;
+                    }
                     if (isOperatorCredentialRpc && resp.status === 403) {
                         // Distinguish genuine PostgREST erp_authenticate_operator 403 (INVALID_CREDENTIALS / AUTH_RATE_LIMITED)
                         // from a JSON 403 returned by Cloudflare Access or an upstream gateway.
@@ -1487,6 +1504,11 @@ function recreateNasClient(url: string) {
                         headers: { 'Content-Type': 'application/json' },
                     }
                 );
+            } finally {
+                clearTimeout(timeoutId);
+                if (init?.signal) {
+                    init.signal.removeEventListener('abort', onUpstreamAbort);
+                }
             }
         };
 

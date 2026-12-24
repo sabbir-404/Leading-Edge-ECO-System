@@ -268,9 +268,13 @@ function orderApprovalTransitionAllowed(actor: MakeGatewayActor, payload: unknow
     return { allowed: false, reason: 'Designer review and pricing permission is required for this order transition.' };
   }
 
-  const cancelsOrder = rows.some(row => String(row.approval_status || '').toLowerCase() === 'cancelled');
-  if (cancelsOrder && !(admin || actorHas(actor, 'delete_make_order') || actorHas(actor, 'make_delete'))) {
-    return { allowed: false, reason: 'Cancelling an order requires order deletion permission.' };
+  const cancelsOrder = rows.some(row =>
+    ['cancelled', 'canceled'].includes(String(row.approval_status || '').trim().toLowerCase()) ||
+    ['cancelled', 'canceled'].includes(String(row.status || '').trim().toLowerCase()) ||
+    ['cancelled', 'canceled'].includes(String(row.current_stage || '').trim().toLowerCase())
+  );
+  if (cancelsOrder) {
+    return { allowed: false, reason: 'Order cancellation is disabled on the cloud gateway; use the authoritative TrueNAS atomic cancellation RPC.' };
   }
 
   return { allowed: true };
@@ -338,9 +342,12 @@ export function authorizeGatewayOperation(
   }
   if (table === 'make_orders') {
     if (operation === 'insert') return { allowed: canPlaceOrder, reason: 'Order placement is not permitted.' };
-    if (operation === 'delete') return { allowed: admin || designer || actorHas(actor, 'delete_make_order') || actorHas(actor, 'make_delete'), reason: 'Deleting a manufacturing order requires designer or administrator permission.' };
+    if (operation === 'delete') return { allowed: false, reason: 'Direct order deletion is disabled on the cloud gateway; use the authoritative TrueNAS atomic RPC.' };
     if (operation === 'upsert') return { allowed: false, reason: 'Manufacturing orders must be created or updated through their explicit workflow.' };
     const fields = payloadFields(payload);
+    if (fields.some(field => ['money_received', 'amount_due', 'payment_status', 'final_price', 'total_price', 'production_hold', 'hold_reason'].includes(field))) {
+      return { allowed: false, reason: 'Order financial summary fields cannot be modified directly through the cloud gateway; use the authoritative TrueNAS atomic RPC.' };
+    }
     if (fields.some(field => ['current_stage', 'current_stage_photo', 'factory_manager_id', 'factory_manager_name'].includes(field))) {
       return { allowed: canAdvanceStage, reason: 'Only production staff can change production stages.' };
     }
@@ -364,9 +371,6 @@ export function authorizeGatewayOperation(
     if (fields.includes('admin_approval_status') && !hasProductionRequest && !hasProductionDecision && !admin) {
       return { allowed: false, reason: 'Only an administrator can change the production release decision state.' };
     }
-    if (fields.some(field => ['money_received', 'amount_due', 'payment_status', 'production_hold', 'hold_reason'].includes(field))) {
-      return { allowed: canRecordPayment || admin, reason: 'Recording payment requires payment permission.' };
-    }
     return {
       allowed: admin || designer && (canPriceRequest || actorHas(actor, 'set_make_cost_price') || actorHas(actor, 'set_make_sale_price') || actorHas(actor, 'alter_make')) || canPlaceOrder || canAdvanceStage || canRecordPayment || canApproveOrder ||
         actorHas(actor, 'request_make_production_approval') || actorHas(actor, 'delete_make_order') || actorHas(actor, 'make_delete'),
@@ -374,8 +378,7 @@ export function authorizeGatewayOperation(
     };
   }
   if (table === 'make_order_payments') {
-    if (operation === 'insert') return { allowed: canRecordPayment, reason: 'Recording order payments is not permitted.' };
-    return { allowed: admin, reason: 'Only an administrator can alter or delete a recorded payment.' };
+    return { allowed: false, reason: 'Direct payment ledger mutations are disabled on the cloud gateway; use the authoritative TrueNAS atomic payment RPC.' };
   }
   if (table === 'make_order_updates') {
     if (operation === 'insert') {

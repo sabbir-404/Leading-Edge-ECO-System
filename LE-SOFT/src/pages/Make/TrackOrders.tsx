@@ -12,6 +12,7 @@ import { useAutoRefresh } from '../../hooks/useAutoRefresh';
 import AlterOrder from './AlterOrder';
 import { getUserPricingPermissions } from '../../utils/permissions';
 import { resolveImageSrc, handleImageLoadError } from '../../utils/imageSrc';
+import { getMakeSubmissionKey, clearMakeSubmissionKey } from '../../utils/makeSubmissionKey';
 
 export const TRACK_ORDERS_FILTERS = [
   'All',
@@ -76,6 +77,7 @@ const LEGACY_STAGE_INDEX_MAP: Record<string, number> = {
   'Packaging & QC': 5
 };
 
+
 export const getStageIndex = (stage?: string | null): number => {
   if (!stage) return -1;
   const trimmed = stage.trim();
@@ -85,6 +87,48 @@ export const getStageIndex = (stage?: string | null): number => {
     if (key.toLowerCase() === lower) return idx;
   }
   return -1;
+};
+
+/**
+ * Matches the authoritative PostgreSQL RPC `le_make_desktop_advance_stage` stage index.
+ * Orders still in `Placed` or pre-production statuses return -1 so the first production
+ * update cleanly transitions them into `"Work in process"`.
+ */
+export const getRpcStageIndex = (status?: string | null): number => {
+  if (!status) return -1;
+  const lower = status.trim().toLowerCase();
+  switch (lower) {
+    case 'work in process':
+    case 'work in progress':
+    case 'wip':
+    case 'cutting & woodworking':
+      return 0;
+    case 'production on going':
+    case 'in production':
+    case 'production ongoing':
+    case 'metalwork':
+    case 'upholstery':
+      return 1;
+    case 'primary qc':
+      return 2;
+    case 'color ongoing (oven)':
+    case 'color ongoing':
+    case 'polish & paint':
+      return 3;
+    case 'qc final':
+    case 'packaging & qc':
+      return 4;
+    case 'packaging':
+      return 5;
+    case 'ready to ship':
+    case 'dispatch':
+      return 6;
+    case 'delivered':
+    case 'completed':
+      return 7;
+    default:
+      return -1;
+  }
 };
 
 export const orderMatchesFilter = (order: Order, filter: string): boolean => {
@@ -197,10 +241,25 @@ const approvalBadgeColors: Record<string, { bg: string; text: string; border: st
   'draft': { bg: 'rgba(107, 114, 128, 0.1)', text: '#6b7280', border: 'rgba(107, 114, 128, 0.3)', label: 'Draft' }
 };
 
+interface ManufacturingInfo {
+  product_id?: number | null;
+  product_code?: string | null;
+  product_name: string;
+  quantity: number | null;
+  dimensions: string | null;
+  is_customized?: boolean;
+  color_name: string | null;
+  color_code?: string | null;
+  quality_spec: string | null;
+  can_view_technical_drawings: boolean;
+  technical_drawings: Array<PdfEntry & { source?: string }>;
+}
+
 interface OrderItem {
   id: number;
   order_id?: number;
   product_id?: number;
+  product_code?: string | null;
   product_name: string;
   spec_name?: string;
   spec_details?: string;
@@ -209,6 +268,7 @@ interface OrderItem {
   is_customized?: boolean;
   custom_dimensions?: string;
   color_name?: string;
+  color_code?: string | null;
   quantity: number;
   unit_cost_price?: number;
   unit_sale_price?: number;
@@ -219,8 +279,11 @@ interface OrderItem {
   designer_notes?: string;
   salesperson_note?: string;
   technical_drawing_url?: string;
+  product_drawing_url?: string | null;
+  production_blueprint_url?: string | null;
   pdf_urls?: string[];
-  drawings?: PdfEntry[];
+  drawings?: Array<PdfEntry & { source?: string }>;
+  manufacturing_info?: ManufacturingInfo;
 }
 
 interface Order {
@@ -341,11 +404,12 @@ const TrackOrders: React.FC = () => {
   // Factory Manager Stage Update state
   const [selectedStage, setSelectedStage] = useState('');
   const [stageNote, setStageNote] = useState('');
-  const [stagePhotoFile, setStagePhotoFile] = useState<File | null>(null);
-  const [stagePhotoPreview, setStagePhotoPreview] = useState<string | null>(null);
-  const [stagePhotoUrl, setStagePhotoUrl] = useState<string | null>(null);
+  const [stagePhotos, setStagePhotos] = useState<Array<{ url: string; preview: string; name: string; isPending?: boolean }>>([]);
+  const [stagePhotoError, setStagePhotoError] = useState<string | null>(null);
+  const [stageUpdateFeedback, setStageUpdateFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [uploadingStagePhoto, setUploadingStagePhoto] = useState(false);
   const [updatingStage, setUpdatingStage] = useState(false);
+  const updatingStageRef = React.useRef(false);
   const [approving, setApproving] = useState(false);
 
   // Payment & Hold Modals state
@@ -353,8 +417,11 @@ const TrackOrders: React.FC = () => {
   const [paymentAmount, setPaymentAmount] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
   const [paymentRef, setPaymentRef] = useState<string>('');
+  const [paymentAttachment, setPaymentAttachment] = useState<{ name: string; url: string; previewUrl?: string; isPending?: boolean } | null>(null);
+  const [uploadingPaymentProof, setUploadingPaymentProof] = useState<boolean>(false);
   const [paymentNotes, setPaymentNotes] = useState<string>('');
   const [submittingPayment, setSubmittingPayment] = useState(false);
+  const submittingPaymentRef = React.useRef(false);
 
   const [requestApprovalModalOrder, setRequestApprovalModalOrder] = useState<Order | null>(null);
   const [requestApprovalNotes, setRequestApprovalNotes] = useState<string>('');
@@ -417,6 +484,7 @@ const TrackOrders: React.FC = () => {
   };
 
   const handleOpenPaymentModal = (order: Order) => {
+    if (submittingPaymentRef.current) return;
     setPaymentModalOrder(order);
     const balance = order.amount_due ?? (order.sale_price ? Math.max(0, order.sale_price - (order.money_received || 0)) : 0);
     setPaymentAmount(balance > 0 ? String(balance) : '');
@@ -425,28 +493,70 @@ const TrackOrders: React.FC = () => {
     setPaymentNotes('');
   };
 
+  const handlePickRecordPaymentProof = async () => {
+    setUploadingPaymentProof(true);
+    try {
+      if (window.electron?.makePickAndUploadInvoiceAttachment) {
+        const res = await window.electron.makePickAndUploadInvoiceAttachment();
+        const persistentUrl = res?.durableKey || (res?.publicUrl && !res.publicUrl.includes('token=') ? res.publicUrl : undefined) || res?.durableKey;
+        if (res && (res.success || res.isPendingUpload) && persistentUrl) {
+          setPaymentAttachment({
+            name: res.fileName || 'Payment Proof',
+            url: persistentUrl,
+            previewUrl: res.publicUrl || undefined,
+            isPending: Boolean(res.isPendingUpload)
+          });
+        } else if (res && res.error) {
+          alert('Payment proof upload failed: ' + res.error);
+        }
+      }
+    } catch (err: any) {
+      console.error(err);
+      alert('Error selecting payment proof: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setUploadingPaymentProof(false);
+    }
+  };
+
   const handleRecordPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!paymentModalOrder) return;
+    if (!paymentModalOrder || submittingPaymentRef.current) return;
     const amt = Number(paymentAmount);
     if (isNaN(amt) || amt <= 0) {
       alert('Please enter a valid positive payment amount.');
       return;
     }
+    if (Math.abs(amt * 100 - Math.round(amt * 100)) > 1e-7) {
+      alert('Payment amount must have no more than two decimal places.');
+      return;
+    }
+    submittingPaymentRef.current = true;
     setSubmittingPayment(true);
     try {
-      if (window.electron?.makeRecordOrderPayment) {
+      const payment = {
+        orderId: paymentModalOrder.id,
+        amount: Number(amt.toFixed(2)),
+        paymentMethod: paymentMethod.trim(),
+        reference: paymentRef.trim() || undefined,
+        notes: paymentNotes.trim() || undefined,
+        attachmentUrl: paymentAttachment?.url || undefined,
+        attachmentName: paymentAttachment?.name || undefined
+      };
+      const slot = `le-make-desktop-payment:${paymentModalOrder.id}`;
+      const idempotencyKey = await getMakeSubmissionKey(slot, payment);
+      if (!window.electron?.makeRecordOrderPayment) {
+        throw new Error('Payment recording is unavailable in this application window.');
+      } else {
         const res = await window.electron.makeRecordOrderPayment({
-          orderId: paymentModalOrder.id,
-          amount: amt,
-          paymentMethod: paymentMethod,
-          reference: paymentRef || undefined,
-          notes: paymentNotes || undefined
+          ...payment,
+          idempotency_key: idempotencyKey
         });
-        if (res && res.error) {
-          alert('Failed to record payment: ' + res.error);
+        if (!res?.success) {
+          alert('Failed to record payment: ' + (res?.error || 'Payment service returned no confirmation. Retry the same request.'));
         } else {
+          clearMakeSubmissionKey(slot);
           setPaymentModalOrder(null);
+          setPaymentAttachment(null);
           await fetchOrders();
           if (expandedId === paymentModalOrder.id && window.electron?.makeGetOrderPayments) {
             const freshPaymentsRes = await window.electron.makeGetOrderPayments(paymentModalOrder.id);
@@ -458,6 +568,7 @@ const TrackOrders: React.FC = () => {
       console.error(err);
       alert('Error recording payment: ' + (err?.message || 'Unknown error'));
     } finally {
+      submittingPaymentRef.current = false;
       setSubmittingPayment(false);
     }
   };
@@ -545,6 +656,8 @@ const TrackOrders: React.FC = () => {
   };
 
   const isDesigner = userRole === 'designer' || userRole === 'furniture_designer' || userRole === 'furniture designer' || userRole === 'make_designer';
+  const isAdminRole = userRole === 'admin' || userRole === 'superadmin' || userRole === 'manager';
+  const canViewTechnicalDrawings = isAdminRole || isDesigner || isFactoryManager;
   const canDeleteOrder = userRole === 'admin' || userRole === 'superadmin' || isDesigner || hasPermission('delete_make_order') || hasPermission('make_delete');
 
   const fetchOrders = async () => {
@@ -562,6 +675,34 @@ const TrackOrders: React.FC = () => {
 
   useEffect(() => { fetchOrders(); }, []);
   useAutoRefresh(['make_orders', 'make_order_updates', 'make_order_versions'], fetchOrders);
+
+  // Deep-link support from interactive notifications (?orderId=123&modal=approval|history|payments)
+  const handledDeepLinkRef = React.useRef<string>('');
+  useEffect(() => {
+    if (loading) return;
+    const params = new URLSearchParams(location.search);
+    const rawOrderId = params.get('orderId') || params.get('order_id');
+    const modal = (params.get('modal') || '').trim().toLowerCase();
+    if (!rawOrderId) return;
+    const key = `${rawOrderId}:${modal}`;
+    if (handledDeepLinkRef.current === key) return;
+    const targetId = Number(rawOrderId);
+    if (!Number.isFinite(targetId) || targetId <= 0) return;
+
+    const matched = orders.find((o) => Number(o.id) === targetId);
+    handledDeepLinkRef.current = key;
+    if (!matched) {
+      window.alert(`Order #${targetId} could not be found or you do not have permission to view it.`);
+      return;
+    }
+    setStatusFilter('All');
+    setExpandedId(matched.id);
+    if (modal === 'payments') {
+      void handleViewPayments(matched);
+    } else if (modal === 'approval' || modal === 'history') {
+      void handleOpenVersionDiff(matched);
+    }
+  }, [loading, orders, location.search]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -670,7 +811,7 @@ const TrackOrders: React.FC = () => {
         setCostPrices(prev => ({ ...prev, [orderId]: order.cost_price ? String(order.cost_price) : '' }));
         setSalePrices(prev => ({ ...prev, [orderId]: order.sale_price ? String(order.sale_price) : '' }));
 
-        const curStageIdx = getStageIndex(order.status);
+        const curStageIdx = getRpcStageIndex(order.status);
         if (curStageIdx >= 0 && curStageIdx < PRODUCTION_STAGES.length - 1) {
           setSelectedStage(PRODUCTION_STAGES[curStageIdx + 1]);
         } else if (curStageIdx >= 0) {
@@ -679,9 +820,9 @@ const TrackOrders: React.FC = () => {
           setSelectedStage(PRODUCTION_STAGES[0]);
         }
         setStageNote('');
-        setStagePhotoFile(null);
-        setStagePhotoPreview(null);
-        setStagePhotoUrl(null);
+        setStagePhotos([]);
+        setStagePhotoError(null);
+        setStageUpdateFeedback(null);
       }
     } catch (e: any) {
       console.error('[TrackOrders] Failed to load order details:', e);
@@ -701,109 +842,134 @@ const TrackOrders: React.FC = () => {
   }, [location.key, orders.length]);
 
   const handlePickStagePhotoNative = async (orderId: number) => {
-    if (uploadingStagePhoto) return;
+    if (uploadingStagePhoto || updatingStageRef.current) return;
+    if (stagePhotos.length >= 6) {
+      setStagePhotoError('Maximum 6 images can be attached to a single stage update.');
+      return;
+    }
     setUploadingStagePhoto(true);
+    setStagePhotoError(null);
+    setStageUpdateFeedback(null);
     try {
       if (window.electron?.makePickAndUploadStagePhoto) {
         const res = await window.electron.makePickAndUploadStagePhoto({ orderId });
-        const durableRef = res?.durableKey || res?.publicUrl;
+        if (res?.canceled && !res?.error) {
+          return;
+        }
+        const durableRef = res?.publicUrl || res?.durableKey;
         if (res?.success && durableRef) {
-          setStagePhotoUrl(durableRef);
-          let previewUrl = res.publicUrl || '';
+          let previewUrl = res.previewDataUrl || res.publicUrl || '';
           if (!previewUrl && window.electron?.makeResolveAttachmentUrl) {
             try {
               const resolved = await window.electron.makeResolveAttachmentUrl(durableRef);
               previewUrl = resolved?.url || '';
             } catch { /* queued uploads may resolve after background sync */ }
           }
-          setStagePhotoPreview(previewUrl || durableRef);
-          setStagePhotoFile(null);
-          return;
-        } else if (res?.error) {
-          alert('Photo selection failed: ' + res.error);
+          setStagePhotos(prev => {
+            if (prev.some(p => p.url === durableRef)) return prev;
+            return [...prev, {
+              url: durableRef,
+              preview: previewUrl || durableRef,
+              name: res.fileName || `Stage Image ${prev.length + 1}`,
+              isPending: Boolean(res.isPendingUpload)
+            }];
+          });
           return;
         }
+        setStagePhotoError(res?.error || 'Image upload failed. Please choose a valid JPEG, PNG, or WebP image (up to 15 MB).');
       }
     } catch (e: any) {
       console.error('Native photo pick error:', e);
+      setStagePhotoError(e?.message || 'Unable to attach stage image. Please try again.');
     } finally {
       setUploadingStagePhoto(false);
     }
   };
 
-  const handleClearStagePhoto = () => {
-    setStagePhotoFile(null);
-    setStagePhotoPreview(null);
-    setStagePhotoUrl(null);
+  const handleRemoveStagePhoto = (urlToRemove: string) => {
+    setStagePhotos(prev => prev.filter(p => p.url !== urlToRemove));
+    setStagePhotoError(null);
   };
 
   const handleUpdateProductionStage = async (orderId: number) => {
+    if (updatingStageRef.current) return;
     if (uploadingStagePhoto) {
-      alert('Please wait for the stage photo upload to finish before updating the production stage.');
+      setStagePhotoError('Please wait for the stage image upload to finish before updating the production stage.');
       return;
     }
     if (!selectedStage) {
-      alert('Please select a production stage.');
+      setStageUpdateFeedback({ type: 'error', message: 'Please select a production stage.' });
       return;
     }
     const order = orders.find(o => o.id === orderId);
     if (order && order.production_hold && order.admin_approval_status !== 'approved') {
-      alert(`Cannot advance production stage: Order #${order.order_number || order.id} is on Production Hold due to an unpaid balance. Full payment must be recorded or an Admin must approve production release before factory work can proceed.`);
+      setStageUpdateFeedback({
+        type: 'error',
+        message: `Cannot advance production stage: Order #${order.order_number || order.id} is on Production Hold due to an unpaid balance.`
+      });
       return;
     }
-    const curIdx = getStageIndex(order?.status || '');
+    const curIdx = getRpcStageIndex(order?.status || '');
     const targetIdx = PRODUCTION_STAGES.indexOf(selectedStage);
     if (targetIdx === -1) {
-      alert('Please select a valid production stage.');
+      setStageUpdateFeedback({ type: 'error', message: 'Please select a valid production stage.' });
       return;
     }
     if (curIdx === -1) {
       if (targetIdx !== 0) {
-        alert(`Stages must be updated sequentially. Initial stage must be "${PRODUCTION_STAGES[0]}".`);
+        setStageUpdateFeedback({ type: 'error', message: `Stages must be updated sequentially. Initial stage must be "${PRODUCTION_STAGES[0]}".` });
         return;
       }
     } else if (targetIdx > curIdx + 1) {
-      alert(`Stages must be updated sequentially. The next required stage is "${PRODUCTION_STAGES[curIdx + 1]}". You cannot skip ahead.`);
+      setStageUpdateFeedback({ type: 'error', message: `Stages must be updated sequentially. Next required stage is "${PRODUCTION_STAGES[curIdx + 1]}".` });
       return;
     }
+    updatingStageRef.current = true;
     setUpdatingStage(true);
+    setStageUpdateFeedback(null);
+    setStagePhotoError(null);
     try {
       const rawUserId = localStorage.getItem('user_id');
       const numericUserId = rawUserId ? parseInt(rawUserId, 10) : undefined;
       const currentOrder = orders.find(o => o.id === orderId);
+      const attachedUrls = stagePhotos.map(p => p.url).filter(Boolean);
       // @ts-ignore
       const res = await window.electron.makeUpdateProductionStage({
         orderId,
         stage: selectedStage,
         note: stageNote,
-        photoUrl: stagePhotoUrl || undefined,
-        photoBase64: stagePhotoPreview?.startsWith('data:') ? stagePhotoPreview : undefined,
+        photoUrl: attachedUrls[0] || undefined,
+        photoUrls: attachedUrls.length > 0 ? attachedUrls : undefined,
         updatedBy: userName,
         userRole: userRole,
         userId: numericUserId,
         expectedUpdatedAt: currentOrder?.updated_at || null,
         expectedVersion: currentOrder?.current_version || null
       });
-      if (res?.error) {
-        alert('Failed to update stage: ' + res.error);
+      if (!res?.success || res?.error) {
+        setStageUpdateFeedback({ type: 'error', message: res?.error || 'Failed to update production stage.' });
         return;
       }
+      const savedCount = attachedUrls.length;
       setStageNote('');
-      setStagePhotoFile(null);
-      setStagePhotoPreview(null);
-      setStagePhotoUrl(null);
+      setStagePhotos([]);
+      setStageUpdateFeedback({
+        type: 'success',
+        message: `Stage updated to "${res.stage || selectedStage}"${savedCount > 0 ? ` with ${savedCount} attached image${savedCount === 1 ? '' : 's'}` : ''}.`
+      });
       await fetchOrders();
       // @ts-ignore
       const data = await window.electron.getMakeOrderUpdates(orderId);
       setUpdates(data || []);
-      const nextIdx = PRODUCTION_STAGES.indexOf(selectedStage);
+      const nextIdx = PRODUCTION_STAGES.indexOf(res.stage || selectedStage);
       if (nextIdx >= 0 && nextIdx < PRODUCTION_STAGES.length - 1) {
         setSelectedStage(PRODUCTION_STAGES[nextIdx + 1]);
       }
     } catch (err: any) {
       console.error(err);
-      alert('Error updating stage: ' + (err?.message || 'Unknown error'));
+      setStageUpdateFeedback({ type: 'error', message: err?.message || 'Error updating production stage.' });
     } finally {
+      updatingStageRef.current = false;
       setUpdatingStage(false);
     }
   };
@@ -1037,6 +1203,7 @@ const TrackOrders: React.FC = () => {
       const res = await window.electron?.makeCancelOrder?.({
         orderId: order.id,
         reason: reason.trim(),
+        idempotencyKey: window.crypto.randomUUID(),
         expectedUpdatedAt: order.updated_at || null,
         expectedVersion: order.current_version || null
       });
@@ -1054,7 +1221,7 @@ const TrackOrders: React.FC = () => {
   };
 
   const handleDelete = async (id: number | string) => {
-    if (!confirm('Are you sure you want to delete this custom furniture order? If linked to an active bill, it will be marked Cancelled to protect financial records.')) return;
+    if (!confirm('Cancel this custom furniture order? Its order and payment history will be preserved.')) return;
     try {
       // @ts-ignore
       const res = await (window.electron.makeDeleteOrder ? window.electron.makeDeleteOrder(id) : window.electron.deleteMakeOrder(id));
@@ -1062,6 +1229,8 @@ const TrackOrders: React.FC = () => {
         alert(res.message || `Order is linked to active bill #${res.reference_bill_no}. It has been marked Cancelled to preserve financial records.`);
       } else if (res && res.success) {
         alert('Order deleted successfully.');
+      } else {
+        alert(res?.error || 'Order could not be cancelled.');
       }
       await fetchOrders();
       if (expandedId === id) setExpandedId(null);
@@ -1495,7 +1664,7 @@ const TrackOrders: React.FC = () => {
                       )}
 
                       {canDeleteOrder && (
-                        <button onClick={() => handleDelete(order.id)} style={smallBtn('#ef4444')} title="Delete or Cancel Order">
+                        <button onClick={() => handleDelete(order.id)} style={smallBtn('#ef4444')} title="Cancel Order">
                           <Trash2 size={14} />
                         </button>
                       )}
@@ -1677,7 +1846,8 @@ const TrackOrders: React.FC = () => {
                                       </span>
                                     </div>
 
-                                    {/* Drawing Attachment Tray for Legacy Order */}
+                                    {/* Drawing Attachment Tray for Legacy Order (Hidden from Salesman) */}
+                                    {canViewTechnicalDrawings && (
                                     <div style={{ background: 'var(--card-bg)', borderRadius: '8px', padding: '12px', border: '1px solid var(--border-color)' }}>
                                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: pdfs.length > 0 ? '10px' : '0' }}>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 700 }}>
@@ -1736,6 +1906,7 @@ const TrackOrders: React.FC = () => {
                                         </div>
                                       )}
                                     </div>
+                                    )}
 
                                     {/* Designer Pricing for Legacy Order */}
                                     {(pricingPerms.canEditCostPrice || pricingPerms.canEditSalePrice) && (
@@ -1872,13 +2043,15 @@ const TrackOrders: React.FC = () => {
                                             )}
                                           </div>
 
-                                          {/* Individual Technical Drawings for this Catalog Item */}
+                                          {/* Individual Technical Drawings for this Catalog Item (Hidden from Salesman) */}
+                                          {canViewTechnicalDrawings && (
                                           <div style={{ background: 'var(--input-bg)', borderRadius: '10px', padding: '12px 14px', border: '1px solid var(--border-color)' }}>
                                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: (item.drawings && item.drawings.length > 0) ? '10px' : '4px', flexWrap: 'wrap', gap: '8px' }}>
                                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-primary)' }}>
                                                 <FileText size={15} color="var(--accent-color)" />
                                                 Individual Technical Drawing &amp; Blueprints ({item.drawings ? item.drawings.length : 0})
                                               </div>
+                                              {(isAdminRole || isDesigner) && (
                                               <button
                                                 type="button"
                                                 onClick={() => handleUploadItemPdf(order.id, item.id)}
@@ -1893,11 +2066,12 @@ const TrackOrders: React.FC = () => {
                                               >
                                                 <Upload size={13} /> {uploadingItemId === item.id ? 'Uploading...' : '+ Attach Technical Drawing'}
                                               </button>
+                                              )}
                                             </div>
 
                                             {(!item.drawings || item.drawings.length === 0) ? (
                                               <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', fontStyle: 'italic', padding: '6px 2px' }}>
-                                                No individual blueprint attached yet for {item.product_name}. Click "+ Attach Technical Drawing" to upload PDF, image, or CAD drawing.
+                                                No technical drawing attached yet for {item.product_name}.
                                               </div>
                                             ) : (
                                               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '8px' }}>
@@ -1937,15 +2111,18 @@ const TrackOrders: React.FC = () => {
                                                       >
                                                         <Download size={12} />
                                                       </button>
+                                                      {(isAdminRole || isDesigner) && d.source === 'order_item' && (
                                                       <button type="button" onClick={() => handleDeleteItemPdf(order.id, item.id, d.path)} style={smallBtn('#ef4444')} title="Remove Drawing">
                                                         <Trash2 size={12} />
                                                       </button>
+                                                      )}
                                                     </div>
                                                   </div>
                                                 ))}
                                               </div>
                                             )}
                                           </div>
+                                          )}
 
                                           {/* Individual Product Pricing & Designer Notes */}
                                           {pricingPerms.canEditCostPrice || pricingPerms.canEditSalePrice ? (
@@ -2129,6 +2306,213 @@ const TrackOrders: React.FC = () => {
                                   </div>
                                 )}
                               </div>
+                            );
+                          })()}
+
+                          {/* ── PRODUCT MANUFACTURING INFORMATION (Placed directly under Technical Drawing) ── */}
+                          {(() => {
+                            const mfgEntries: ManufacturingInfo[] = (orderItems && orderItems.length > 0)
+                              ? orderItems.map((it) => {
+                                  if (it.manufacturing_info) return it.manufacturing_info;
+                                  const dims = (it.custom_dimensions || it.dimensions_text || it.size_label || '').trim() || null;
+                                  const qualityParts = [it.spec_name, it.spec_details].map(v => (v || '').trim()).filter(Boolean);
+                                  const quality = qualityParts.length ? Array.from(new Set(qualityParts)).join(' — ') : null;
+                                  return {
+                                    product_id: it.product_id ?? null,
+                                    product_code: it.product_code || null,
+                                    product_name: it.product_name || order.furniture_name,
+                                    quantity: Number(it.quantity) > 0 ? Number(it.quantity) : null,
+                                    dimensions: dims,
+                                    is_customized: Boolean(it.is_customized || it.custom_dimensions),
+                                    color_name: (it.color_name || '').trim() || null,
+                                    color_code: it.color_code || null,
+                                    quality_spec: quality,
+                                    can_view_technical_drawings: canViewTechnicalDrawings,
+                                    technical_drawings: canViewTechnicalDrawings ? (it.drawings || []) : []
+                                  };
+                                })
+                              : [{
+                                  product_id: null,
+                                  product_code: null,
+                                  product_name: order.furniture_name || 'Ordered Product',
+                                  quantity: Number(order.quantity) > 0 ? Number(order.quantity) : null,
+                                  dimensions: null,
+                                  is_customized: false,
+                                  color_name: null,
+                                  color_code: null,
+                                  quality_spec: (order.description || '').trim() || null,
+                                  can_view_technical_drawings: canViewTechnicalDrawings,
+                                  technical_drawings: canViewTechnicalDrawings ? (pdfs || []) : []
+                                }];
+
+                            const isImageDrawing = (entry: PdfEntry) => /\.(png|jpe?g|webp|gif|bmp|avif)(?:$|\?)/i.test(`${entry.name || ''} ${entry.url || ''}`);
+
+                            return (
+                              <section
+                                aria-label="Product Manufacturing Information"
+                                style={{
+                                  background: 'var(--card-bg)',
+                                  border: '1px solid var(--border-color)',
+                                  borderRadius: '14px',
+                                  padding: '18px 20px',
+                                  marginBottom: '20px',
+                                  boxShadow: '0 2px 10px rgba(0,0,0,0.03)'
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '14px', paddingBottom: '10px', borderBottom: '1px solid var(--border-color)' }}>
+                                  <div>
+                                    <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, letterSpacing: '0.04em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text-primary)' }}>
+                                      <Ruler size={16} color="var(--accent-color)" /> PRODUCT MANUFACTURING INFORMATION
+                                    </h4>
+                                    <p style={{ margin: '3px 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                                      Authoritative factory specifications{canViewTechnicalDrawings ? ' and linked technical product drawings' : ''} for {mfgEntries.length} ordered product{mfgEntries.length === 1 ? '' : 's'}.
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                                  {mfgEntries.map((mfg, mIdx) => {
+                                    const drawings = canViewTechnicalDrawings ? (mfg.technical_drawings || []) : [];
+                                    return (
+                                      <div
+                                        key={`${mfg.product_id || 'legacy'}-${mIdx}`}
+                                        style={{
+                                          background: 'var(--input-bg)',
+                                          border: '1px solid var(--border-color)',
+                                          borderRadius: '10px',
+                                          padding: '14px 16px',
+                                          display: 'flex',
+                                          flexDirection: 'column',
+                                          gap: '12px'
+                                        }}
+                                      >
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                            <span style={{ fontWeight: 800, fontSize: '0.95rem', color: 'var(--text-primary)' }}>
+                                              {mfgEntries.length > 1 ? `${mIdx + 1}. ` : ''}{mfg.product_name}
+                                            </span>
+                                            {mfg.product_code && (
+                                              <span style={{ fontFamily: 'monospace', fontSize: '0.75rem', fontWeight: 700, padding: '2px 7px', borderRadius: '5px', background: 'var(--card-bg)', border: '1px solid var(--border-color)', color: 'var(--accent-color)' }}>
+                                                {mfg.product_code}
+                                              </span>
+                                            )}
+                                            {mfg.is_customized && (
+                                              <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 7px', borderRadius: '5px', background: 'rgba(249,115,22,0.14)', color: '#c2410c' }}>
+                                                Custom Size
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        {/* B. Manufacturing Specifications (Visible to Salesman, Furniture Designer, Factory Manager, Admin) */}
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
+                                          <div style={{ background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '10px 12px' }}>
+                                            <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.03em' }}>Production Quantity</div>
+                                            <div style={{ marginTop: '4px', fontSize: '0.92rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                                              {mfg.quantity !== null ? `${mfg.quantity} pcs` : <span style={{ color: '#b45309', fontWeight: 600 }}>Not specified</span>}
+                                            </div>
+                                          </div>
+
+                                          <div style={{ background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '10px 12px' }}>
+                                            <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.03em' }}>Dimensions / Size</div>
+                                            <div style={{ marginTop: '4px', fontSize: '0.88rem', fontWeight: 700, color: mfg.dimensions ? 'var(--text-primary)' : '#b45309' }}>
+                                              {mfg.dimensions || 'Not specified'}
+                                            </div>
+                                          </div>
+
+                                          <div style={{ background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '10px 12px' }}>
+                                            <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.03em' }}>Colour</div>
+                                            <div style={{ marginTop: '4px', fontSize: '0.88rem', fontWeight: 700, color: mfg.color_name ? 'var(--text-primary)' : '#b45309', display: 'flex', alignItems: 'center', gap: '7px' }}>
+                                              {mfg.color_code && (
+                                                <span style={{ width: '13px', height: '13px', borderRadius: '50%', background: mfg.color_code, border: '1px solid rgba(15,23,42,0.25)', flexShrink: 0 }} />
+                                              )}
+                                              <span>{mfg.color_name || 'Not specified'}</span>
+                                            </div>
+                                          </div>
+
+                                          <div style={{ background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '10px 12px', gridColumn: 'span 1' }}>
+                                            <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.03em' }}>Quality / Material / Finish</div>
+                                            <div style={{ marginTop: '4px', fontSize: '0.84rem', fontWeight: 600, color: mfg.quality_spec ? 'var(--text-primary)' : '#b45309', lineHeight: 1.4 }}>
+                                              {mfg.quality_spec || 'Not specified'}
+                                            </div>
+                                          </div>
+                                        </div>
+
+                                        {/* A. Technical Product Drawing (STRICTLY hidden from Salesman; visible to Furniture Designer, Factory Manager, Admin) */}
+                                        {canViewTechnicalDrawings && (
+                                          <div style={{ background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '10px 12px' }}>
+                                            <div style={{ fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', color: 'var(--text-secondary)', letterSpacing: '0.03em', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                              <FileText size={13} color="var(--accent-color)" /> Technical Product Drawing ({drawings.length})
+                                            </div>
+                                            {drawings.length === 0 ? (
+                                              <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', fontStyle: 'italic' }}>
+                                                No technical drawing supplied yet for this product.
+                                              </div>
+                                            ) : (
+                                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
+                                                {drawings.map((d, dIdx) => {
+                                                  const imgPreview = isImageDrawing(d) && d.url && !d.isPending;
+                                                  const sourceTag = d.source === 'product_blueprint'
+                                                    ? 'Production Blueprint'
+                                                    : d.source === 'product_drawing'
+                                                      ? 'Product Drawing'
+                                                      : 'Order Drawing';
+                                                  return (
+                                                    <div key={`${d.path || d.url}-${dIdx}`} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--input-bg)' }}>
+                                                      {imgPreview ? (
+                                                        <img
+                                                          src={resolveImageSrc(d.url)}
+                                                          onError={e => handleImageLoadError(e, d.url)}
+                                                          alt={d.name}
+                                                          onClick={() => setPdfViewer(d)}
+                                                          style={{ width: '52px', height: '52px', objectFit: 'cover', borderRadius: '6px', border: '1px solid var(--border-color)', cursor: 'pointer', flexShrink: 0 }}
+                                                        />
+                                                      ) : (
+                                                        <div
+                                                          onClick={() => !d.isPending && d.url && setPdfViewer(d)}
+                                                          style={{ width: '44px', height: '44px', borderRadius: '6px', background: 'rgba(249,115,22,0.12)', color: '#ea580c', display: 'grid', placeItems: 'center', cursor: d.url ? 'pointer' : 'default', flexShrink: 0 }}
+                                                        >
+                                                          <FileText size={20} />
+                                                        </div>
+                                                      )}
+                                                      <div style={{ flex: 1, minWidth: 0 }}>
+                                                        <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={d.name}>
+                                                          {d.name}
+                                                        </div>
+                                                        <div style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '2px' }}>{sourceTag}</div>
+                                                      </div>
+                                                      <div style={{ display: 'flex', gap: '5px', flexShrink: 0 }}>
+                                                        <button
+                                                          type="button"
+                                                          disabled={d.isPending || !d.url}
+                                                          onClick={() => setPdfViewer(d)}
+                                                          style={{ ...smallBtn('#3b82f6'), padding: '4px 8px', fontSize: '0.74rem' }}
+                                                          title="Open Drawing Viewer"
+                                                        >
+                                                          <Eye size={12} /> View
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          disabled={d.isPending || !d.url}
+                                                          onClick={() => handleDownloadPdf(d)}
+                                                          style={{ ...smallBtn('#10b981'), padding: '4px 8px', fontSize: '0.74rem' }}
+                                                          title="Download Original Drawing"
+                                                        >
+                                                          <Download size={12} />
+                                                        </button>
+                                                      </div>
+                                                    </div>
+                                                  );
+                                                })}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </section>
                             );
                           })()}
 
@@ -2383,18 +2767,28 @@ const TrackOrders: React.FC = () => {
                                       <span style={{ fontWeight: 600, fontSize: '0.85rem', color: statusColors[upd.status] || 'var(--text-primary)' }}>{upd.status}</span>
                                       <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '2px' }}>{upd.updated_by} • {new Date(upd.created_at).toLocaleString()}</div>
                                       {upd.note && <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '3px', fontStyle: 'italic' }}>{upd.note}</div>}
-                                      {!isSalesperson && upd.photo_url && (
-                                        <div style={{ marginTop: '8px' }}>
-                                          <img 
-                                            src={resolveImageSrc(upd.photo_url)} 
-                                            onError={e => handleImageLoadError(e, upd.photo_url)} 
-                                            alt="Stage Photo" 
-                                            onClick={() => setPdfViewer({ url: upd.photo_url!, name: `${upd.status || 'Stage'} Photo`, path: '' })}
-                                            style={{ width: '100px', height: '70px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--border-color)', cursor: 'pointer', boxShadow: '0 2px 6px rgba(0,0,0,0.1)' }}
-                                            title="Click to view full photo"
-                                          />
-                                        </div>
-                                      )}
+                                      {!isSalesperson && (() => {
+                                        const stagePhotosList = Array.from(new Set([
+                                          upd.photo_url,
+                                          ...(Array.isArray(upd.photo_urls) ? upd.photo_urls : [])
+                                        ].filter((u): u is string => typeof u === 'string' && u.trim().length > 0)));
+                                        if (stagePhotosList.length === 0) return null;
+                                        return (
+                                          <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                                            {stagePhotosList.map((pUrl, pIdx) => (
+                                              <img
+                                                key={`${upd.id}-photo-${pIdx}`}
+                                                src={resolveImageSrc(pUrl)}
+                                                onError={e => handleImageLoadError(e, pUrl)}
+                                                alt={`${upd.status || 'Stage'} Photo ${pIdx + 1}`}
+                                                onClick={() => setPdfViewer({ url: pUrl, name: `${upd.status || 'Stage'} Photo ${pIdx + 1}`, path: '' })}
+                                                style={{ width: '96px', height: '68px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--border-color)', cursor: 'pointer', boxShadow: '0 2px 6px rgba(0,0,0,0.1)' }}
+                                                title="Click to view full stage photo"
+                                              />
+                                            ))}
+                                          </div>
+                                        );
+                                      })()}
                                     </div>
                                   </div>
                                 ))}
@@ -2456,7 +2850,7 @@ const TrackOrders: React.FC = () => {
                                             onChange={(e) => setSelectedStage(e.target.value)}
                                             style={{ width: '100%', padding: '10px 14px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', fontSize: '0.9rem', appearance: 'none', outline: 'none' }}>
                                             {PRODUCTION_STAGES.map((s, idx) => {
-                                              const curIdx = getStageIndex(order.status);
+                                              const curIdx = getRpcStageIndex(order.status);
                                               const isPast = curIdx >= 0 && idx < curIdx;
                                               const isCurrent = idx === curIdx;
                                               const isNext = (curIdx === -1 && idx === 0) || (idx === curIdx + 1);
@@ -2475,45 +2869,72 @@ const TrackOrders: React.FC = () => {
                                         </div>
                                       </div>
 
-                                      {/* Stored Photo Picker for PC */}
+                                      {/* Stored Photo Picker for PC (supports single or multiple stage photos) */}
                                       <div>
                                         <label style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', marginBottom: '4px', display: 'block' }}>
-                                          Stage Photo (Stored PC Image)
+                                          Stage Photos (JPEG, PNG, WebP · up to 15 MB each)
                                         </label>
-                                        {!stagePhotoPreview ? (
-                                          <button 
-                                            type="button"
-                                            disabled={uploadingStagePhoto}
-                                            onClick={() => handlePickStagePhotoNative(order.id)}
-                                            style={{ 
-                                              width: '100%',
-                                              display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
-                                              padding: '10px 14px', border: '1px dashed var(--accent-color)', borderRadius: '8px',
-                                              background: 'rgba(99,102,241,0.05)', color: 'var(--accent-color)', cursor: uploadingStagePhoto ? 'wait' : 'pointer', opacity: uploadingStagePhoto ? 0.75 : 1,
-                                              fontSize: '0.84rem', fontWeight: 600, transition: 'all 0.2s'
-                                            }}>
-                                            {uploadingStagePhoto ? <><RefreshCw size={15} className="upload-spinner" /> Uploading stage photo…</> : <><Upload size={15} /> Select Stage Photo via Secure File Picker</>}
-                                          </button>
-                                        ) : (
-                                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 12px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', borderRadius: '8px' }}>
-                                            <img 
-                                              src={resolveImageSrc(stagePhotoPreview)}
-                                              alt="Preview" 
-                                              onClick={() => setPdfViewer({ url: stagePhotoPreview, name: 'Stage Photo Preview', path: '' })}
-                                              style={{ width: '44px', height: '44px', objectFit: 'cover', borderRadius: '6px', cursor: 'pointer' }} 
-                                            />
-                                            <div style={{ flex: 1, overflow: 'hidden' }}>
-                                              <div style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)', textOverflow: 'ellipsis', whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                                                {stagePhotoFile?.name || 'Selected photo'}
+                                        <button
+                                          type="button"
+                                          disabled={uploadingStagePhoto || updatingStage}
+                                          onClick={() => handlePickStagePhotoNative(order.id)}
+                                          style={{
+                                            width: '100%',
+                                            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+                                            padding: '10px 14px', border: '1px dashed var(--accent-color)', borderRadius: '8px',
+                                            background: 'rgba(99,102,241,0.05)', color: 'var(--accent-color)', cursor: uploadingStagePhoto ? 'wait' : 'pointer', opacity: uploadingStagePhoto ? 0.75 : 1,
+                                            fontSize: '0.84rem', fontWeight: 600, transition: 'all 0.2s'
+                                          }}>
+                                          {uploadingStagePhoto ? <><RefreshCw size={15} className="upload-spinner" /> Uploading &amp; validating stage photo…</> : <><Upload size={15} /> {stagePhotos.length > 0 ? '+ Add Another Stage Photo' : 'Select Stage Photo via Secure File Picker'}</>}
+                                        </button>
+
+                                        {stagePhotoError && (
+                                          <div role="alert" style={{ marginTop: '6px', padding: '8px 10px', borderRadius: '6px', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', color: '#dc2626', fontSize: '0.78rem', fontWeight: 600 }}>
+                                            {stagePhotoError}
+                                          </div>
+                                        )}
+
+                                        {stagePhotos.length > 0 && (
+                                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px' }}>
+                                            {stagePhotos.map((ph, phIdx) => (
+                                              <div key={`${ph.url}-${phIdx}`} style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '7px 10px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', borderRadius: '8px' }}>
+                                                <img
+                                                  src={resolveImageSrc(ph.preview)}
+                                                  onError={e => handleImageLoadError(e, ph.preview)}
+                                                  alt={ph.name}
+                                                  onClick={() => setPdfViewer({ url: ph.preview, name: ph.name, path: '' })}
+                                                  style={{ width: '44px', height: '44px', objectFit: 'cover', borderRadius: '6px', cursor: 'pointer', flexShrink: 0 }}
+                                                />
+                                                <div style={{ flex: 1, overflow: 'hidden' }}>
+                                                  <div style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)', textOverflow: 'ellipsis', whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                                                    {ph.name}
+                                                  </div>
+                                                  <div style={{ fontSize: '0.72rem', color: ph.isPending ? '#d97706' : '#10b981', fontWeight: 600 }}>
+                                                    {ph.isPending ? 'Staged locally — will sync with stage update' : 'Uploaded — ready to save with stage update'}
+                                                  </div>
+                                                </div>
+                                                <button type="button" onClick={() => handleRemoveStagePhoto(ph.url)} style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '4px' }} title="Remove photo">
+                                                  <X size={16} />
+                                                </button>
                                               </div>
-                                              <div style={{ fontSize: '0.72rem', color: '#10b981' }}>Ready to upload with stage</div>
-                                            </div>
-                                            <button type="button" onClick={handleClearStagePhoto} style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '4px' }} title="Remove photo">
-                                              <X size={16} />
-                                            </button>
+                                            ))}
                                           </div>
                                         )}
                                       </div>
+
+                                      {stageUpdateFeedback && (
+                                        <div role={stageUpdateFeedback.type === 'error' ? 'alert' : 'status'} style={{
+                                          padding: '9px 12px',
+                                          borderRadius: '8px',
+                                          fontSize: '0.8rem',
+                                          fontWeight: 600,
+                                          background: stageUpdateFeedback.type === 'error' ? 'rgba(239,68,68,0.1)' : 'rgba(16,185,129,0.1)',
+                                          border: `1px solid ${stageUpdateFeedback.type === 'error' ? 'rgba(239,68,68,0.3)' : 'rgba(16,185,129,0.35)'}`,
+                                          color: stageUpdateFeedback.type === 'error' ? '#dc2626' : '#059669'
+                                        }}>
+                                          {stageUpdateFeedback.message}
+                                        </div>
+                                      )}
 
                                       <div>
                                         <textarea 
@@ -2913,7 +3334,7 @@ const TrackOrders: React.FC = () => {
                   <DollarSign size={20} color="#10b981" />
                   <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 800 }}>Record Order Payment</h3>
                 </div>
-                <button type="button" onClick={() => setPaymentModalOrder(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)' }}>
+                <button type="button" disabled={submittingPayment} onClick={() => setPaymentModalOrder(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)' }}>
                   <X size={18} />
                 </button>
               </div>
@@ -2970,6 +3391,32 @@ const TrackOrders: React.FC = () => {
                 </div>
 
                 <div>
+                  <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, marginBottom: '6px' }}>Payment Reference Image / Receipt</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      disabled={uploadingPaymentProof || submittingPayment}
+                      onClick={handlePickRecordPaymentProof}
+                      style={{ padding: '8px 12px', background: 'var(--bg-secondary)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer' }}
+                    >
+                      {uploadingPaymentProof ? 'Uploading...' : (paymentAttachment ? 'Replace Reference Image' : 'Attach Reference Image')}
+                    </button>
+                    {paymentAttachment && (
+                      <>
+                        <span style={{ fontSize: '0.8rem', color: '#059669', fontWeight: 600 }}>{paymentAttachment.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setPaymentAttachment(null)}
+                          style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(239,68,68,0.35)', background: 'rgba(239,68,68,0.08)', color: '#ef4444', fontSize: '0.75rem', fontWeight: 600, cursor: 'pointer' }}
+                        >
+                          Remove
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div>
                   <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, marginBottom: '6px' }}>Notes / Remarks</label>
                   <textarea
                     rows={2}
@@ -2981,7 +3428,7 @@ const TrackOrders: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '6px' }}>
-                  <button type="button" onClick={() => setPaymentModalOrder(null)} style={{ padding: '10px 18px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-secondary)', fontWeight: 600, cursor: 'pointer' }}>
+                  <button type="button" disabled={submittingPayment} onClick={() => setPaymentModalOrder(null)} style={{ padding: '10px 18px', background: 'var(--input-bg)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-secondary)', fontWeight: 600, cursor: 'pointer' }}>
                     Cancel
                   </button>
                   <button type="submit" disabled={submittingPayment} style={{ padding: '10px 22px', background: 'linear-gradient(135deg, #10b981, #059669)', color: 'white', border: 'none', borderRadius: '8px', fontWeight: 700, cursor: submittingPayment ? 'not-allowed' : 'pointer', opacity: submittingPayment ? 0.7 : 1 }}>
@@ -3140,6 +3587,7 @@ const TrackOrders: React.FC = () => {
                         <th style={{ padding: '8px 12px', textAlign: 'left' }}>Method</th>
                         <th style={{ padding: '8px 12px', textAlign: 'left' }}>Reference</th>
                         <th style={{ padding: '8px 12px', textAlign: 'right' }}>Amount (৳)</th>
+                        <th style={{ padding: '8px 12px', textAlign: 'left' }}>Proof</th>
                         <th style={{ padding: '8px 12px', textAlign: 'left' }}>Notes</th>
                       </tr>
                     </thead>
@@ -3149,10 +3597,22 @@ const TrackOrders: React.FC = () => {
                           <td style={{ padding: '10px 12px', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
                             {new Date(p.created_at).toLocaleString()}
                           </td>
-                          <td style={{ padding: '10px 12px', fontWeight: 600 }}>{p.payment_method || 'Cash'}</td>
-                          <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontSize: '0.8rem' }}>{p.reference_number || '—'}</td>
+                          <td style={{ padding: '10px 12px', fontWeight: 600 }}>{p.payment_method || 'CASH'}</td>
+                          <td style={{ padding: '10px 12px', fontFamily: 'monospace', fontSize: '0.8rem' }}>{p.reference || p.reference_number || '—'}</td>
                           <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700, color: '#059669' }}>
                             ৳{Number(p.amount || 0).toLocaleString()}
+                          </td>
+                          <td style={{ padding: '10px 12px', fontSize: '0.8rem' }}>
+                            {p.attachment_url ? (
+                              <a
+                                href={resolveImageSrc(p.attachment_url)}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ color: 'var(--accent-color)', fontWeight: 600, textDecoration: 'underline' }}
+                              >
+                                {p.attachment_name || 'View Proof'}
+                              </a>
+                            ) : '—'}
                           </td>
                           <td style={{ padding: '10px 12px', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>{p.notes || '—'}</td>
                         </tr>

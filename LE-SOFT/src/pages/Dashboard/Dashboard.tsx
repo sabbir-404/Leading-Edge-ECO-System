@@ -57,11 +57,16 @@ const Dashboard: React.FC = () => {
             // @ts-ignore
             const result = await window.electron.getDashboardStats();
             setStats(result || {});
+        } catch (e) { console.error('Failed to load dashboard stats:', e); }
+        try {
             // @ts-ignore
             const users = await window.electron.getUsers();
             const user = JSON.parse(localStorage.getItem('user') || 'null');
-            setChatUsers(users.filter((u: any) => u.id !== user?.id));
-        } catch (e) { console.error(e); }
+            setChatUsers(Array.isArray(users) ? users.filter((u: any) => u?.id !== user?.id) : []);
+        } catch (e) {
+            console.error('Failed to load users:', e instanceof Error ? e.message : String(e));
+            setChatUsers([]);
+        }
         setLoading(false);
     }, []);
 

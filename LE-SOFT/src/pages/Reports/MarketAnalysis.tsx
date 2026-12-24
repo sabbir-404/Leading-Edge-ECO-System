@@ -59,13 +59,22 @@ const MarketAnalysis: React.FC = () => {
     const handleAddUrl = async () => {
         if (!newCompName || !newCompUrl) return showToast('Fill all fields', 'error');
         if (!selectedProduct) return;
+        let safeUrl: URL;
+        try {
+            safeUrl = new URL(newCompUrl.trim());
+        } catch {
+            return showToast('Enter a valid http:// or https:// URL', 'error');
+        }
+        if (safeUrl.protocol !== 'http:' && safeUrl.protocol !== 'https:') {
+            return showToast('Only http:// and https:// URLs are supported', 'error');
+        }
 
         setIsAdding(true);
         try {
             const res = await window.electron.addCompetitorUrl?.({
                 product_id: selectedProduct.id,
                 competitor_name: newCompName,
-                url: newCompUrl
+                url: safeUrl.toString()
             });
             if (res.success) {
                 showToast('URL added!', 'success');
@@ -122,10 +131,12 @@ const MarketAnalysis: React.FC = () => {
         background: 'var(--card-bg)',
         borderRadius: '16px',
         border: '1px solid var(--border-color)',
-        padding: '1.5rem',
+        padding: '1.25rem',
         height: '100%',
+        minWidth: 0,
         display: 'flex',
-        flexDirection: 'column'
+        flexDirection: 'column',
+        boxSizing: 'border-box'
     };
 
     const inputStyle: React.CSSProperties = {
@@ -135,6 +146,7 @@ const MarketAnalysis: React.FC = () => {
         background: 'var(--input-bg)',
         color: 'var(--text-primary)',
         width: '100%',
+        boxSizing: 'border-box',
         outline: 'none',
         fontSize: '0.9rem'
     };
@@ -150,7 +162,7 @@ const MarketAnalysis: React.FC = () => {
     };
 
     return (
-        <div style={{ padding: '1rem', height: 'calc(100vh - 120px)', display: 'grid', gridTemplateColumns: '350px 1fr', gap: '1.5rem' }}>
+        <div style={{ padding: '1rem', minHeight: 'calc(100vh - 140px)', display: 'grid', gridTemplateColumns: 'minmax(220px, 300px) minmax(0, 1fr)', gap: '1.25rem' }}>
             
             {/* Left: Product List */}
             <div style={cardStyle}>
@@ -266,7 +278,7 @@ const MarketAnalysis: React.FC = () => {
                         </motion.div>
 
                         {/* URLs & Management */}
-                        <div style={{ display: 'grid', gridTemplateColumns: '400px 1fr', gap: '1.5rem' }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.25rem', minWidth: 0 }}>
                             <div style={cardStyle}>
                                 <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                                     <Globe size={18} className="text-secondary" />
@@ -300,7 +312,14 @@ const MarketAnalysis: React.FC = () => {
                                                 <div style={{ fontSize: '0.75rem', opacity: 0.5, whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden' }}>{url.url}</div>
                                             </div>
                                             <div style={{ display: 'flex', gap: '0.4rem' }}>
-                                                <button onClick={() => window.open(url.url, '_blank')} style={{ padding: '0.4rem', borderRadius: '6px', border: 'none', background: 'transparent', cursor: 'pointer', opacity: 0.6 }}><ExternalLink size={16} /></button>
+                                                <button onClick={() => {
+                                                    try {
+                                                        const parsed = new URL(url.url);
+                                                        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                                                            window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+                                                        }
+                                                    } catch {}
+                                                }} style={{ padding: '0.4rem', borderRadius: '6px', border: 'none', background: 'transparent', cursor: 'pointer', opacity: 0.6 }}><ExternalLink size={16} /></button>
                                                 <button onClick={() => handleDeleteUrl(url.id)} style={{ padding: '0.4rem', borderRadius: '6px', border: 'none', background: 'transparent', cursor: 'pointer', color: '#ef4444', opacity: 0.6 }}><Trash2 size={16} /></button>
                                             </div>
                                         </div>

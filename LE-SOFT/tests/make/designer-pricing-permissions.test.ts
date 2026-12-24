@@ -30,7 +30,7 @@ describe('MAKE designer price editing permissions', () => {
         actorSession: { userId: 7, username: 'staff', fullName: 'Staff', role, permissions: { set_make_cost_price: true, set_make_sale_price: true } }
       });
       expect(result.success).toBe(false);
-      expect(result.error).toContain('cannot change the order cost total');
+      expect(result.error).toMatch(/cannot edit order cost or sale prices/i);
     }
   });
 
@@ -43,6 +43,6 @@ describe('MAKE designer price editing permissions', () => {
     });
     expect(result.success).toBe(false);
     expect(result.error).toContain('cannot edit order cost prices');
-    expect(supabase.from).toHaveBeenCalledTimes(1);
+    expect(supabase.from).not.toHaveBeenCalled();
   });
 });

@@ -86,6 +86,7 @@ const MakeCustomerLedger: React.FC = () => {
   const [loading, setLoading] = useState(permitted);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
+  const [balanceFilter, setBalanceFilter] = useState<'all' | 'due' | 'settled'>('all');
 
   const load = useCallback(async () => {
     if (!permitted) return;
@@ -106,7 +107,15 @@ const MakeCustomerLedger: React.FC = () => {
   useAutoRefresh(['make_orders', 'make_order_payments'], load);
 
   const customers = useMemo(() => groupOrdersByCustomer(orders, canSeeFinancials), [orders, canSeeFinancials]);
-  const filtered = useMemo(() => filterLedgerCustomers(customers, search, canSeeContact), [customers, search, canSeeContact]);
+  const filtered = useMemo(() => {
+    const base = filterLedgerCustomers(customers, search, canSeeContact);
+    if (!canSeeFinancials || balanceFilter === 'all') return base;
+    if (balanceFilter === 'due') return base.filter(c => c.due > 0.005);
+    return base.filter(c => c.due <= 0.005);
+  }, [customers, search, canSeeContact, canSeeFinancials, balanceFilter]);
+  const totalOrderValue = useMemo(() => customers.reduce((sum, row) => sum + row.total, 0), [customers]);
+  const totalReceived = useMemo(() => customers.reduce((sum, row) => sum + row.received, 0), [customers]);
+  const totalDue = useMemo(() => customers.reduce((sum, row) => sum + row.due, 0), [customers]);
 
   return (
     <DashboardLayout title="MAKE Customer Ledger">
@@ -129,11 +138,44 @@ const MakeCustomerLedger: React.FC = () => {
             <section className="make-ledger-summary" aria-label="MAKE ledger summary">
               <article><span>MAKE customers</span><strong>{loading ? '…' : customers.length.toLocaleString()}</strong></article>
               <article><span>MAKE orders</span><strong>{loading ? '…' : orders.length.toLocaleString()}</strong></article>
-              {canSeeFinancials && <article><span>Outstanding balance</span><strong>{loading ? '…' : money(customers.reduce((sum, row) => sum + row.due, 0))}</strong></article>}
+              {canSeeFinancials && <article><span>Total order value</span><strong>{loading ? '…' : money(totalOrderValue)}</strong></article>}
+              {canSeeFinancials && <article><span>Total received</span><strong style={{ color: '#059669' }}>{loading ? '…' : money(totalReceived)}</strong></article>}
+              {canSeeFinancials && <article><span>Outstanding balance</span><strong style={{ color: totalDue > 0 ? '#dc2626' : '#059669' }}>{loading ? '…' : money(totalDue)}</strong></article>}
             </section>
 
             <section className="make-ledger-list-panel" aria-labelledby="make-ledger-list-title">
-              <div className="make-ledger-list-heading"><div><h2 id="make-ledger-list-title">MAKE customers</h2><p>Customer account totals include MAKE orders and payments only.</p></div><label className="make-ledger-search"><Search size={16} aria-hidden="true" /><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={canSeeContact ? 'Search customer, phone, or order' : 'Search customer or order'} aria-label="Search MAKE customer ledgers" /></label></div>
+              <div className="make-ledger-list-heading">
+                <div>
+                  <h2 id="make-ledger-list-title">MAKE customers</h2>
+                  <p>Customer account totals include MAKE orders and payments only.</p>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  {canSeeFinancials && (
+                    <div role="group" aria-label="Filter customers by balance" style={{ display: 'inline-flex', gap: '4px' }}>
+                      {(['all', 'due', 'settled'] as const).map(f => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setBalanceFilter(f)}
+                          style={{
+                            padding: '6px 10px',
+                            borderRadius: '999px',
+                            border: `1px solid ${balanceFilter === f ? 'var(--accent-color)' : 'var(--border-color)'}`,
+                            background: balanceFilter === f ? 'rgba(232,95,0,0.12)' : 'transparent',
+                            color: balanceFilter === f ? 'var(--accent-color)' : 'var(--text-secondary)',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {f === 'all' ? 'All' : f === 'due' ? 'Balance Due' : 'Settled'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <label className="make-ledger-search"><Search size={16} aria-hidden="true" /><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={canSeeContact ? 'Search customer, phone, or order' : 'Search customer or order'} aria-label="Search MAKE customer ledgers" /></label>
+                </div>
+              </div>
               {loading ? <div className="make-ledger-state">Loading customer ledgers…</div> : filtered.length === 0 ? <div className="make-ledger-state"><UserRound size={24} /><strong>{search ? 'No matching customers' : 'No MAKE customer orders yet'}</strong><span>{search ? 'Try a different customer or order number.' : 'Customer accounts will appear after a MAKE order is recorded.'}</span></div> : (
                 <div className="make-ledger-customer-list">
                   {filtered.map((customer) => (

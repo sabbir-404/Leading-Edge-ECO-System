@@ -7,6 +7,7 @@ const PRODUCTION_HOSTS = new Set([
     '192.168.1.14',
     'db.lenas.me',
     'storage.lenas.me',
+    'auth.lenas.me',
 ]);
 
 /** Resolve an explicit app environment, defaulting test runners to an isolated mode. */

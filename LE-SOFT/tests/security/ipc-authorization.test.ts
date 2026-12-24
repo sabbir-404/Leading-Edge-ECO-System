@@ -55,7 +55,9 @@ vi.mock('../../electron/supabase', () => {
     return {
         default: {
             from: vi.fn().mockReturnValue(mockQueryBuilder),
-            rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+            rpc: vi.fn().mockImplementation((name: string) => name === 'erp_create_quotation_atomic'
+                ? { data: { success: true, id: 101, quote_number: 'Q-2026-101' }, error: null }
+                : { data: null, error: null }),
             channel: vi.fn().mockReturnValue({
                 send: vi.fn().mockResolvedValue({}),
             }),
@@ -67,7 +69,9 @@ vi.mock('../../electron/supabase', () => {
         },
         supabase: {
             from: vi.fn().mockReturnValue(mockQueryBuilder),
-            rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+            rpc: vi.fn().mockImplementation((name: string) => name === 'erp_create_quotation_atomic'
+                ? { data: { success: true, id: 101, quote_number: 'Q-2026-101' }, error: null }
+                : { data: null, error: null }),
             channel: vi.fn().mockReturnValue({
                 send: vi.fn().mockResolvedValue({}),
             }),
@@ -1034,6 +1038,7 @@ describe('Security Audit Phase 1 — IPC Authentication & Authorization Boundari
                     role: 'operator',
                     full_name: 'Verified Real User',
                 });
+                SessionManager.setOperatorSessionToken('mock_valid_operator_token_1234567890abcdef');
 
                 // Test send-notification: sender_id must be session.id (77), not spoofed senderId
                 const notifyHandler = ipcHandlers.get('send-notification');
@@ -1058,6 +1063,7 @@ describe('Security Audit Phase 1 — IPC Authentication & Authorization Boundari
                 const quoteRes = await quoteHandler!({}, {
                     quoteDate: '2026-01-01',
                     grandTotal: 100,
+                    items: [{ itemName: 'Sample Chair', qty: 1, unit: 'pcs', rate: 100 }],
                     preparedBy: 'Fake CEO',
                     preparedByRole: 'superadmin',
                 });

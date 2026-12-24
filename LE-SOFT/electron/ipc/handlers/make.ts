@@ -25,6 +25,16 @@ import { MakeVersionService } from '../../services/make/MakeVersionService';
 import { isAllowedNonProductionEndpoint, isLoopbackEndpoint, isNonProductionEnvironment } from '../../runtime-environment';
 import { MakeCadService } from '../../services/make/MakeCadService';
 import { MakeSearchService } from '../../services/make/MakeSearchService';
+import {
+    canViewCostPriceForSession,
+    canViewSalePriceForSession,
+    departmentLabelMain,
+    exportOrPrintPartsWorksheetHtml,
+    isSessionMainFactoryManager,
+    renderMainWorksheetHtml,
+    stripUnauthorizedProductFields,
+    type DesktopPartDept,
+} from '../../services/make/MakeProductPartsIpcHelpers';
 import { isMissingOptionalProductAttributeLinkError, mergeLinkedProductAttributes } from '../../services/make/CatalogAttributeResolver';
 import { DurableUploadService } from '../../services/media/DurableUploadService';
 import { decryptRows, decryptObject } from '../../field-encryption';
@@ -51,6 +61,141 @@ import {
     DecideProductionApprovalSchema,
     RecordOrderPaymentSchema
 } from '../schemas/make.schema';
+
+function quotePostgrestFilterValue(value: unknown): string {
+    const clean = String(value ?? '')
+        .replace(/[\0\r\n]/g, '')
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"');
+    return `"${clean}"`;
+}
+
+function escapeIlikeTerm(value: unknown): string {
+    return String(value ?? '').replace(/[\0\r\n]/g, '').replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+/**
+ * Normalize internal TrueNAS Tailscale/LAN storage URLs to the canonical public
+ * storage origin in production so attachments uploaded from Desktop render
+ * cleanly in both LE-SOFT Desktop (off-Tailscale) and the Hostinger Portal.
+ */
+export function toCanonicalProductionStorageUrl(url: string | null | undefined): string {
+    if (!url || typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (!trimmed) return '';
+    if (isNonProductionEnvironment()) return trimmed;
+    return trimmed
+        .replace(/^http:\/\/192\.168\.\d+\.\d+:(?:8080|8081)(?=\/files\/)/i, 'https://storage.lenas.me')
+        .replace(/^http:\/\/100\.\d+\.\d+\.\d+:(?:8080|8081)(?=\/files\/)/i, 'https://storage.lenas.me')
+        .replace(/^http:\/\/localhost:(?:8080|8081)(?=\/files\/)/i, 'https://storage.lenas.me')
+        .replace(/^http:\/\/127\.0\.0\.1:(?:8080|8081)(?=\/files\/)/i, 'https://storage.lenas.me');
+}
+
+/**
+ * Strict role-based visibility check for restricted technical product drawings.
+ * Matrix:
+ *  - Salesman: DENIED (false)
+ *  - Furniture Designer: ALLOWED (true)
+ *  - Factory Manager: ALLOWED (true)
+ *  - Admin / Superadmin / Manager: ALLOWED (true)
+ */
+export function canViewTechnicalDrawingsSession(session: UserSession | null | undefined): boolean {
+    if (!session) return false;
+    const role = (session.role || '').toLowerCase().trim();
+    if (['admin', 'superadmin', 'manager'].includes(role)) return true;
+    if (['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)) return true;
+    if (['factory_manager', 'factory manager', 'make_factory_manager', 'factory'].includes(role)) return true;
+    return false;
+}
+
+/**
+ * Checks whether a storage reference belongs to a restricted technical drawing
+ * folder (catalog blueprints, catalog product drawings, item drawings).
+ */
+export function isRestrictedTechnicalDrawingPath(ref: string | null | undefined): boolean {
+    if (!ref || typeof ref !== 'string') return false;
+    const normalized = ref.toLowerCase();
+    return (
+        normalized.includes('/make-catalog/blueprints/') ||
+        normalized.includes('/make-catalog/product-drawings/') ||
+        normalized.includes('make-catalog/blueprints/') ||
+        normalized.includes('make-catalog/product-drawings/') ||
+        normalized.includes('/technical-drawings/') ||
+        normalized.includes('technical-drawings/') ||
+        /\/items\/\d+\//.test(normalized)
+    );
+}
+
+/**
+ * Builds canonical, non-duplicated manufacturing specifications for an order item
+ * using existing order-item and linked catalog records without inventing missing values.
+ */
+export function buildItemManufacturingInfo(
+    item: any,
+    product?: any | null,
+    catalogSpec?: any | null,
+    catalogSize?: any | null,
+    catalogColor?: any | null,
+    resolvedDrawings: Array<{ path: string; name: string; url: string; isPending?: boolean; source?: string }> = [],
+    canViewDrawings = false
+) {
+    const clean = (val: unknown): string => (typeof val === 'string' ? val.trim() : '');
+    const quantityNum = Number(item?.quantity);
+    const quantity = Number.isFinite(quantityNum) && quantityNum > 0 ? quantityNum : null;
+
+    // Dimensions: prefer order-item custom/explicit dimensions, fallback to linked catalog size with units preserved.
+    let dimensions = clean(item?.custom_dimensions) || clean(item?.custom_size) || clean(item?.dimensions_text) || clean(item?.size_label);
+    if (!dimensions && catalogSize) {
+        const fromLabel = clean(catalogSize.size_label);
+        if (fromLabel) {
+            dimensions = fromLabel;
+        } else {
+            const parts = [catalogSize.length, catalogSize.width, catalogSize.height]
+                .filter((v: any) => v !== null && v !== undefined && Number(v) > 0)
+                .map((v: any) => String(Number(v)));
+            const unit = clean(catalogSize.unit) || 'mm';
+            if (parts.length > 0) {
+                dimensions = `${parts.join(' × ')} ${unit}`;
+            } else if (catalogSize.diameter && Number(catalogSize.diameter) > 0) {
+                dimensions = `Ø ${Number(catalogSize.diameter)} ${unit}`;
+            }
+        }
+    }
+
+    const colorName = clean(item?.color_name) || clean(catalogColor?.color_name) || null;
+    const colorCode = clean(item?.color_code) || clean(catalogColor?.color_code) || null;
+
+    // Quality / material / finish: merge non-duplicated existing values from item + linked spec + product description.
+    const qualityParts: string[] = [];
+    const pushUnique = (txt: string) => {
+        const t = txt.trim();
+        if (!t) return;
+        const lower = t.toLowerCase();
+        if (!qualityParts.some((existing) => existing.toLowerCase() === lower || existing.toLowerCase().includes(lower))) {
+            qualityParts.push(t);
+        }
+    };
+    const itemSpecName = clean(item?.spec_name) || clean(catalogSpec?.spec_name);
+    const itemSpecDetails = clean(item?.spec_details) || clean(catalogSpec?.spec_details);
+    const prodDesc = clean(product?.description);
+    pushUnique(itemSpecName);
+    pushUnique(itemSpecDetails);
+    pushUnique(prodDesc);
+
+    return {
+        product_id: item?.product_id ?? product?.id ?? null,
+        product_code: clean(item?.product_code) || clean(product?.product_code) || null,
+        product_name: clean(item?.product_name) || clean(product?.product_name) || 'Unnamed Product',
+        quantity,
+        dimensions: dimensions || null,
+        is_customized: Boolean(item?.is_customized || clean(item?.custom_dimensions) || clean(item?.custom_size)),
+        color_name: colorName,
+        color_code: colorCode,
+        quality_spec: qualityParts.length > 0 ? qualityParts.join(' — ') : null,
+        can_view_technical_drawings: Boolean(canViewDrawings),
+        technical_drawings: canViewDrawings ? resolvedDrawings : []
+    };
+}
 
 function executeMakeRead<T = any>(
     queryFn: (client: any) => Promise<{ data: T | null; error: any }>,
@@ -1013,30 +1158,17 @@ export function registerMakeHandlers(): void {
 
     /**
      * Verifies if the session user has permissions to view cost prices of products.
+     * BUG-D1 Fix: Delegates to authoritative session policy (denies Salesman/Salesperson & Departmental Managers).
      */
     function canViewCostPriceSession(session: UserSession): boolean {
-        const role = (session.role || '').toLowerCase();
-        if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
-        if (session.permissions && session.permissions['view_product_cost_price'] !== undefined) {
-            return !!session.permissions['view_product_cost_price'];
-        }
-        if (['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role)) return true;
-        if (['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)) return true;
-        return !!(session.permissions && (session.permissions['view_product_cost_price'] || session.permissions['view_cost_price'] || session.permissions['set_make_cost_price']));
+        return canViewCostPriceForSession(session);
     }
 
     /**
      * Verifies if the session user has permissions to view sale prices of products.
      */
     function canViewSalePriceSession(session: UserSession): boolean {
-        const role = (session.role || '').toLowerCase();
-        if (role === 'admin' || role === 'superadmin' || role === 'manager') return true;
-        if (['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role)) return false;
-        if (session.permissions && session.permissions['view_product_sale_price'] !== undefined) {
-            return !!session.permissions['view_product_sale_price'];
-        }
-        if (['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)) return true;
-        return false;
+        return canViewSalePriceForSession(session);
     }
 
     function canRecordMakePayment(session: UserSession): boolean {
@@ -1263,19 +1395,52 @@ export function registerMakeHandlers(): void {
      * Guarantees that parsed upload IDs cannot bypass path authorization,
      * unassociated buffered uploads cannot be signed, and NAS URLs require exact hostnames.
      */
-    async function isAuthorizedAttachment(rawRef: string, _session: UserSession): Promise<{
+    async function isAuthorizedAttachment(rawRef: string, session: UserSession): Promise<{
         authorized: boolean;
         canonicalKey?: string;
         isNas?: boolean;
         isLocalPending?: boolean;
         error?: string;
     }> {
+        if (!session || !canViewMakeOrders(session)) {
+            return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
+        }
         if (!rawRef || typeof rawRef !== 'string' || !rawRef.trim()) {
             return { authorized: false, error: 'Empty or invalid attachment reference' };
         }
         // Reject path traversal, control chars, null bytes
         if (hasPathTraversal(rawRef) || rawRef.includes('\0') || rawRef.includes('%00')) {
             return { authorized: false, error: 'Path traversal or illegal characters detected' };
+        }
+
+        const canAccessOrderRow = async (orderRow: any, isInvoiceRef = false): Promise<boolean> => {
+            if (!orderRow || !orderRow.id) return false;
+            if (isFactoryRole(session)) {
+                if (isInvoiceRef) return false;
+                if (orderRow.approval_status && orderRow.approval_status !== 'sales_approved') return false;
+                if (Number(orderRow.amount_due || 0) > 0 && orderRow.admin_approval_status !== 'approved') return false;
+            }
+            if (isSalespersonSession(session)) {
+                return Number(orderRow.salesman_id) === Number(session.userId);
+            }
+            return true;
+        };
+
+        const resolveAndAuthorizeOrderId = async (orderId: number | string | null | undefined, isInvoiceRef = false): Promise<boolean> => {
+            const numericId = Number(orderId);
+            if (!Number.isFinite(numericId) || numericId <= 0) return false;
+            if (!isSalespersonSession(session) && !isFactoryRole(session)) return true;
+            const { data: orderRow } = await supabase
+                .from('make_orders')
+                .select('id, salesman_id, approval_status, admin_approval_status, amount_due')
+                .eq('id', numericId)
+                .maybeSingle();
+            return canAccessOrderRow(orderRow, isInvoiceRef);
+        };
+
+        const allowTechnicalDrawings = canViewTechnicalDrawingsSession(session);
+        if (!allowTechnicalDrawings && isRestrictedTechnicalDrawingPath(rawRef)) {
+            return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
         }
 
         const uploadService = DurableUploadService.getInstance();
@@ -1286,30 +1451,39 @@ export function registerMakeHandlers(): void {
             if (db) {
                 try {
                     const row = db.prepare(`
-                        SELECT id, entity_type, entity_id, status FROM durable_uploads
+                        SELECT id, entity_type, entity_id, status, field_name FROM durable_uploads
                         WHERE remote_url_nas = ?
                     `).get(rawRef) as any;
                     if (row && (row.entity_type === 'make_orders' || row.entity_type === 'make_order_items') && row.entity_id) {
                         if (row.entity_type === 'make_orders') {
                             const { data: order } = await supabase.from('make_orders')
-                                .select('id, pdf_urls, invoice_attachment_urls')
+                                .select('id, salesman_id, approval_status, admin_approval_status, amount_due, pdf_urls, invoice_attachment_urls, current_stage_photo')
                                 .eq('id', row.entity_id)
                                 .maybeSingle();
                             if (order) {
                                 const pdfs = Array.isArray(order.pdf_urls) ? order.pdf_urls : [];
                                 const invs = Array.isArray(order.invoice_attachment_urls) ? order.invoice_attachment_urls : [];
-                                if (pdfs.includes(rawRef) || invs.includes(rawRef)) {
+                                const inPdfs = pdfs.some((p: string) => isMatchingAttachment(p, rawRef));
+                                const inInvs = invs.some((p: string) => isMatchingAttachment(p, rawRef));
+                                const inStage = order.current_stage_photo ? isMatchingAttachment(order.current_stage_photo, rawRef) : false;
+                                if (!allowTechnicalDrawings && inPdfs && !inInvs) {
+                                    return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                                }
+                                if ((inPdfs || inInvs || (inStage && allowTechnicalDrawings)) && await canAccessOrderRow(order, inInvs && !inPdfs && !inStage)) {
                                     return { authorized: true, canonicalKey: rawRef, isNas: true };
                                 }
                             }
                         } else if (row.entity_type === 'make_order_items') {
+                            if (!allowTechnicalDrawings) {
+                                return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                            }
                             const { data: item } = await supabase.from('make_order_items')
-                                .select('id, technical_drawing_url, pdf_urls')
+                                .select('id, order_id, technical_drawing_url, pdf_urls')
                                 .eq('id', row.entity_id)
                                 .maybeSingle();
                             if (item) {
                                 const pdfs = Array.isArray(item.pdf_urls) ? item.pdf_urls : [];
-                                if (item.technical_drawing_url === rawRef || pdfs.includes(rawRef)) {
+                                if ((isMatchingAttachment(item.technical_drawing_url || '', rawRef) || pdfs.some((p: string) => isMatchingAttachment(p, rawRef))) && await resolveAndAuthorizeOrderId(item.order_id, false)) {
                                     return { authorized: true, canonicalKey: rawRef, isNas: true };
                                 }
                             }
@@ -1319,27 +1493,85 @@ export function registerMakeHandlers(): void {
             }
 
             try {
-                const { data: matchedOrders } = await supabase.from('make_orders').select('id, pdf_urls, invoice_attachment_urls');
+                let q = supabase.from('make_orders')
+                    .select('id, salesman_id, approval_status, admin_approval_status, amount_due, pdf_urls, invoice_attachment_urls, current_stage_photo')
+                    .order('id', { ascending: false })
+                    .limit(500);
+                if (isSalespersonSession(session)) {
+                    q = q.eq('salesman_id', Number(session.userId));
+                }
+                const { data: matchedOrders } = await q;
                 if (Array.isArray(matchedOrders)) {
-                    const found = matchedOrders.some((o: any) => {
+                    for (const o of matchedOrders) {
                         const pdfs = Array.isArray(o.pdf_urls) ? o.pdf_urls : [];
                         const invs = Array.isArray(o.invoice_attachment_urls) ? o.invoice_attachment_urls : [];
-                        return pdfs.includes(rawRef) || invs.includes(rawRef);
-                    });
-                    if (found) return { authorized: true, canonicalKey: rawRef, isNas: true };
+                        const inPdfs = pdfs.some((p: string) => isMatchingAttachment(p, rawRef));
+                        const inInvs = invs.some((p: string) => isMatchingAttachment(p, rawRef));
+                        const inStage = o.current_stage_photo ? isMatchingAttachment(o.current_stage_photo, rawRef) : false;
+                        if (!allowTechnicalDrawings && inPdfs && !inInvs) {
+                            return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                        }
+                        if ((inPdfs || inInvs || (inStage && allowTechnicalDrawings)) && await canAccessOrderRow(o, inInvs && !inPdfs && !inStage)) {
+                            return { authorized: true, canonicalKey: rawRef, isNas: true };
+                        }
+                    }
                 }
             } catch {}
 
             try {
-                const { data: matchedItems } = await supabase.from('make_order_items').select('id, technical_drawing_url, pdf_urls');
+                const { data: matchedItems } = await supabase.from('make_order_items')
+                    .select('id, order_id, technical_drawing_url, pdf_urls')
+                    .order('id', { ascending: false })
+                    .limit(500);
                 if (Array.isArray(matchedItems)) {
-                    const found = matchedItems.some((it: any) => {
+                    for (const it of matchedItems) {
                         const pdfs = Array.isArray(it.pdf_urls) ? it.pdf_urls : [];
-                        return it.technical_drawing_url === rawRef || pdfs.includes(rawRef);
-                    });
-                    if (found) return { authorized: true, canonicalKey: rawRef, isNas: true };
+                        const matchedItemDrawing = isMatchingAttachment(it.technical_drawing_url || '', rawRef) || pdfs.some((p: string) => isMatchingAttachment(p, rawRef));
+                        if (matchedItemDrawing) {
+                            if (!allowTechnicalDrawings) {
+                                return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                            }
+                            if (await resolveAndAuthorizeOrderId(it.order_id, false)) {
+                                return { authorized: true, canonicalKey: rawRef, isNas: true };
+                            }
+                        }
+                    }
                 }
             } catch {}
+
+            // Check stage history photos and linked catalog product technical drawings for authorized roles
+            if (allowTechnicalDrawings) {
+                try {
+                    const { data: matchedUpdates } = await supabase.from('make_order_updates')
+                        .select('id, order_id, photo_url, photo_urls')
+                        .order('id', { ascending: false })
+                        .limit(500);
+                    if (Array.isArray(matchedUpdates)) {
+                        for (const u of matchedUpdates) {
+                            const photos = [u.photo_url, ...(Array.isArray(u.photo_urls) ? u.photo_urls : [])].filter(Boolean);
+                            if (photos.some((p: string) => isMatchingAttachment(p, rawRef)) && await resolveAndAuthorizeOrderId(u.order_id, false)) {
+                                return { authorized: true, canonicalKey: rawRef, isNas: true };
+                            }
+                        }
+                    }
+                } catch {}
+
+                try {
+                    const { data: matchedProducts } = await supabase.from('make_products')
+                        .select('id, blueprint_url, product_drawing_url')
+                        .limit(1000);
+                    if (Array.isArray(matchedProducts)) {
+                        for (const p of matchedProducts) {
+                            if (
+                                (p.blueprint_url && isMatchingAttachment(p.blueprint_url, rawRef)) ||
+                                (p.product_drawing_url && isMatchingAttachment(p.product_drawing_url, rawRef))
+                            ) {
+                                return { authorized: true, canonicalKey: rawRef, isNas: true };
+                            }
+                        }
+                    }
+                } catch {}
+            }
 
             return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
         }
@@ -1350,10 +1582,26 @@ export function registerMakeHandlers(): void {
                 try {
                     const rawClean = rawRef.replace(/^file:\/\/\/?/, '');
                     const row = db.prepare(`
-                        SELECT id, local_path, status FROM durable_uploads
+                        SELECT id, local_path, status, entity_type, entity_id, field_name FROM durable_uploads
                         WHERE local_path = ? OR local_path LIKE ?
                     `).get(rawClean, `%${rawClean}%`) as any;
                     if (row && row.status === 'staged_local' && fs.existsSync(row.local_path)) {
+                        if (row.entity_type === 'make_orders' && row.entity_id) {
+                            if (!allowTechnicalDrawings && row.field_name !== 'invoice_attachment_urls') {
+                                return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                            }
+                            const allowed = await resolveAndAuthorizeOrderId(row.entity_id, row.field_name === 'invoice_attachment_urls');
+                            if (!allowed) return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
+                        } else if (row.entity_type === 'make_order_items' && row.entity_id) {
+                            if (!allowTechnicalDrawings) {
+                                return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                            }
+                            const { data: item } = await supabase.from('make_order_items').select('order_id').eq('id', row.entity_id).maybeSingle();
+                            const allowed = await resolveAndAuthorizeOrderId(item?.order_id, false);
+                            if (!allowed) return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
+                        } else if (isSalespersonSession(session) || isFactoryRole(session)) {
+                            return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
+                        }
                         return { authorized: true, canonicalKey: rawRef, isLocalPending: true };
                     }
                 } catch {}
@@ -1388,27 +1636,34 @@ export function registerMakeHandlers(): void {
 
                     if (row.entity_type === 'make_orders') {
                         const { data: order } = await supabase.from('make_orders')
-                            .select('id, pdf_urls, invoice_attachment_urls')
+                            .select('id, salesman_id, approval_status, admin_approval_status, amount_due, pdf_urls, invoice_attachment_urls')
                             .eq('id', row.entity_id)
                             .maybeSingle();
 
                         if (order) {
                             const pdfs = Array.isArray(order.pdf_urls) ? order.pdf_urls : [];
                             const invs = Array.isArray(order.invoice_attachment_urls) ? order.invoice_attachment_urls : [];
-                            const allRefs = [...pdfs, ...invs].filter(Boolean);
-                            const matches = allRefs.some((r: string) => {
+                            const matchRef = (r: string) => {
                                 const can = extractCanonicalSupabaseKey(r);
                                 return r === rawRef || r === fullKey || r === objectPath || (can && can.objectPath === objectPath);
-                            });
-                            if (matches) {
+                            };
+                            const inPdfs = pdfs.filter(Boolean).some(matchRef);
+                            const inInvs = invs.filter(Boolean).some(matchRef);
+                            if (!allowTechnicalDrawings && inPdfs && !inInvs) {
+                                return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                            }
+                            if ((inPdfs || inInvs) && await canAccessOrderRow(order, inInvs && !inPdfs)) {
                                 return { authorized: true, canonicalKey: objectPath };
                             }
                         }
-                        // Claimed order does not exist or does not contain this attachment key
+                        // Claimed order does not exist, lacks permission, or does not contain this attachment key
                         return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
                     } else if (row.entity_type === 'make_order_items') {
+                        if (!allowTechnicalDrawings) {
+                            return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                        }
                         const { data: item } = await supabase.from('make_order_items')
-                            .select('id, technical_drawing_url, pdf_urls')
+                            .select('id, order_id, technical_drawing_url, pdf_urls')
                             .eq('id', row.entity_id)
                             .maybeSingle();
 
@@ -1419,11 +1674,11 @@ export function registerMakeHandlers(): void {
                                 const can = extractCanonicalSupabaseKey(r);
                                 return r === rawRef || r === fullKey || r === objectPath || (can && can.objectPath === objectPath);
                             });
-                            if (matches) {
+                            if (matches && await resolveAndAuthorizeOrderId(item.order_id, false)) {
                                 return { authorized: true, canonicalKey: objectPath };
                             }
                         }
-                        // Claimed item does not exist or does not contain this attachment key
+                        // Claimed item does not exist, lacks permission, or does not contain this attachment key
                         return { authorized: false, error: 'Forbidden: Attachment is unassociated or access is unauthorized.' };
                     }
                 }
@@ -1436,38 +1691,53 @@ export function registerMakeHandlers(): void {
             if (orderMatch) {
                 const candidateOrderId = parseInt(orderMatch[1], 10);
                 const { data: order } = await supabase.from('make_orders')
-                    .select('id, pdf_urls, invoice_attachment_urls')
+                    .select('id, salesman_id, approval_status, admin_approval_status, amount_due, pdf_urls, invoice_attachment_urls')
                     .eq('id', candidateOrderId)
                     .maybeSingle();
 
                 if (order) {
                     const pdfs = Array.isArray(order.pdf_urls) ? order.pdf_urls : [];
                     const invs = Array.isArray(order.invoice_attachment_urls) ? order.invoice_attachment_urls : [];
-                    const allRefs = [...pdfs, ...invs].filter(Boolean);
-                    const matches = allRefs.some(r => {
+                    const matchRef = (r: string) => {
                         const can = extractCanonicalSupabaseKey(r);
                         return r === rawRef || r === fullKey || r === objectPath || (can && can.objectPath === objectPath);
-                    });
-                    if (matches) {
+                    };
+                    const inPdfs = pdfs.filter(Boolean).some(matchRef);
+                    const inInvs = invs.filter(Boolean).some(matchRef);
+                    if (!allowTechnicalDrawings && inPdfs && !inInvs) {
+                        return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                    }
+                    if ((inPdfs || inInvs) && await canAccessOrderRow(order, inInvs && !inPdfs)) {
                         return { authorized: true, canonicalKey: objectPath };
                     }
                 }
             }
 
-            const { data: matchedOrders } = await supabase.from('make_orders')
-                .select('id, pdf_urls, invoice_attachment_urls');
+            let ordersQuery = supabase.from('make_orders')
+                .select('id, salesman_id, approval_status, admin_approval_status, amount_due, pdf_urls, invoice_attachment_urls')
+                .order('id', { ascending: false })
+                .limit(500);
+            if (isSalespersonSession(session)) {
+                ordersQuery = ordersQuery.eq('salesman_id', Number(session.userId));
+            }
+            const { data: matchedOrders } = await ordersQuery;
 
             if (Array.isArray(matchedOrders)) {
-                const found = matchedOrders.some((o: any) => {
+                for (const o of matchedOrders) {
                     const pdfs = Array.isArray(o.pdf_urls) ? o.pdf_urls : [];
                     const invs = Array.isArray(o.invoice_attachment_urls) ? o.invoice_attachment_urls : [];
-                    return [...pdfs, ...invs].filter(Boolean).some((r: string) => {
+                    const matchRef = (r: string) => {
                         const can = extractCanonicalSupabaseKey(r);
                         return r === rawRef || r === fullKey || r === objectPath || (can && can.objectPath === objectPath);
-                    });
-                });
-                if (found) {
-                    return { authorized: true, canonicalKey: objectPath };
+                    };
+                    const inPdfs = pdfs.filter(Boolean).some(matchRef);
+                    const inInvs = invs.filter(Boolean).some(matchRef);
+                    if (!allowTechnicalDrawings && inPdfs && !inInvs) {
+                        return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                    }
+                    if ((inPdfs || inInvs) && await canAccessOrderRow(o, inInvs && !inPdfs)) {
+                        return { authorized: true, canonicalKey: objectPath };
+                    }
                 }
             }
         } catch (err: any) {
@@ -1477,19 +1747,26 @@ export function registerMakeHandlers(): void {
         // (c) Verify in remote database make_order_items (for attachments not in local upload queue)
         try {
             const { data: matchedItems } = await supabase.from('make_order_items')
-                .select('id, technical_drawing_url, pdf_urls');
+                .select('id, order_id, technical_drawing_url, pdf_urls')
+                .order('id', { ascending: false })
+                .limit(500);
 
             if (Array.isArray(matchedItems)) {
-                const found = matchedItems.some((it: any) => {
+                for (const it of matchedItems) {
                     const pdfs = Array.isArray(it.pdf_urls) ? it.pdf_urls : [];
                     const itemRefs = [it.technical_drawing_url, ...pdfs].filter(Boolean);
-                    return itemRefs.some((r: string) => {
+                    const matches = itemRefs.some((r: string) => {
                         const can = extractCanonicalSupabaseKey(r);
                         return r === rawRef || r === fullKey || r === objectPath || (can && can.objectPath === objectPath);
                     });
-                });
-                if (found) {
-                    return { authorized: true, canonicalKey: objectPath };
+                    if (matches) {
+                        if (!allowTechnicalDrawings) {
+                            return { authorized: false, error: 'Forbidden: Salesmen are not permitted to view or download restricted technical drawings.' };
+                        }
+                        if (await resolveAndAuthorizeOrderId(it.order_id, false)) {
+                            return { authorized: true, canonicalKey: objectPath };
+                        }
+                    }
                 }
             }
         } catch (err: any) {
@@ -1604,35 +1881,41 @@ export function registerMakeHandlers(): void {
                 return { success: false, error: 'Arbitrary filesystem paths are rejected. Use makePickAndUploadStagePhoto.' };
             }
 
-            let finalPhotoUrl = parsed.photoUrl || null;
+            const canonicalPhotoUrls = Array.from(new Set(
+                [parsed.photoUrl, ...(Array.isArray(parsed.photoUrls) ? parsed.photoUrls : [])]
+                    .map((u) => toCanonicalProductionStorageUrl(u))
+                    .filter(Boolean)
+            ));
+            let finalPhotoUrl = canonicalPhotoUrls[0] || null;
 
-            // Safe in-memory Base64 upload if provided from camera/canvas
+            // Safe in-memory Base64 upload if provided from camera/canvas (fails closed on invalid bytes or upload error)
             if (!finalPhotoUrl && parsed.photoBase64) {
-                try {
-                    const matches = parsed.photoBase64.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-                    if (matches && matches.length === 3) {
-                        const mimeType = matches[1];
-                        const ext = mimeType.split('/')[1] || 'jpg';
-                        const fileBuffer = Buffer.from(matches[2], 'base64');
-                        const fileName = `stage_${Date.now()}.${ext}`;
-
-                        const magicCheck = MakeCadService.validateBufferMagicBytes(fileBuffer, ext);
-                        if (magicCheck.isValid) {
-                            const uploadResult = await MakeCadService.uploadValidatedBuffer(
-                                fileBuffer,
-                                fileName,
-                                mimeType,
-                                `make-order-files/${parsed.orderId}/stages`,
-                                { entityType: 'make_orders', entityId: parsed.orderId, fieldName: 'current_stage_photo' }
-                            );
-                            if (uploadResult.success || uploadResult.isPendingUpload) {
-                                finalPhotoUrl = uploadResult.durableKey || uploadResult.publicUrl || null;
-                            }
-                        }
-                    }
-                } catch (b64Err) {
-                    console.error('[MAKE IPC] Base64 upload failed:', b64Err);
+                const matches = parsed.photoBase64.match(/^data:([A-Za-z0-9.+\/-]+);base64,(.+)$/);
+                if (!matches || matches.length !== 3) {
+                    return { success: false, error: 'Invalid stage image payload format.' };
                 }
+                const mimeType = matches[1];
+                const ext = (mimeType.split('/')[1] || 'jpg').toLowerCase().replace('jpeg', 'jpg');
+                const fileBuffer = Buffer.from(matches[2], 'base64');
+                const fileName = `stage_${Date.now()}.${ext}`;
+                const validation = MakeCadService.validateBuffer(fileBuffer, fileName, 'photo');
+                if (!validation.isValid) {
+                    return { success: false, error: validation.error || 'Selected stage image failed content validation.' };
+                }
+                const uploadResult = await MakeCadService.uploadValidatedBuffer(
+                    validation.fileBuffer,
+                    validation.sanitizedFileName,
+                    validation.mimeType,
+                    `make-order-files/${parsed.orderId}/stages`
+                );
+                if (!uploadResult.success && !uploadResult.isPendingUpload) {
+                    return { success: false, error: uploadResult.error || 'Failed to upload stage image to storage.' };
+                }
+                finalPhotoUrl = toCanonicalProductionStorageUrl(uploadResult.publicUrl || uploadResult.durableKey || null) || null;
+                if (!finalPhotoUrl) {
+                    return { success: false, error: 'Stage image upload succeeded without returning a persistent storage reference.' };
+                }
+                canonicalPhotoUrls.unshift(finalPhotoUrl);
             }
 
             const result = await MakeProductionService.advanceOrderStage({
@@ -1640,6 +1923,7 @@ export function registerMakeHandlers(): void {
                 targetStage: parsed.stage,
                 note: parsed.note,
                 photoUrl: finalPhotoUrl,
+                photoUrls: canonicalPhotoUrls,
                 actorName: session.fullName || session.username,
                 actorRole: session.role,
                 actorUserId: session.userId,
@@ -1712,12 +1996,12 @@ export function registerMakeHandlers(): void {
     // ── 5B. Safe Order Cancellation (Auditable, Non-Destructive) ─────────────
     ipcMain.handle('make-cancel-order', async (_e, rawPayload: any) => {
         try {
-            const session = requireSession();
+            requireSession();
             const parsed = CancelMakeOrderSchema.parse(rawPayload);
             return await MakeOrderService.cancelOrder({
                 orderId: Number(parsed.orderId),
                 reason: parsed.reason,
-                actorSession: session,
+                idempotencyKey: parsed.idempotencyKey,
                 expectedUpdatedAt: parsed.expectedUpdatedAt ?? parsed.expected_updated_at ?? null,
                 expectedVersion: parsed.expectedVersion ?? parsed.expected_version ?? null
             });
@@ -1749,6 +2033,17 @@ export function registerMakeHandlers(): void {
             const session = requireSession();
             if (!canModifyMakeOrder(session)) {
                 throw new Error('Forbidden: Session lacks MAKE order modification permissions');
+            }
+            await assertOrderAccess(orderId, session, { requireWrite: true });
+            if (itemId !== undefined && itemId !== null) {
+                const { data: ownedItem, error: itemLookupErr } = await supabase
+                    .from('make_order_items')
+                    .select('id, order_id')
+                    .eq('id', Number(itemId))
+                    .maybeSingle();
+                if (itemLookupErr || !ownedItem || Number(ownedItem.order_id) !== Number(orderId)) {
+                    return { success: false, error: 'Forbidden: Order item does not belong to the specified order.' };
+                }
             }
             const focusedWin = BrowserWindow.getFocusedWindow();
             const validation = await MakeCadService.pickAndValidateFile('cad', focusedWin);
@@ -1783,13 +2078,13 @@ export function registerMakeHandlers(): void {
 
             // Update item or order records with durable reference
             if (itemId) {
-                const { data: item } = await supabase.from('make_order_items').select('pdf_urls, technical_drawing_url').eq('id', itemId).maybeSingle();
+                const { data: item } = await supabase.from('make_order_items').select('pdf_urls, technical_drawing_url').eq('id', itemId).eq('order_id', orderId).maybeSingle();
                 const existing: string[] = Array.isArray(item?.pdf_urls) ? item.pdf_urls : [];
                 const combined = Array.from(new Set([...existing, persistentRef]));
                 await supabase.from('make_order_items').update({
                     pdf_urls: combined,
                     technical_drawing_url: persistentRef
-                }).eq('id', itemId);
+                }).eq('id', itemId).eq('order_id', orderId);
             } else {
                 const { data: order } = await supabase.from('make_orders').select('pdf_urls').eq('id', orderId).maybeSingle();
                 const existing: string[] = Array.isArray(order?.pdf_urls) ? order.pdf_urls : [];
@@ -1843,30 +2138,39 @@ export function registerMakeHandlers(): void {
                 return { canceled: true, error: validation.error };
             }
 
+            // Do NOT prematurely mutate make_orders.current_stage_photo before the user
+            // submits the stage update; atomic persistence happens inside le_make_desktop_advance_stage.
             const uploadResult = await MakeCadService.uploadValidatedBuffer(
                 validation.fileBuffer,
                 validation.sanitizedFileName,
                 validation.mimeType,
-                `make-order-files/${orderId}/stages`,
-                { entityType: 'make_orders', entityId: orderId, fieldName: 'current_stage_photo' }
+                `make-order-files/${orderId}/stages`
             );
 
             if (!uploadResult.success && !uploadResult.isPendingUpload) {
                 return { success: false, error: uploadResult.error || 'Failed to upload photo' };
             }
 
-            const persistentRef = uploadResult.durableKey || uploadResult.publicUrl;
+            const canonicalPublicUrl = toCanonicalProductionStorageUrl(uploadResult.publicUrl || undefined) || undefined;
+            const persistentRef = canonicalPublicUrl || toCanonicalProductionStorageUrl(uploadResult.durableKey || undefined) || uploadResult.durableKey;
             if (!persistentRef) {
                 return { success: false, error: 'Failed to obtain persistent photo reference' };
             }
 
+            const previewDataUrl = validation.fileBuffer.length <= 4 * 1024 * 1024
+                ? `data:${validation.mimeType};base64,${validation.fileBuffer.toString('base64')}`
+                : undefined;
+
             return {
                 success: true,
-                publicUrl: uploadResult.publicUrl || undefined,
+                publicUrl: canonicalPublicUrl,
                 durableKey: persistentRef,
+                previewDataUrl,
                 isPendingUpload: uploadResult.isPendingUpload,
                 status: uploadResult.status,
                 fileName: validation.sanitizedFileName,
+                mimeType: validation.mimeType,
+                fileSize: validation.fileSize,
                 uploadId: uploadResult.uploadId
             };
         } catch (err: any) {
@@ -1988,6 +2292,9 @@ export function registerMakeHandlers(): void {
     ipcMain.handle('make-get-pdf-urls', async (_e, orderId: number) => {
         const session = requireSession();
         await assertOrderAccess(orderId, session);
+        if (!canViewTechnicalDrawingsSession(session)) {
+            return [];
+        }
         const { data: order } = await supabase.from('make_orders').select('pdf_urls').eq('id', orderId).maybeSingle();
         const paths: string[] = Array.isArray(order?.pdf_urls) ? order.pdf_urls : [];
 
@@ -2326,8 +2633,9 @@ export function registerMakeHandlers(): void {
                 .select('*, specifications:make_product_specifications(*), sizes:make_product_sizes!make_product_sizes_product_id_fkey(*), colors:make_product_colors(*), images:make_product_images(*)')
                 .order('created_at', { ascending: false });
 
+            const qSearch = search ? quotePostgrestFilterValue(`%${escapeIlikeTerm(search)}%`) : null;
             if (activeOnly) q = q.eq('is_active', true);
-            if (search) q = q.or(`product_name.ilike.%${search}%,product_code.ilike.%${search}%,category.ilike.%${search}%,description.ilike.%${search}%`);
+            if (qSearch) q = q.or(`product_name.ilike.${qSearch},product_code.ilike.${qSearch},category.ilike.${qSearch},description.ilike.${qSearch}`);
 
             const res = await q;
 
@@ -2338,7 +2646,7 @@ export function registerMakeHandlers(): void {
                     .select('*, specifications:make_product_specifications(*), sizes:make_product_sizes!make_product_sizes_product_id_fkey(*), colors:make_product_colors(*)')
                     .order('created_at', { ascending: false });
                 if (activeOnly) q2 = q2.eq('is_active', true);
-                if (search) q2 = q2.or(`product_name.ilike.%${search}%,product_code.ilike.%${search}%,category.ilike.%${search}%,description.ilike.%${search}%`);
+                if (qSearch) q2 = q2.or(`product_name.ilike.${qSearch},product_code.ilike.${qSearch},category.ilike.${qSearch},description.ilike.${qSearch}`);
                 const fallbackRes = await q2;
                 // Ensure products have empty images array for consistent shape
                 if (fallbackRes.data) {
@@ -2474,26 +2782,19 @@ export function registerMakeHandlers(): void {
 
         for (const p of products) {
             const requestionLinked = Boolean(p.requestion_item_id);
-            const productCanViewCost = requestionLinked && session ? (canManageCatalog(session) || isFactoryRole(session)) : canViewCost;
-            const productCanViewSale = requestionLinked && session ? (canManageCatalog(session) || isCostingRequester(session)) : canViewSale;
-            if (!productCanViewCost) {
-                delete p.cost_price;
-            }
-            if (!productCanViewSale) {
-                delete p.sale_price;
-                delete p.base_price;
-                delete p.price;
-            }
-            if (!canViewMaxDiscount) {
-                delete p.max_discount_type;
-                delete p.max_discount_value;
-            }
-            if (!canViewBlueprint) {
-                delete p.blueprint_url;
-            }
-            if (!canViewProductDrawing) {
-                delete p.product_drawing_url;
-            }
+            const productCanViewCost = requestionLinked && session
+                ? (canManageCatalog(session) || isSessionMainFactoryManager(session))
+                : canViewCost;
+            const productCanViewSale = requestionLinked && session
+                ? (canManageCatalog(session) || isCostingRequester(session))
+                : canViewSale;
+            stripUnauthorizedProductFields(p, {
+                canViewCost: productCanViewCost,
+                canViewSale: productCanViewSale,
+                canViewMaxDiscount,
+                canViewBlueprint,
+                canViewProductDrawing,
+            });
         }
 
         return products;
@@ -2880,7 +3181,14 @@ export function registerMakeHandlers(): void {
     });
 
     ipcMain.handle('make-get-product-purchase-history', async (_e, productId: number) => {
-        requireSession();
+        const session = requireSession();
+        const roleLower = (session.role || '').toLowerCase().trim();
+        if (!canViewMakeOrders(session)) {
+            throw new Error('Forbidden: Session lacks MAKE permissions');
+        }
+        if (isAuditorSession(session) || ['operator', 'production'].includes(roleLower)) {
+            throw new Error('Forbidden: Your role cannot view product purchase history.');
+        }
         const safeProdId = Number(productId);
         if (!Number.isFinite(safeProdId) || safeProdId <= 0) {
             return { totalQuantity: 0, orderCount: 0, totalRevenue: 0, history: [] };
@@ -2889,13 +3197,13 @@ export function registerMakeHandlers(): void {
             const { data: prod } = await supabase.from('make_products').select('id, product_name, product_code').eq('id', safeProdId).single();
             if (!prod) return { totalQuantity: 0, orderCount: 0, totalRevenue: 0, history: [] };
 
-            const quotedProductName = `"${String(prod.product_name || '').replace(/[\0\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+            const quotedProductName = quotePostgrestFilterValue(prod.product_name || '');
             const { data: items, error } = await supabase
                 .from('make_order_items')
                 .select(`
                     *,
                     order:make_orders(
-                        id, order_number, customer_name, customer_phone, delivery_address,
+                        id, salesman_id, order_number, customer_name, customer_phone, delivery_address,
                         location_landmark, receiver_name, receiver_phone, status,
                         approval_status, current_version, salesperson_name, designer_name,
                         created_at, delivery_date, cost_price, sale_price
@@ -2909,7 +3217,21 @@ export function registerMakeHandlers(): void {
                 return { totalQuantity: 0, orderCount: 0, totalRevenue: 0, history: [] };
             }
 
-            const safeItems = decryptRows(items || []);
+            const showCost = canViewCostPriceSession(session);
+            const showSale = canViewSalePriceSession(session);
+            const isFactory = isFactoryRole(session);
+            const isSales = isSalespersonSession(session);
+
+            const safeItems = decryptRows(items || []).filter((item: any) => {
+                if (isSales) {
+                    return Number(item.order?.salesman_id) === Number(session.userId);
+                }
+                if (isFactory) {
+                    return item.order?.approval_status === 'sales_approved';
+                }
+                return true;
+            });
+
             let totalQuantity = 0;
             let totalRevenue = 0;
             const distinctOrderIds = new Set<number>();
@@ -2919,16 +3241,18 @@ export function registerMakeHandlers(): void {
                 totalQuantity += qty;
                 if (item.order?.id) distinctOrderIds.add(item.order.id);
                 const itemPrice = Number(item.item_sale_price) || (item.order?.sale_price ? (Number(item.order.sale_price) / (Number(item.order.quantity) || 1)) : 0);
-                totalRevenue += (itemPrice * qty);
+                if (showSale) {
+                    totalRevenue += (itemPrice * qty);
+                }
 
                 return {
                     id: item.id,
                     order_id: item.order_id,
                     order_number: item.order?.order_number || `#${item.order_id}`,
-                    customer_name: item.order?.customer_name || '—',
-                    customer_phone: item.order?.customer_phone || '—',
-                    location_landmark: item.order?.location_landmark || '—',
-                    delivery_address: item.order?.delivery_address || '—',
+                    customer_name: isFactory ? undefined : (item.order?.customer_name || '—'),
+                    customer_phone: isFactory ? undefined : (item.order?.customer_phone || '—'),
+                    location_landmark: isFactory ? undefined : (item.order?.location_landmark || '—'),
+                    delivery_address: isFactory ? undefined : (item.order?.delivery_address || '—'),
                     salesperson_name: item.order?.salesperson_name || 'Direct / Internal',
                     designer_name: item.order?.designer_name || '—',
                     status: item.order?.status || 'Placed',
@@ -2939,11 +3263,11 @@ export function registerMakeHandlers(): void {
                     size_label: item.size_label || 'Standard Dimensions',
                     color_name: item.color_name || 'Standard Color',
                     quantity: qty,
-                    item_cost_price: (item.item_cost_price !== null && item.item_cost_price !== undefined && item.item_cost_price !== '' && Number.isFinite(Number(item.item_cost_price)))
-                    ? Number(item.item_cost_price)
-                    : null,
-                    item_sale_price: itemPrice > 0 ? itemPrice : null,
-                    total_sale_price: itemPrice > 0 ? (itemPrice * qty) : null,
+                    item_cost_price: showCost && item.item_cost_price !== null && item.item_cost_price !== undefined && item.item_cost_price !== '' && Number.isFinite(Number(item.item_cost_price))
+                        ? Number(item.item_cost_price)
+                        : null,
+                    item_sale_price: showSale && itemPrice > 0 ? itemPrice : null,
+                    total_sale_price: showSale && itemPrice > 0 ? (itemPrice * qty) : null,
                     salesperson_note: item.salesperson_note || ''
                 };
             });
@@ -2954,7 +3278,7 @@ export function registerMakeHandlers(): void {
                 productCode: prod.product_code,
                 totalQuantity,
                 orderCount: distinctOrderIds.size,
-                totalRevenue,
+                totalRevenue: showSale ? totalRevenue : 0,
                 history
             };
         } catch (err: any) {
@@ -2963,7 +3287,7 @@ export function registerMakeHandlers(): void {
         }
     });
 
-    // ── 13. Order Items with Drawings ─────────────────────────────────────────
+    // ── 13. Order Items with Drawings & Manufacturing Information ───────────────
     ipcMain.handle('make-get-order-items', async (_e, orderId: number) => {
         const session = requireSession();
         await assertOrderAccess(orderId, session);
@@ -2977,47 +3301,128 @@ export function registerMakeHandlers(): void {
         const decrypted = decryptRows(data || []);
         const sessionRole = (session.role || '').toLowerCase().trim();
         const isFactory = ['factory_manager', 'factory manager', 'factory'].includes(sessionRole);
-        let blueprintsByProduct = new Map<string, string>();
-        if (isFactory) {
-            const productIds = Array.from(new Set(decrypted.map((item: any) => Number(item.product_id)).filter((id: number) => Number.isInteger(id) && id > 0)));
-            if (productIds.length) {
-                const { data: products, error: productError } = await supabase.from('make_products').select('id,blueprint_url').in('id', productIds);
-                if (productError) throw productError;
-                blueprintsByProduct = new Map((products || []).filter((product: any) => product.blueprint_url).map((product: any) => [String(product.id), product.blueprint_url]));
-            }
-        }
+        const allowDrawings = canViewTechnicalDrawingsSession(session);
+
+        // Hydrate linked catalog product records & authoritative specifications/sizes/colors (read-only)
+        const productIds = Array.from(new Set(decrypted.map((item: any) => Number(item.product_id)).filter((id: number) => Number.isInteger(id) && id > 0)));
+        const specIds = Array.from(new Set(decrypted.map((item: any) => Number(item.spec_id)).filter((id: number) => Number.isInteger(id) && id > 0)));
+        const sizeIds = Array.from(new Set(decrypted.map((item: any) => Number(item.size_id)).filter((id: number) => Number.isInteger(id) && id > 0)));
+        const colorIds = Array.from(new Set(decrypted.map((item: any) => Number(item.color_id)).filter((id: number) => Number.isInteger(id) && id > 0)));
+
+        const [productsRes, specsRes, sizesRes, colorsRes] = await Promise.all([
+            productIds.length
+                ? supabase.from('make_products').select('id,product_code,product_name,description,blueprint_url,product_drawing_url').in('id', productIds)
+                : Promise.resolve({ data: [], error: null }),
+            specIds.length
+                ? supabase.from('make_product_specifications').select('id,spec_name,spec_details').in('id', specIds)
+                : Promise.resolve({ data: [], error: null }),
+            sizeIds.length
+                ? supabase.from('make_product_sizes').select('id,size_label,length,width,height,diameter,unit').in('id', sizeIds)
+                : Promise.resolve({ data: [], error: null }),
+            colorIds.length
+                ? supabase.from('make_product_colors').select('id,color_name,color_code').in('id', colorIds)
+                : Promise.resolve({ data: [], error: null })
+        ]);
+
+        const productsById = new Map<string, any>((productsRes?.data || []).map((p: any) => [String(p.id), p]));
+        const specsById = new Map<string, any>((specsRes?.data || []).map((s: any) => [String(s.id), s]));
+        const sizesById = new Map<string, any>((sizesRes?.data || []).map((s: any) => [String(s.id), s]));
+        const colorsById = new Map<string, any>((colorsRes?.data || []).map((c: any) => [String(c.id), c]));
 
         const itemsWithDrawings = await Promise.all(decrypted.map(async (item: any) => {
-            const blueprint = isFactory ? blueprintsByProduct.get(String(item.product_id)) : null;
-            const rawPaths: string[] = isFactory ? (blueprint ? [blueprint] : []) : (Array.isArray(item.pdf_urls) ? item.pdf_urls : []);
-            if (!isFactory && item.technical_drawing_url && !rawPaths.includes(item.technical_drawing_url)) {
-                rawPaths.unshift(item.technical_drawing_url);
+            const product = item.product_id ? productsById.get(String(item.product_id)) : null;
+            const catalogSpec = item.spec_id ? specsById.get(String(item.spec_id)) : null;
+            const catalogSize = item.size_id ? sizesById.get(String(item.size_id)) : null;
+            const catalogColor = item.color_id ? colorsById.get(String(item.color_id)) : null;
+
+            let resolvedDrawings: Array<{ path: string; name: string; url: string; isPending?: boolean; source?: string }> = [];
+            if (allowDrawings) {
+                const candidateRefs: Array<{ ref: string; source: string }> = [];
+                const pushRef = (ref: unknown, source: string) => {
+                    if (typeof ref !== 'string') return;
+                    const trimmed = ref.trim();
+                    if (!trimmed) return;
+                    if (!candidateRefs.some((c) => isMatchingAttachment(c.ref, trimmed))) {
+                        candidateRefs.push({ ref: trimmed, source });
+                    }
+                };
+                pushRef(item.technical_drawing_url, 'order_item');
+                if (Array.isArray(item.pdf_urls)) {
+                    for (const p of item.pdf_urls) pushRef(p, 'order_item');
+                }
+                if (product?.blueprint_url) pushRef(product.blueprint_url, 'product_blueprint');
+                if (product?.product_drawing_url) pushRef(product.product_drawing_url, 'product_drawing');
+
+                const resolved = await Promise.all(candidateRefs.map(async ({ ref, source }) => {
+                    const r = await resolveAttachmentUrl(ref);
+                    return { ...r, source };
+                }));
+                resolvedDrawings = resolved.filter(d => d.url || d.isPending);
             }
 
-            const drawings = await Promise.all(rawPaths.map(async (p: string) => {
-                return await resolveAttachmentUrl(p);
-            }));
+            const manufacturingInfo = buildItemManufacturingInfo(
+                item,
+                product,
+                catalogSpec,
+                catalogSize,
+                catalogColor,
+                resolvedDrawings,
+                allowDrawings
+            );
 
-            const resolvedDrawings = drawings.filter(d => d.url || d.isPending);
             if (isFactory) {
-                // Factory users must not receive customer attachments, product
-                // drawings, sale prices, or designer notes, even as hidden fields.
+                // Factory Manager receives full manufacturing info + technical drawings,
+                // while sale prices and customer/sales notes remain strictly stripped.
                 return {
                     id: item.id,
                     order_id: item.order_id,
                     product_id: item.product_id,
                     product_name: item.product_name,
-                    product_code: item.product_code,
+                    product_code: item.product_code || product?.product_code || null,
                     quantity: item.quantity,
-                    spec_name: item.spec_name,
-                    size_label: item.size_label,
-                    color_name: item.color_name,
+                    spec_name: item.spec_name || catalogSpec?.spec_name || null,
+                    spec_details: item.spec_details || catalogSpec?.spec_details || null,
+                    size_label: item.size_label || catalogSize?.size_label || null,
+                    dimensions_text: item.dimensions_text || null,
+                    custom_dimensions: item.custom_dimensions || null,
+                    is_customized: Boolean(item.is_customized),
+                    color_name: item.color_name || catalogColor?.color_name || null,
+                    color_code: catalogColor?.color_code || null,
                     item_cost_price: item.item_cost_price,
-                    production_blueprint_url: blueprint || null,
-                    drawings: resolvedDrawings
+                    production_blueprint_url: product?.blueprint_url || null,
+                    product_drawing_url: product?.product_drawing_url || null,
+                    drawings: resolvedDrawings,
+                    manufacturing_info: manufacturingInfo
                 };
             }
-            return { ...item, drawings: resolvedDrawings };
+
+            if (!allowDrawings) {
+                // Salesman / unauthorized roles NEVER receive restricted technical drawings
+                // (while retaining full manufacturing specifications: name, qty, size, colour, quality).
+                const safeItem: any = {
+                    ...item,
+                    product_code: item.product_code || product?.product_code || null,
+                    color_code: catalogColor?.color_code || null,
+                    drawings: [],
+                    manufacturing_info: manufacturingInfo
+                };
+                delete safeItem.technical_drawing_url;
+                delete safeItem.pdf_urls;
+                delete safeItem.blueprint_url;
+                delete safeItem.product_drawing_url;
+                delete safeItem.production_blueprint_url;
+                return safeItem;
+            }
+
+            return {
+                ...item,
+                product_code: item.product_code || product?.product_code || null,
+                color_code: catalogColor?.color_code || null,
+                product_drawing_url: product?.product_drawing_url || null,
+                production_blueprint_url: product?.blueprint_url || null,
+                drawings: resolvedDrawings,
+                manufacturing_info: manufacturingInfo
+            };
         }));
 
         const canViewCost = canViewCostPriceSession(session);
@@ -3049,26 +3454,30 @@ export function registerMakeHandlers(): void {
         });
     });
 
-    ipcMain.handle('make-remove-order-item', async (_e, rawPayload: { orderId: number; itemId: number }) => {
+    ipcMain.handle('make-remove-order-item', async (_e, rawPayload: { orderId: number; itemId: number; expectedUpdatedAt?: string | null; expectedVersion?: number | null }) => {
         const session = requireSession();
         const result = await MakeOrderService.removeOrderItem({
             orderId: Number(rawPayload?.orderId),
             itemId: Number(rawPayload?.itemId),
-            actorSession: session
+            actorSession: session,
+            expectedUpdatedAt: rawPayload?.expectedUpdatedAt ?? null,
+            expectedVersion: rawPayload?.expectedVersion ?? null
         });
-        if (!result.success) return { success: false, error: result.error };
+        if (!result.success) return { success: false, conflict: result.conflict, error: result.error };
         return { success: true };
     });
 
-    ipcMain.handle('make-update-order-item-quantity', async (_e, rawPayload: { orderId: number; itemId: number; quantity: number }) => {
+    ipcMain.handle('make-update-order-item-quantity', async (_e, rawPayload: { orderId: number; itemId: number; quantity: number; expectedUpdatedAt?: string | null; expectedVersion?: number | null }) => {
         const session = requireSession();
         const result = await MakeOrderService.updateDesignerOrderItemQuantity({
             orderId: Number(rawPayload?.orderId),
             itemId: Number(rawPayload?.itemId),
             quantity: Number(rawPayload?.quantity),
-            actorSession: session
+            actorSession: session,
+            expectedUpdatedAt: rawPayload?.expectedUpdatedAt ?? null,
+            expectedVersion: rawPayload?.expectedVersion ?? null
         });
-        if (!result.success) return { success: false, error: result.error };
+        if (!result.success) return { success: false, conflict: result.conflict, error: result.error };
         return { success: true };
     });
 
@@ -3210,7 +3619,53 @@ export function registerMakeHandlers(): void {
                     });
             }
 
-            return orders;
+            const isPrivileged = ['admin', 'superadmin', 'manager'].includes(role);
+            if (isPrivileged) {
+                return orders;
+            }
+
+            const showCost = canViewCostPriceSession(session);
+            const showSale = canViewSalePriceSession(session);
+            const isLimitedProd = ['operator', 'production', 'viewer'].includes(role);
+            return (orders || []).map((o: any) => {
+                const safe: any = { ...o };
+                if (!showCost) {
+                    delete safe.cost_price;
+                }
+                if (!showSale) {
+                    delete safe.sale_price;
+                    delete safe.custom_price;
+                    delete safe.final_price;
+                    delete safe.total_sale_price;
+                    delete safe.money_received;
+                    delete safe.amount_due;
+                    delete safe.discount_type;
+                    delete safe.discount_value;
+                    delete safe.discount_amount;
+                }
+                if (isLimitedProd) {
+                    delete safe.customer_name;
+                    delete safe.customer_phone;
+                    delete safe.customer_email;
+                    delete safe.shipping_address;
+                    delete safe.delivery_address;
+                    delete safe.location_landmark;
+                    delete safe.receiver_name;
+                    delete safe.receiver_phone;
+                }
+                if (safe.custom_details && typeof safe.custom_details === 'object') {
+                    const details: any = { ...safe.custom_details };
+                    if (!showCost) delete details.cost_price;
+                    if (!showSale) {
+                        delete details.subtotal;
+                        delete details.final_price;
+                        delete details.money_received;
+                        delete details.amount_due;
+                    }
+                    safe.custom_details = details;
+                }
+                return safe;
+            });
         } catch (err: any) {
             console.error('[MAKE IPC] make-search-orders error:', err);
             return [];
@@ -3403,7 +3858,7 @@ export function registerMakeHandlers(): void {
             const { data: referencingProducts, error: countErr } = await supabase
                 .from('make_products')
                 .select('id, product_name')
-                .or(`category_id.eq.${catId},category.eq.${cat.name}`);
+                .or(`category_id.eq.${catId},category.eq.${quotePostgrestFilterValue(cat.name)}`);
 
             if (countErr) throw countErr;
 
@@ -3646,13 +4101,13 @@ export function registerMakeHandlers(): void {
             }
 
             if (itemId) {
-                const { data: item } = await supabase.from('make_order_items').select('pdf_urls, technical_drawing_url').eq('id', itemId).maybeSingle();
+                const { data: item } = await supabase.from('make_order_items').select('pdf_urls, technical_drawing_url').eq('id', itemId).eq('order_id', orderId).maybeSingle();
                 const existing: string[] = Array.isArray(item?.pdf_urls) ? item.pdf_urls : [];
                 const combined = Array.from(new Set([...existing, persistentRef]));
                 await supabase.from('make_order_items').update({
                     pdf_urls: combined,
                     technical_drawing_url: persistentRef
-                }).eq('id', itemId);
+                }).eq('id', itemId).eq('order_id', orderId);
             } else if (orderId) {
                 const { data: order } = await supabase.from('make_orders').select('invoice_attachment_urls').eq('id', orderId).maybeSingle();
                 const existing: string[] = Array.isArray(order?.invoice_attachment_urls) ? order.invoice_attachment_urls : [];
@@ -3688,15 +4143,16 @@ export function registerMakeHandlers(): void {
             const digits = trimmed.replace(/\D/g, '');
             const isNumeric = /^\d+$/.test(trimmed);
 
-            // Construct safe PostgREST OR conditions
+            const qTrimmed = quotePostgrestFilterValue(`%${escapeIlikeTerm(trimmed)}%`);
             const conditions: string[] = [
-                `name.ilike.%${trimmed}%`,
-                `phone.ilike.%${trimmed}%`,
-                `email.ilike.%${trimmed}%`
+                `name.ilike.${qTrimmed}`,
+                `phone.ilike.${qTrimmed}`,
+                `email.ilike.${qTrimmed}`
             ];
 
             if (digits.length >= 3 && digits !== trimmed) {
-                conditions.push(`phone.ilike.%${digits}%`);
+                const qDigits = quotePostgrestFilterValue(`%${escapeIlikeTerm(digits)}%`);
+                conditions.push(`phone.ilike.${qDigits}`);
             }
             if (isNumeric && Number(trimmed) > 0 && Number(trimmed) < 2147483647) {
                 conditions.push(`id.eq.${Number(trimmed)}`);
@@ -3842,8 +4298,11 @@ export function registerMakeHandlers(): void {
                 paymentMethod: payload.payment_method,
                 reference: payload.reference,
                 notes: payload.notes,
+                attachmentUrl: payload.attachment_url,
+                attachmentName: payload.attachment_name,
+                idempotencyKey: payload.idempotency_key,
                 actorSession: session
-            });
+            } as any);
         } catch (err: any) {
             console.error('[MAKE IPC] make-record-order-payment error:', err);
             return { success: false, error: err.message || 'Failed to record order payment.' };
@@ -4315,6 +4774,471 @@ export function registerMakeHandlers(): void {
             return { success: true, request: { id: request.id, request_number: request.request_number, customer_name: request.customer_name, customer_phone: request.customer_phone, remarks: request.remarks }, items: pricedRows.map((row: any) => ({ id: row.id, product_id: row.product_id, requestion_item_id: row.id, product_name: row.product_name || row.item_name, product_code: row.product_code, quantity: row.quantity, sale_price: row.sale_price, main_image: row.product_image, product_drawing_url: row.product_drawing_url, specification: row.specifications || [], sizes: row.sizes || [], colors: row.colors || [], max_discount_type: row.max_discount_type, max_discount_value: row.max_discount_value, notes: row.remarks || '' })) };
         } catch (err: any) {
             return { success: false, error: err.message || 'Could not prepare order.' };
+        }
+    });
+
+    // ─── Product Parts & Departmental Costing IPC Handlers (Rev 2) ───────────
+    const resolveMainPartsActor = (session: UserSession) => {
+        const role = String(session.role || '').toLowerCase().trim();
+        const groupName = String((session as any).user_group_name || (session as any).groupName || '').toLowerCase().trim();
+        const perms: Record<string, any> = (session.permissions && typeof session.permissions === 'object') ? session.permissions : {};
+        const permDept = String(perms.make_department || '').toLowerCase().trim();
+
+        const isAdmin = role === 'superadmin' || role === 'admin' || groupName.includes('super admin') || groupName.includes('admin');
+        const isAuditor = !isAdmin && (role === 'auditor' || role === 'make_auditor' || groupName.includes('auditor'));
+        const isMetal = !isAdmin && !isAuditor && (role === 'metal_factory_manager' || permDept === 'metal' || groupName.includes('metal factory') || groupName.includes('metal manager'));
+        const isWooden = !isAdmin && !isAuditor && !isMetal && (role === 'wooden_factory_manager' || permDept === 'wooden' || permDept === 'wood' || groupName.includes('wooden factory') || groupName.includes('wood factory') || groupName.includes('wooden manager'));
+        const isFabric = !isAdmin && !isAuditor && !isMetal && !isWooden && (role === 'fabric_factory_manager' || permDept === 'fabric' || groupName.includes('fabric factory') || groupName.includes('fabric manager'));
+        const isDeptMgr = isMetal || isWooden || isFabric;
+        const department: 'metal' | 'wooden' | 'fabric' | null = isMetal ? 'metal' : (isWooden ? 'wooden' : (isFabric ? 'fabric' : null));
+        const isDesigner = !isAdmin && !isAuditor && !isDeptMgr && (role === 'designer' || role === 'furniture_designer' || role === 'make_designer' || groupName.includes('designer') || Boolean(perms.set_make_cost_price && perms.set_make_sale_price));
+        const isMainFm = !isAdmin && !isAuditor && !isDeptMgr && !isDesigner && (role === 'factory_manager' || role === 'factory manager' || role === 'make_factory_manager' || role === 'factory' || groupName.includes('factory'));
+        const allowedDepartments: Array<'metal' | 'wooden' | 'fabric'> =
+            (isAdmin || isMainFm || isDesigner) ? ['metal', 'wooden', 'fabric']
+            : (isDeptMgr && department ? [department] : []);
+
+        let editableSpecDepartments: Array<'metal' | 'wooden' | 'fabric'> = [];
+        let editableCostDepartments: Array<'metal' | 'wooden' | 'fabric'> = [];
+        if (isAdmin || isDesigner) {
+            editableSpecDepartments = ['metal', 'wooden', 'fabric'];
+            editableCostDepartments = ['metal', 'wooden', 'fabric'];
+        } else if (isMainFm) {
+            if (perms.edit_make_product_parts || perms.write_make_catalog) editableSpecDepartments = ['metal', 'wooden', 'fabric'];
+            if (perms.edit_make_product_parts_cost) editableCostDepartments = ['metal', 'wooden', 'fabric'];
+        } else if (isDeptMgr && department) {
+            // D3: Departmental managers default read-only; spec and cost editing granted separately
+            if (perms.edit_own_part_specs) editableSpecDepartments = [department];
+            if (perms.edit_own_part_cost) editableCostDepartments = [department];
+        }
+        const editableDepartments = Array.from(new Set([...editableSpecDepartments, ...editableCostDepartments]));
+        const canApprovePartCost = isAdmin || isDesigner;
+
+        return {
+            isAdmin,
+            isDesigner,
+            isMainFm,
+            isDeptMgr,
+            department,
+            allowedDepartments,
+            editableDepartments,
+            editableSpecDepartments,
+            editableCostDepartments,
+            canViewProductParts: allowedDepartments.length > 0,
+            canViewCombinedCost: isAdmin || isMainFm || isDesigner,
+            canEditPartSpecs: editableSpecDepartments.length > 0,
+            canEditPartCost: editableCostDepartments.length > 0,
+            canApprovePartCost,
+            canUpdatePartStatus: isAdmin || isMainFm || isDeptMgr,
+        };
+    };
+
+    const resolveMainCostingState = (prod: any, enabledCount: number) => {
+        if (enabledCount > 0 || prod?.costing_mode === 'parts') return 'parts';
+        if (prod?.manual_cost_price !== null && prod?.manual_cost_price !== undefined) {
+            const mv = Number(prod.manual_cost_price);
+            if (mv > 0) return 'manual_populated';
+            if (mv === 0 && Boolean(prod.manual_zero_cost_confirmed)) return 'manual_confirmed_zero';
+        }
+        if (prod?.cost_price !== null && prod?.cost_price !== undefined) {
+            const lv = Number(prod.cost_price);
+            if (lv > 0) return 'manual_populated';
+            if (lv === 0) return 'manual_legacy_zero';
+        }
+        return 'manual_empty';
+    };
+
+    ipcMain.handle('make-get-product-parts', async (_e, productId: number) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            if (!actor.canViewProductParts) {
+                return { success: false, error: 'Forbidden: you do not have permission to view manufacturing component costing.' };
+            }
+            const safePid = Number(productId);
+            if (!Number.isFinite(safePid) || safePid <= 0) {
+                return { success: false, error: 'Invalid product ID.' };
+            }
+            const { data: prod, error: prodErr } = await executeMakeRead(
+                async client => await client.from('make_products').select('id,product_code,product_name,cost_price,costing_mode,manual_cost_price,manual_zero_cost_confirmed').eq('id', safePid).maybeSingle(),
+                'get-product-for-parts',
+            );
+            if (prodErr || !prod) return { success: false, error: 'Catalog product not found.' };
+
+            const { data: parts } = await executeMakeRead(async client => {
+                let q = client.from('make_product_parts').select('*').eq('product_id', safePid);
+                if (actor.isDeptMgr && actor.department) q = q.eq('department', actor.department);
+                return await q.order('department', { ascending: true });
+            }, 'get-make-product-parts');
+
+            const filteredParts = (parts || []).filter((p: any) => actor.allowedDepartments.includes(p.department));
+            const enabledCount = filteredParts.filter((p: any) => Boolean(p.is_enabled)).length;
+            const costingState = actor.canViewCombinedCost ? resolveMainCostingState(prod, enabledCount) : null;
+            return {
+                success: true,
+                product_id: safePid,
+                product_name: prod.product_name,
+                product_code: prod.product_code,
+                costing_mode: actor.canViewCombinedCost ? (prod.costing_mode || 'manual') : null,
+                costing_state: costingState,
+                manual_cost_price: actor.canViewCombinedCost ? (prod.manual_cost_price ?? null) : null,
+                manual_zero_cost_confirmed: actor.canViewCombinedCost ? Boolean(prod.manual_zero_cost_confirmed) : false,
+                product_parts: filteredParts,
+                allowed_departments: actor.allowedDepartments,
+                editable_departments: actor.editableDepartments,
+                editable_spec_departments: actor.editableSpecDepartments,
+                editable_cost_departments: actor.editableCostDepartments,
+                can_approve_part_cost: actor.canApprovePartCost,
+                can_view_combined_cost: actor.canViewCombinedCost,
+            };
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Failed to load product parts.' };
+        }
+    });
+
+    ipcMain.handle('make-save-product-parts', async (_e, payload: { productId: number; parts: any[]; manual_cost_price?: number | null; manual_zero_cost_confirmed?: boolean; clear_manual_cost?: boolean }) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            if (!actor.editableDepartments.length) {
+                return { success: false, error: 'Forbidden: you do not have permission to edit manufacturing parts or costing.' };
+            }
+            const safePid = Number(payload?.productId);
+            const incoming = Array.isArray(payload?.parts) ? payload.parts : [];
+            for (const p of incoming) {
+                if (!actor.editableDepartments.includes(p?.department)) {
+                    return { success: false, error: `Forbidden: you cannot edit the ${String(p?.department || '')} component.` };
+                }
+            }
+            const hasManual = payload?.manual_cost_price !== undefined && payload?.manual_cost_price !== null;
+            if ((hasManual || Boolean(payload?.clear_manual_cost)) && !actor.canApprovePartCost) {
+                return { success: false, error: 'Forbidden: only administrators or designers can change direct manual product costing.' };
+            }
+            const normalizedParts = incoming.map((p: any) => {
+                const copy = { ...p };
+                if (copy.unit_cost_price === undefined && copy.cost_price !== undefined) {
+                    copy.unit_cost_price = copy.cost_price;
+                }
+                return copy;
+            });
+            const { data, error } = await supabase.rpc('le_make_upsert_product_parts', {
+                p_product_id: safePid,
+                p_parts: normalizedParts,
+                p_manual_cost: hasManual ? payload.manual_cost_price : null,
+                p_manual_zero_confirmed: Boolean(payload?.manual_zero_cost_confirmed),
+                p_actor: session.username || 'Desktop User',
+                p_is_approver: actor.canApprovePartCost,
+                p_allowed_departments: actor.editableDepartments,
+                p_can_edit_specs: actor.canEditPartSpecs,
+                p_can_edit_cost: actor.canEditPartCost,
+                p_clear_manual_cost: Boolean(payload?.clear_manual_cost) && actor.canApprovePartCost,
+            });
+            if (error) return { success: false, error: error.message || 'Failed to save product parts.' };
+            MakeSearchService.invalidateCache();
+            return { success: true, result: actor.canViewCombinedCost ? data : { product_id: safePid } };
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Failed to save product parts.' };
+        }
+    });
+
+    ipcMain.handle('make-decide-product-part-cost', async (_e, payload: { productId: number; department: string; decision: 'approve' | 'reject'; notes?: string }) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            if (!actor.canApprovePartCost) {
+                return { success: false, error: 'Forbidden: only Administrators or Furniture Designers can approve or reject component cost proposals.' };
+            }
+            const { data, error } = await supabase.rpc('le_make_decide_product_part_cost', {
+                p_product_id: Number(payload?.productId),
+                p_department: String(payload?.department || '').toLowerCase(),
+                p_decision: String(payload?.decision || '').toLowerCase(),
+                p_notes: payload?.notes || null,
+                p_actor: session.username || 'Desktop User',
+            });
+            if (error) return { success: false, error: error.message || 'Failed to process cost approval decision.' };
+            MakeSearchService.invalidateCache();
+            return { success: true, result: data };
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Failed to process cost approval decision.' };
+        }
+    });
+
+    ipcMain.handle('make-get-ordered-product-parts', async (_e, filters: any = {}) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            if (!actor.canViewProductParts) {
+                return { success: false, error: 'Forbidden: Product Parts is restricted to authorized manufacturing, design, and admin roles.' };
+            }
+            const reqDept = String(filters?.department || 'all').toLowerCase().trim();
+            if (reqDept !== '' && reqDept !== 'all' && !actor.allowedDepartments.includes(reqDept as any)) {
+                return { success: false, error: 'Forbidden: you cannot access another department\'s manufacturing parts or costing.' };
+            }
+            const activeDepts = (reqDept && reqDept !== 'all') ? [reqDept] : actor.allowedDepartments;
+
+            const { data: partRows, error: partErr } = await executeMakeRead(async client => {
+                let q = client.from('make_order_item_parts').select('*').in('department', activeDepts);
+                if (filters?.status && filters.status !== 'all') q = q.eq('production_status', filters.status);
+                if (filters?.orderId) q = q.eq('order_id', Number(filters.orderId));
+                return await q.order('created_at', { ascending: false }).limit(1000);
+            }, 'get-ordered-product-parts');
+            if (partErr) throw partErr;
+
+            const rows = partRows || [];
+            const orderIds = Array.from(new Set(rows.map((r: any) => Number(r.order_id)).filter(Boolean)));
+            const itemIds = Array.from(new Set(rows.map((r: any) => Number(r.order_item_id)).filter(Boolean)));
+            const prodIds = Array.from(new Set(rows.map((r: any) => Number(r.product_id)).filter(Boolean)));
+
+            const [ordersRes, itemsRes, prodsRes] = await Promise.all([
+                orderIds.length ? executeMakeRead(async c => await c.from('make_orders').select('id,order_number,customer_name,customer_phone,furniture_name,status,current_stage,created_at,target_delivery_date,delivery_date').in('id', orderIds), 'parts-orders') : Promise.resolve({ data: [] }),
+                itemIds.length ? executeMakeRead(async c => await c.from('make_order_items').select('id,order_id,product_id,product_name,quantity,size_label,dimensions_text,custom_size,custom_dimensions,color_name,spec_name,spec_details').in('id', itemIds), 'parts-items') : Promise.resolve({ data: [] }),
+                prodIds.length ? executeMakeRead(async c => await c.from('make_products').select('id,product_code,product_name,main_image,description').in('id', prodIds), 'parts-products') : Promise.resolve({ data: [] }),
+            ]);
+
+            const ordersMap = new Map((ordersRes.data || []).map((o: any) => [Number(o.id), o]));
+            const itemsMap = new Map((itemsRes.data || []).map((i: any) => [Number(i.id), i]));
+            const prodsMap = new Map((prodsRes.data || []).map((p: any) => [Number(p.id), p]));
+
+            const search = String(filters?.search || '').toLowerCase().trim();
+            const enriched = rows
+                .filter((r: any) => actor.allowedDepartments.includes(r.department))
+                .map((r: any) => {
+                    const o: any = ordersMap.get(Number(r.order_id)) || {};
+                    const it: any = itemsMap.get(Number(r.order_item_id)) || {};
+                    const pr: any = prodsMap.get(Number(r.product_id)) || {};
+                    const orderedQty = Number(r.ordered_product_quantity || it.quantity || 1);
+                    const qtyPerProd = Number(r.quantity_per_product || 1);
+                    const reqQty = Number(r.required_quantity ?? Math.round(orderedQty * qtyPerProd * 100) / 100);
+                    const unitCost = Number(r.unit_cost_price || 0);
+                    const costPerProd = Number(r.cost_per_product ?? Math.round(qtyPerProd * unitCost * 100) / 100);
+                    const totalCost = Number(r.total_cost_price ?? Math.round(reqQty * unitCost * 100) / 100);
+                    return {
+                        id: r.id,
+                        order_id: r.order_id,
+                        order_item_id: r.order_item_id,
+                        product_id: r.product_id,
+                        order_number: o.order_number || `MAKE-${r.order_id}`,
+                        order_status: o.current_stage || o.status || 'Placed',
+                        order_date: o.created_at || r.created_at,
+                        expected_delivery_date: o.target_delivery_date || o.delivery_date || '',
+                        customer_name: o.customer_name || 'Customer',
+                        product_name: it.product_name || pr.product_name || o.furniture_name || 'Product',
+                        product_code: pr.product_code || '',
+                        product_image: pr.main_image || '',
+                        product_dimensions: it.custom_dimensions || it.custom_size || it.dimensions_text || it.size_label || '',
+                        product_color: it.color_name || '',
+                        ordered_quantity: orderedQty,
+                        department: r.department,
+                        part_name: r.part_name || r.department,
+                        material_spec: r.material_spec || '',
+                        part_dimensions: r.dimensions || '',
+                        color_finish: r.color_finish || '',
+                        quality_grade: r.quality_grade || '',
+                        quantity_per_product: qtyPerProd,
+                        required_quantity: reqQty,
+                        unit_cost_price: unitCost,
+                        cost_per_product: costPerProd,
+                        total_cost_price: totalCost,
+                        drawing_url: r.drawing_url || '',
+                        manufacturing_notes: r.manufacturing_notes || '',
+                        production_status: r.production_status || 'pending',
+                    };
+                })
+                .filter((row: any) => {
+                    if (String(row.order_status).toLowerCase() === 'cancelled') return false;
+                    if (!search) return true;
+                    return `${row.order_number} ${row.customer_name} ${row.product_name} ${row.part_name} ${row.material_spec}`.toLowerCase().includes(search);
+                });
+
+            return { success: true, items: enriched, actor };
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Failed to load ordered product parts.' };
+        }
+    });
+
+    ipcMain.handle('make-update-ordered-part-status', async (_e, payload: { id: number; production_status: string }) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            if (!actor.canUpdatePartStatus) {
+                return { success: false, error: 'Forbidden: you cannot update part production status.' };
+            }
+            const nextStatus = String(payload?.production_status || '').toLowerCase();
+            if (!['pending', 'in_production', 'completed'].includes(nextStatus)) {
+                return { success: false, error: 'Invalid status.' };
+            }
+            const { data, error } = await supabase.rpc('le_make_update_order_part_status', {
+                p_part_id: Number(payload?.id),
+                p_status: nextStatus,
+                p_actor: session.username || 'Desktop',
+                p_allowed_departments: actor.allowedDepartments,
+            });
+            if (error) return { success: false, error: error.message || 'Failed to update status.' };
+            return { success: true, result: data };
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Failed to update status.' };
+        }
+    });
+
+    // BUG-D3 Fix: Secure main-process Electron BrowserWindow PDF export & printing for Product Parts worksheets
+    ipcMain.handle('make-export-parts-worksheet', async (_e, payload: {
+        mode: DesktopPartDept | 'consolidated';
+        action: 'pdf' | 'print';
+        partIds?: number[];
+        filters?: any;
+    }) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            const canGenerateDept = actor.isAdmin || actor.isMainFm || actor.isDeptMgr;
+            const canGenerateConsolidated = actor.isAdmin || actor.isMainFm;
+            if (!canGenerateDept) {
+                return { success: false, error: 'Forbidden: you do not have permission to generate manufacturing worksheets.' };
+            }
+
+            const mode = payload?.mode;
+            if (mode === 'consolidated') {
+                if (!canGenerateConsolidated) {
+                    return { success: false, error: 'Forbidden: consolidated multi-department worksheets are restricted to Administrators and Main Factory Manager.' };
+                }
+            } else if (mode === 'metal' || mode === 'wooden' || mode === 'fabric') {
+                if (!actor.allowedDepartments.includes(mode)) {
+                    return { success: false, error: `Forbidden: you cannot generate worksheets for the ${mode} department.` };
+                }
+            } else {
+                return { success: false, error: 'Invalid worksheet department mode.' };
+            }
+
+            const activeDepts: DesktopPartDept[] = mode === 'consolidated' ? actor.allowedDepartments : [mode];
+            const partIds = Array.isArray(payload?.partIds)
+                ? payload.partIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+                : [];
+
+            const { data: partRows, error: partErr } = await executeMakeRead(async client => {
+                let q = client.from('make_order_item_parts').select('*').in('department', activeDepts);
+                if (partIds.length > 0) q = q.in('id', partIds);
+                if (payload?.filters?.status && payload.filters.status !== 'all') q = q.eq('production_status', payload.filters.status);
+                return await q.order('created_at', { ascending: false }).limit(1000);
+            }, 'export-parts-worksheet-rows');
+            if (partErr) throw partErr;
+
+            const rows = (partRows || []).filter((r: any) => actor.allowedDepartments.includes(r.department));
+            const orderIds = Array.from(new Set(rows.map((r: any) => Number(r.order_id)).filter(Boolean)));
+            const itemIds = Array.from(new Set(rows.map((r: any) => Number(r.order_item_id)).filter(Boolean)));
+            const prodIds = Array.from(new Set(rows.map((r: any) => Number(r.product_id)).filter(Boolean)));
+
+            const [ordersRes, itemsRes, prodsRes] = await Promise.all([
+                orderIds.length ? executeMakeRead(async c => await c.from('make_orders').select('id,order_number,customer_name,furniture_name,status,current_stage').in('id', orderIds), 'ws-orders') : Promise.resolve({ data: [] }),
+                itemIds.length ? executeMakeRead(async c => await c.from('make_order_items').select('id,product_name,quantity,size_label,dimensions_text,custom_size,custom_dimensions,color_name').in('id', itemIds), 'ws-items') : Promise.resolve({ data: [] }),
+                prodIds.length ? executeMakeRead(async c => await c.from('make_products').select('id,product_name').in('id', prodIds), 'ws-products') : Promise.resolve({ data: [] }),
+            ]);
+
+            const ordersMap = new Map((ordersRes.data || []).map((o: any) => [Number(o.id), o]));
+            const itemsMap = new Map((itemsRes.data || []).map((i: any) => [Number(i.id), i]));
+            const prodsMap = new Map((prodsRes.data || []).map((p: any) => [Number(p.id), p]));
+            const search = String(payload?.filters?.search || '').toLowerCase().trim();
+
+            const enriched = rows
+                .map((r: any) => {
+                    const o: any = ordersMap.get(Number(r.order_id)) || {};
+                    const it: any = itemsMap.get(Number(r.order_item_id)) || {};
+                    const pr: any = prodsMap.get(Number(r.product_id)) || {};
+                    const orderedQty = Number(r.ordered_product_quantity || it.quantity || 1);
+                    const qtyPerProd = Number(r.quantity_per_product || 1);
+                    const reqQty = Number(r.required_quantity ?? Math.round(orderedQty * qtyPerProd * 100) / 100);
+                    const unitCost = Number(r.unit_cost_price || 0);
+                    const costPerProd = Number(r.cost_per_product ?? Math.round(qtyPerProd * unitCost * 100) / 100);
+                    const totalCost = Number(r.total_cost_price ?? Math.round(reqQty * unitCost * 100) / 100);
+                    return {
+                        id: r.id,
+                        order_number: o.order_number || `MAKE-${r.order_id}`,
+                        order_status: o.current_stage || o.status || 'Placed',
+                        customer_name: o.customer_name || 'Customer',
+                        product_name: it.product_name || pr.product_name || o.furniture_name || 'Product',
+                        product_dimensions: it.custom_dimensions || it.custom_size || it.dimensions_text || it.size_label || '',
+                        product_color: it.color_name || '',
+                        ordered_quantity: orderedQty,
+                        department: r.department as DesktopPartDept,
+                        part_name: r.part_name || r.department,
+                        material_spec: r.material_spec || '',
+                        part_dimensions: r.dimensions || '',
+                        color_finish: r.color_finish || '',
+                        quality_grade: r.quality_grade || '',
+                        quantity_per_product: qtyPerProd,
+                        required_quantity: reqQty,
+                        unit_cost_price: unitCost,
+                        cost_per_product: costPerProd,
+                        total_cost_price: totalCost,
+                        drawing_url: r.drawing_url || '',
+                        manufacturing_notes: r.manufacturing_notes || '',
+                        production_status: r.production_status || 'pending',
+                    };
+                })
+                .filter((row: any) => {
+                    if (String(row.order_status).toLowerCase() === 'cancelled') return false;
+                    if (!search) return true;
+                    return `${row.order_number} ${row.customer_name} ${row.product_name} ${row.part_name} ${row.material_spec}`.toLowerCase().includes(search);
+                });
+
+            const html = renderMainWorksheetHtml({
+                title:
+                    mode === 'consolidated'
+                        ? 'Consolidated Manufacturing Production Worksheet (All Departments)'
+                        : `${departmentLabelMain(mode).replace(' Part', '')} Department — Production Worksheet`,
+                departmentLabel: mode === 'consolidated' ? 'All Departments (Metal, Wooden & Fabric)' : `${mode.toUpperCase()} Department`,
+                mode,
+                generatedBy: session.fullName || session.username || 'Desktop User',
+                canViewCombinedCost: actor.canViewCombinedCost,
+                rows: enriched,
+            });
+
+            const stamp = new Date().toISOString().slice(0, 10);
+            const defaultFileName = `LE-Worksheet-${mode}-${stamp}.pdf`;
+            return await exportOrPrintPartsWorksheetHtml({
+                html,
+                action: payload?.action === 'print' ? 'print' : 'pdf',
+                defaultFileName,
+            });
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Could not export manufacturing worksheet.' };
+        }
+    });
+
+    // Secure native drawing upload for a product's manufacturing department component
+    ipcMain.handle('make-upload-part-drawing', async (_e, payload: { productId: number; department: DesktopPartDept }) => {
+        try {
+            const session = requireSession();
+            const actor = resolveMainPartsActor(session);
+            const productId = Number(payload?.productId);
+            const dept = String(payload?.department || '').toLowerCase() as DesktopPartDept;
+            if (!Number.isInteger(productId) || productId < 1) {
+                return { success: false, error: 'Invalid product ID.' };
+            }
+            if (!['metal', 'wooden', 'fabric'].includes(dept)) {
+                return { success: false, error: 'Invalid component department.' };
+            }
+            if (!actor.editableSpecDepartments.includes(dept)) {
+                return { success: false, error: `Forbidden: you do not have permission to upload ${dept} component drawings.` };
+            }
+
+            const validation = await MakeCadService.pickAndValidateFile('cad', BrowserWindow.getFocusedWindow());
+            if ('canceled' in validation) {
+                return { success: false, canceled: true };
+            }
+
+            const uploaded = await MakeCadService.uploadValidatedBuffer(
+                validation.fileBuffer,
+                validation.sanitizedFileName,
+                validation.mimeType,
+                `make-parts/${dept}/product-${productId}`,
+                { entityType: 'make_product_parts', entityId: productId, fieldName: 'drawing_url' },
+            );
+            const ref = uploaded.durableKey || uploaded.publicUrl;
+            if ((!uploaded.success && !uploaded.isPendingUpload) || !ref) {
+                return { success: false, error: uploaded.error || 'Drawing upload failed.' };
+            }
+            return { success: true, url: ref, fileName: validation.sanitizedFileName, pending: !!uploaded.isPendingUpload };
+        } catch (err: any) {
+            return { success: false, error: err.message || 'Failed to upload component drawing.' };
         }
     });
 }

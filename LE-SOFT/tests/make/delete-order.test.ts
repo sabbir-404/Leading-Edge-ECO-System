@@ -1,17 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { DeleteMakeOrderSchema } from '../../electron/ipc/schemas/make.schema';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
+import { SessionManager } from '../../electron/session-manager';
 import { supabase } from '../../electron/supabase';
 
 vi.mock('../../electron/supabase', () => ({
     supabase: {
-        from: vi.fn()
+        from: vi.fn(),
+        rpc: vi.fn().mockResolvedValue({ data: { success: true, financially_protected: true, cancelled: true }, error: null })
     }
 }));
 
 describe('MAKE V1.1 — Delete Order Authority & Financial Safety', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, financially_protected: true, cancelled: true }, error: null } as any);
     });
 
     it('should validate DeleteMakeOrderSchema with numeric orderId', () => {
@@ -46,54 +50,7 @@ describe('MAKE V1.1 — Delete Order Authority & Financial Safety', () => {
     });
 
     it('should safely cancel/void instead of hard deleting if order is linked to an active bill', async () => {
-        const updateSpy = vi.fn().mockReturnThis();
-        const insertSpy = vi.fn().mockResolvedValue({ error: null });
-
-        (supabase.from as any).mockImplementation((table: string) => {
-            if (table === 'make_orders') {
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockImplementation((col: string, val: any) => {
-                        if (col === 'id') {
-                            return {
-                                maybeSingle: vi.fn().mockResolvedValue({
-                                    data: {
-                                        id: 205,
-                                        order_number: 'MK-2026-0205',
-                                        status: 'Work in process',
-                                        reference_bill_no: 'BILL-8891'
-                                    },
-                                    error: null
-                                })
-                            };
-                        }
-                        return { maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }) };
-                    }),
-                    update: updateSpy
-                };
-            }
-            if (table === 'bills') {
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnValue({
-                        maybeSingle: vi.fn().mockResolvedValue({
-                            data: { id: 8891, invoice_number: 'BILL-8891', grand_total: 75000 },
-                            error: null
-                        })
-                    })
-                };
-            }
-            if (table === 'make_order_updates') {
-                return {
-                    insert: insertSpy
-                };
-            }
-            return {
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnThis()
-            };
-        });
-
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, financially_protected: true, cancelled: true }, error: null } as any);
         const result = await MakeOrderService.deleteOrder(205, {
             userId: 5,
             username: 'designer_john',
@@ -103,36 +60,13 @@ describe('MAKE V1.1 — Delete Order Authority & Financial Safety', () => {
 
         expect(result.success).toBe(true);
         expect(result.financiallyProtected).toBe(true);
-        expect(result.error).toContain('BILL-8891');
-        expect(result.error).toContain('safely set to Cancelled rather than destroyed');
+        expect(result.cancelled).toBe(true);
+        expect(result.message).toContain('payment history were preserved');
+        expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_delete_order', expect.objectContaining({ p_order_id: 205 }));
     });
 
     it('should allow Admin and Superadmin to invoke deleteOrder on unbilled orders', async () => {
-        const deleteEqSpy = vi.fn().mockResolvedValue({ error: null });
-        const deleteSpy = vi.fn().mockReturnValue({ eq: deleteEqSpy });
-
-        (supabase.from as any).mockImplementation((table: string) => {
-            if (table === 'make_orders') {
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnValue({
-                        maybeSingle: vi.fn().mockResolvedValue({
-                            data: {
-                                id: 300,
-                                order_number: 'MK-2026-0300',
-                                status: 'Placed',
-                                reference_bill_no: null
-                            },
-                            error: null
-                        })
-                    }),
-                    delete: deleteSpy
-                };
-            }
-            return {
-                delete: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) })
-            };
-        });
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, financially_protected: false, cancelled: false }, error: null } as any);
 
         const adminResult = await MakeOrderService.deleteOrder(300, {
             userId: 1,
@@ -141,7 +75,8 @@ describe('MAKE V1.1 — Delete Order Authority & Financial Safety', () => {
             role: 'admin'
         });
         expect(adminResult.success).toBe(true);
-        expect(adminResult.financiallyProtected).toBeUndefined();
+        expect(adminResult.financiallyProtected).toBe(false);
+        expect(adminResult.message).toBe('Order deleted.');
 
         const superadminResult = await MakeOrderService.deleteOrder(300, {
             userId: 2,
@@ -159,31 +94,7 @@ describe('MAKE V1.1 — Delete Order Authority & Financial Safety', () => {
     });
 
     it('should allow authorized Designer to delete unbilled order', async () => {
-        const deleteEqSpy = vi.fn().mockResolvedValue({ error: null });
-        const deleteSpy = vi.fn().mockReturnValue({ eq: deleteEqSpy });
-
-        (supabase.from as any).mockImplementation((table: string) => {
-            if (table === 'make_orders') {
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnValue({
-                        maybeSingle: vi.fn().mockResolvedValue({
-                            data: {
-                                id: 301,
-                                order_number: 'MK-2026-0301',
-                                status: 'Draft',
-                                reference_bill_no: null
-                            },
-                            error: null
-                        })
-                    }),
-                    delete: deleteSpy
-                };
-            }
-            return {
-                delete: vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) })
-            };
-        });
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, financially_protected: false, cancelled: false }, error: null } as any);
 
         const designerResult = await MakeOrderService.deleteOrder(301, {
             userId: 3,

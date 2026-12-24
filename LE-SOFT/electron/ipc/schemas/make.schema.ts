@@ -77,6 +77,14 @@ export const CreateMakeOrderSchema = z.object({
     final_price: z.union([z.number().nonnegative(), z.string(), z.null()]).optional(),
     money_received: z.union([z.number().nonnegative(), z.string(), z.null()]).optional(),
     moneyReceived: z.union([z.number().nonnegative(), z.string(), z.null()]).optional(),
+    initial_payment_method: z.string().max(40).nullable().optional(),
+    initial_payment_reference: z.string().max(100).nullable().optional(),
+    initial_payment_notes: z.string().max(1000).nullable().optional(),
+    initial_payment_attachment_url: z.string().max(2048).nullable().optional().refine(
+        val => !val || !/^\s*(data:|javascript:|vbscript:|file:)/i.test(val),
+        { message: 'Invalid payment attachment URL scheme' }
+    ),
+    initial_payment_attachment_name: z.string().max(255).nullable().optional(),
     amount_due: z.union([z.number(), z.string(), z.null()]).optional(),
     payment_status: z.string().optional(),
     production_hold: z.boolean().optional(),
@@ -141,6 +149,7 @@ export const UpdateProductionStageSchema = z.object({
     photoPath: z.string().optional(),
     photoBase64: z.string().optional(),
     photoUrl: z.string().nullable().optional(),
+    photoUrls: z.array(z.string().min(1)).max(8).optional(),
     expected_updated_at: z.string().nullable().optional(),
     expectedUpdatedAt: z.string().nullable().optional(),
     expected_version: z.number().int().positive().nullable().optional(),
@@ -195,6 +204,7 @@ export const DeleteMakeOrderSchema = z.object({
 export const CancelMakeOrderSchema = z.object({
     orderId: z.union([z.string().min(1), z.number()]),
     reason: z.string().trim().min(3, 'A cancellation reason (at least 3 characters) is required').max(1000),
+    idempotencyKey: z.string().uuid().optional(),
     expected_updated_at: z.string().nullable().optional(),
     expectedUpdatedAt: z.string().nullable().optional(),
     expected_version: z.number().int().positive().nullable().optional(),
@@ -482,7 +492,18 @@ export const RecordOrderPaymentSchema = z.object({
     paymentMethod: z.string().optional(),
     payment_method: z.string().optional(),
     reference: z.string().optional(),
-    notes: z.string().optional()
+    notes: z.string().optional(),
+    attachmentUrl: z.string().max(2048).nullable().optional().refine(
+        val => !val || !/^\s*(data:|javascript:|vbscript:|file:)/i.test(val),
+        { message: 'Invalid payment attachment URL scheme' }
+    ),
+    attachment_url: z.string().max(2048).nullable().optional().refine(
+        val => !val || !/^\s*(data:|javascript:|vbscript:|file:)/i.test(val),
+        { message: 'Invalid payment attachment URL scheme' }
+    ),
+    attachmentName: z.string().max(255).nullable().optional(),
+    attachment_name: z.string().max(255).nullable().optional(),
+    idempotency_key: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i, 'A valid payment request key is required')
 }).transform(val => ({
     orderId: val.orderId || val.order_id || 0,
     order_id: val.orderId || val.order_id || 0,
@@ -490,7 +511,12 @@ export const RecordOrderPaymentSchema = z.object({
     paymentMethod: val.paymentMethod || val.payment_method || 'CASH',
     payment_method: val.paymentMethod || val.payment_method || 'CASH',
     reference: val.reference,
-    notes: val.notes
+    notes: val.notes,
+    attachmentUrl: val.attachmentUrl || val.attachment_url || null,
+    attachment_url: val.attachmentUrl || val.attachment_url || null,
+    attachmentName: val.attachmentName || val.attachment_name || null,
+    attachment_name: val.attachmentName || val.attachment_name || null,
+    idempotency_key: val.idempotency_key
 })).refine(val => val.orderId > 0, { message: 'Valid orderId is required' });
 
 export const ProductionApprovalDecisionSchema = DecideProductionApprovalSchema;

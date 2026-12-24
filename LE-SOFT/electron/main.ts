@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, dialog, ipcMain, session } from 'electron';
+import { app, BrowserWindow, Menu, dialog, ipcMain, session, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { autoUpdater } from 'electron-updater';
@@ -16,7 +16,7 @@ import { MediaProtocolService } from './services/media/MediaProtocolService';
 import { NASConnectionManager } from './services/make/NASConnectionManager';
 import { WindowsNotificationService } from './services/WindowsNotificationService';
 import { WatchdogService } from './services/WatchdogService';
-import { getManualUpdateFeedUrl, isPrereleaseVersion, selectManualUpdateRelease, type GitHubReleaseLike } from './services/updater/versionCompare';
+import { getAllowedReleasePageUrl, getManualUpdateFeedUrl, isPrereleaseVersion, selectManualUpdateRelease, type GitHubReleaseLike } from './services/updater/versionCompare';
 import { getRuntimeEnvironment } from './runtime-environment';
 import { initializeWorkstationProvisioning } from './services/auth/WorkstationEnrollmentService';
 
@@ -126,12 +126,14 @@ function setupAutoUpdater() {
             const newer = selectManualUpdateRelease(currentVersion, releases);
 
             if (newer) {
+                const releaseUrl = getAllowedReleasePageUrl(newer.html_url, 'sabbir-404', 'Leading-Edge-ECO-System');
                 updaterLogger.info(`Manual fallback: ${newer.tag_name} available (current: v${currentVersion})`);
                 broadcast({
                     status: 'available',
                     isManual: true,
                     info: {
                         version: newer.tag_name,
+                        releaseUrl,
                         releaseNotes: 'Automatic installation is unavailable because this Mac build is unsigned. Please download the latest version from the releases page manually.'
                     }
                 });
@@ -175,6 +177,18 @@ function setupAutoUpdater() {
         }
     });
     
+    ipcMain.handle('open-update-release-page', async (_event, candidateUrl?: string) => {
+        const safeUrl = getAllowedReleasePageUrl(candidateUrl, 'sabbir-404', 'Leading-Edge-ECO-System');
+        try {
+            await shell.openExternal(safeUrl);
+            return { opened: true, url: safeUrl };
+        } catch (e: any) {
+            const cleanMsg = sanitizeUpdaterLog(e?.message);
+            updaterLogger.error(`Failed to open release page: ${cleanMsg}`);
+            return { opened: false, url: safeUrl, error: cleanMsg };
+        }
+    });
+
     ipcMain.handle('install-update', async () => {
         if (!app.isPackaged) return { status: 'idle' };
         try {

@@ -293,7 +293,8 @@ describe('MAKE Module — Initial Payment & Outstanding Due Regression Suite', (
         amount: 15000,
         payment_method: 'BANK_TRANSFER',
         reference: 'TXN-998877',
-        notes: 'Second installment paid'
+        notes: 'Second installment paid',
+        idempotency_key: '8b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2240'
       };
 
       const parsed = RecordOrderPaymentSchema.safeParse(paymentPayload);

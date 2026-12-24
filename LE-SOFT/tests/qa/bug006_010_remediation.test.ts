@@ -460,69 +460,23 @@ describe('BUG-006 through BUG-010 Remediation Verification', () => {
     describe('BUG-008(3F): MakeOrderService 2331 approval snapshots item_cost_price', () => {
         it('updates make_order_items using item_cost_price (unit cost) and never writes legacy cost_price', async () => {
             const supaMod = await import('../../electron/supabase');
-            const versionMod = await import('../../electron/services/make/MakeVersionService');
-            const itemUpdates: any[] = [];
-
-            vi.spyOn(versionMod.MakeVersionService, 'createSnapshot').mockResolvedValue({ success: true, versionNumber: 2 });
-            vi.spyOn(versionMod.MakeVersionService, 'recordApprovalAudit').mockResolvedValue({ success: true } as any);
+            const { SessionManager } = await import('../../electron/session-manager');
+            const tokenSpy = vi.spyOn(SessionManager, 'getOperatorSessionToken').mockReturnValue('test-operator-session-token');
+            const rpcCalls: Array<{ fn: string; args: any }> = [];
 
             const mockClient: any = {
-                from: (table: string) => {
-                    let pendingUpdatePayload: any = null;
-                    const chain: any = {
-                        select: () => chain,
-                        eq: () => chain,
-                        in: () => chain,
-                        maybeSingle: async () => {
-                            if (table === 'make_orders') {
-                                return {
-                                    data: {
-                                        id: 77,
-                                        order_number: 'ORD-2331',
-                                        furniture_name: '2331 3-Person Workstation',
-                                        sale_price: 29340,
-                                        cost_price: 20000,
-                                        amount_due: 0,
-                                        money_received: 29340,
-                                        payment_status: 'paid',
-                                        approval_status: 'awaiting_designer',
-                                        admin_approval_status: 'pending_review',
-                                        production_hold: true,
-                                        current_version: 1,
-                                        custom_details: {},
-                                    },
-                                    error: null,
-                                };
-                            }
-                            return { data: null, error: null };
-                        },
-                        update: (payload: any) => {
-                            pendingUpdatePayload = payload;
-                            return chain;
-                        },
-                        insert: () => chain,
-                        then: (resolve: any) => {
-                            if (table === 'make_order_items' && pendingUpdatePayload) {
-                                itemUpdates.push(pendingUpdatePayload);
-                                return resolve({ error: null });
-                            }
-                            if (table === 'make_order_items') {
-                                return resolve({
-                                    data: [{ id: 501, order_id: 77, product_id: 2331, product_name: '2331', quantity: 2, item_cost_price: null }],
-                                    error: null,
-                                });
-                            }
-                            if (table === 'make_products') {
-                                return resolve({ data: [{ id: 2331, product_code: '2331' }], error: null });
-                            }
-                            return resolve({ data: [], error: null });
-                        },
-                    };
-                    return chain;
-                },
+                rpc: vi.fn(async (fn: string, args: any) => {
+                    rpcCalls.push({ fn, args });
+                    return { data: { success: true, order_id: 77, version: 1 }, error: null };
+                }),
+                from: () => ({
+                    select: () => ({ or: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+                    insert: async () => ({ error: null })
+                })
             };
 
             vi.spyOn(supaMod.failoverEngine, 'getActiveQueryClient').mockReturnValue(mockClient);
+            vi.spyOn(supaMod.failoverEngine, 'getActiveClient').mockReturnValue(mockClient);
             vi.spyOn(supaMod.failoverEngine, 'executeWrite').mockImplementation(async (writeFn: any) => writeFn(mockClient));
 
             const res = await MakeOrderService.approveOrder({
@@ -534,11 +488,20 @@ describe('BUG-006 through BUG-010 Remediation Verification', () => {
                     timestamp: new Date().toISOString(),
                 },
             });
+            tokenSpy.mockRestore();
 
             expect(res.success).toBe(true);
-            expect(itemUpdates).toHaveLength(1);
-            expect(itemUpdates[0]).toEqual({ item_cost_price: 10000 });
-            expect('cost_price' in itemUpdates[0]).toBe(false);
+            expect(rpcCalls).toHaveLength(1);
+            expect(rpcCalls[0].fn).toBe('le_make_desktop_approve_order');
+            expect(rpcCalls[0].args.p_order_id).toBe(77);
+            expect(rpcCalls[0].args.p_override?.overrideReason).toBe('Verified invoice quote');
+
+            const migration102Sql = fs.readFileSync(
+                path.resolve(__dirname, '../../database/truenas/migrations/102_atomic_make_order_lifecycle.sql'),
+                'utf8'
+            );
+            expect(migration102Sql).toMatch(/UPDATE public\.make_order_items[^;]*SET item_cost_price\s*=/);
+            expect(migration102Sql).not.toMatch(/UPDATE public\.make_order_items[^;]*SET\s+cost_price\s*=/);
         });
     });
 });

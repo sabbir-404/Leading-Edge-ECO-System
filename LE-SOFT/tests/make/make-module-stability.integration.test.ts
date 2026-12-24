@@ -41,6 +41,8 @@ const h = vi.hoisted(() => {
     const state: {
         calls: Array<{ table: string; op: 'insert' | 'update' | 'delete' | 'select'; body?: any }>;
         responder: (table: string, op: string, body?: any) => { data: any; error: any } | Promise<{ data: any; error: any }>;
+        rpcCalls: Array<{ name: string; args: any }>;
+        rpcResponder: (name: string, args: any) => { data: any; error: any } | Promise<{ data: any; error: any }>;
         cloudCalls: Array<{ table: string; row: any }>;
         handlers: Record<string, Function>;
         quotaReserved: number;
@@ -49,6 +51,8 @@ const h = vi.hoisted(() => {
     } = {
         calls: [],
         responder: () => ({ data: { id: 101, order_number: 'MAKE-2026-999999' }, error: null }),
+        rpcCalls: [],
+        rpcResponder: () => ({ data: { success: true, id: 101, order_number: 'MAKE-2026-999999' }, error: null }),
         cloudCalls: [],
         handlers: {},
         quotaReserved: 0,
@@ -145,6 +149,10 @@ vi.mock('electron', () => {
 vi.mock('../../electron/supabase', () => ({
     supabase: {
         from: vi.fn((table: string) => h.makeBuilder(table)),
+        rpc: vi.fn((name: string, args: any) => {
+            h.state.rpcCalls.push({ name, args });
+            return Promise.resolve(h.state.rpcResponder(name, args));
+        }),
         storage: {
             from: vi.fn((bucket: string) => h.getStorageBucket(bucket))
         }
@@ -208,6 +216,8 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
     beforeEach(() => {
         vi.restoreAllMocks();
         h.state.calls = [];
+        h.state.rpcCalls = [];
+        h.state.rpcResponder = () => ({ data: { success: true, id: 101, order_number: 'MAKE-2026-999999' }, error: null });
         h.state.cloudCalls = [];
         h.state.storageUploads = [];
         h.state.handlers = {};
@@ -225,6 +235,7 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             role: 'furniture_designer',
             permissions: { manage_make_orders: true, manage_catalog: true, manage_global_product_attributes: true, write_make_catalog: true }
         });
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
 
         // Register handlers & clients
         DurableUploadService.getInstance().registerClients({ nas: null, supabase: supabase as any });
@@ -328,36 +339,22 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             expect(num1).not.toBe(num2);
         });
 
-        it('atomically rolls back order header if items insert fails', async () => {
-            let orderInserted = false;
-            let rollbackTriggered = false;
-
-            h.state.responder = (table: string, op: string) => {
-                if (table === 'make_orders' && op === 'insert') {
-                    orderInserted = true;
-                    return { data: { id: 888, order_number: 'MAKE-2026-888888' }, error: null };
-                }
-                if (table === 'make_order_items' && op === 'insert') {
-                    return { data: null, error: { code: '23502', message: 'Not-null violation on custom field' } };
-                }
-                if (table === 'make_orders' && op === 'delete') {
-                    rollbackTriggered = true;
-                    return { data: null, error: null };
-                }
-                return { data: null, error: null };
-            };
+        it('uses one atomic RPC and exposes a database failure without issuing compensating direct writes', async () => {
+            h.state.rpcResponder = () => ({ data: null, error: { code: '23502', message: 'Not-null violation during atomic create' } });
 
             const result = await MakeOrderService.createOrder({
                 furniture_name: 'Rollback Test Desk',
                 customer_name: 'Rollback Customer',
                 customer_phone: '01712345678',
+                idempotency_key: '8b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2240',
                 items: [{ product_name: 'Faulty Item', quantity: 1, item_cost_price: 100 }]
             } as CreateMakeOrderInput, actorSession);
 
             expect(result.success).toBe(false);
-            expect(result.error).toContain('Order creation rolled back');
-            expect(orderInserted).toBe(true);
-            expect(rollbackTriggered).toBe(true);
+            expect(result.error).toContain('Not-null violation during atomic create');
+            expect(h.state.rpcCalls).toHaveLength(1);
+            expect(h.state.rpcCalls[0].name).toBe('le_make_desktop_create_order');
+            expect(h.state.calls.filter((call) => ['make_orders', 'make_order_items', 'make_order_updates', 'make_order_payments'].includes(call.table) && call.op !== 'select')).toHaveLength(0);
         });
     });
 
@@ -1347,23 +1344,19 @@ describe('MAKE Module Stability & Verification Suite (LE-SOFT v1.8.12)', () => {
             const createdOrderId = 882;
             let insertedOrderHeader: any = null;
             h.state.responder = (table: string, op: string, body?: any) => {
-                if (table === 'make_orders' && op === 'insert') {
-                    insertedOrderHeader = body;
-                    return { data: { id: createdOrderId, order_number: 'MAKE-2026-000882' }, error: null };
-                }
-                if (table === 'make_order_items' && op === 'insert') {
-                    return { data: [{ id: 901, product_name: 'Executive Desk' }], error: null };
-                }
-                if (table === 'billing_customers') {
-                    return { data: { id: 44, name: 'Corporate Client', phone: '01711000000' }, error: null };
-                }
+                if (table === 'make_order_items' && op === 'select') return { data: [{ id: 901, product_name: 'Executive Desk' }], error: null };
                 return { data: {}, error: null };
+            };
+            h.state.rpcResponder = (_name, args) => {
+                insertedOrderHeader = args.p_order;
+                return { data: { success: true, id: createdOrderId, order_number: 'MAKE-2026-000882' }, error: null };
             };
 
             const orderInput: CreateMakeOrderInput = {
                 furniture_name: 'Executive Desk',
                 customer_name: 'Corporate Client',
                 customer_phone: '01711000000',
+                idempotency_key: '9b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2241',
                 delivery_date: '2026-11-30',
                 invoice_attachment_urls: [ephemeralSignedUrl],
                 items: [{

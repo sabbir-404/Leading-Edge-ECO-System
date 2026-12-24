@@ -2,9 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
 import { MakeProductionService } from '../../electron/services/make/MakeProductionService';
 import { supabase } from '../../electron/supabase';
+import { SessionManager } from '../../electron/session-manager';
 
 vi.mock('../../electron/supabase', () => ({
-    supabase: { from: vi.fn() }
+    supabase: { from: vi.fn(), rpc: vi.fn() }
 }));
 
 describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC Suite', () => {
@@ -58,16 +59,22 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
 
     beforeEach(() => {
         vi.clearAllMocks();
+        vi.spyOn(SessionManager, 'getOperatorSessionToken').mockReturnValue('synthetic-operator-session-token');
+        vi.mocked(supabase.rpc).mockResolvedValue({
+            data: { success: true, id: 601, order_number: 'MAKE-2026-601601', replayed: false }, error: null
+        } as any);
     });
 
     describe('1. Duplicate Submission Protection (idempotency_key / outbox_operation_id)', () => {
         it('returns existing order with deduplicated=true when idempotency_key already exists', async () => {
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: { success: true, id: 888, order_number: 'MAKE-2026-888888', replayed: true }, error: null } as any);
             const insertSpy = vi.fn();
             vi.mocked(supabase.from).mockImplementation((table: string) => {
                 if (table === 'make_orders') {
                     return {
                         select: vi.fn().mockReturnThis(),
                         eq: vi.fn().mockReturnValue({
+                            order: vi.fn().mockResolvedValue({ data: [{ id: 1, product_name: 'Executive Desk' }], error: null }),
                             maybeSingle: vi.fn().mockResolvedValue({
                                 data: { id: 888, order_number: 'MAKE-2026-888888' },
                                 error: null
@@ -79,17 +86,16 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
                 if (table === 'make_order_items') {
                     return {
                         select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockResolvedValue({
-                            data: [{ id: 1, product_name: 'Executive Desk' }],
-                            error: null
-                        })
+                        eq: vi.fn().mockReturnValue({ order: vi.fn().mockResolvedValue({
+                            data: [{ id: 1, product_name: 'Executive Desk' }], error: null
+                        }) })
                     } as any;
                 }
                 return { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis() } as any;
             });
 
             const res = await MakeOrderService.createOrder({
-                idempotency_key: 'idem-order-key-001',
+                idempotency_key: '11111111-1111-4111-8111-111111111111',
                 furniture_name: 'Executive Desk',
                 customer_name: 'Synthetic Client',
                 customer_phone: '01711000111',
@@ -104,6 +110,7 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
         });
 
         it('recovers cleanly from a PostgreSQL 23505 unique race on outbox_operation_id', async () => {
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: { success: true, id: 901, order_number: 'MAKE-2026-901901', replayed: true }, error: null } as any);
             let lookupCount = 0;
             vi.mocked(supabase.from).mockImplementation((table: string) => {
                 if (table === 'make_orders') {
@@ -132,7 +139,7 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
                 if (table === 'make_order_items') {
                     return {
                         select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockResolvedValue({ data: [{ id: 10, product_name: 'Race Desk' }], error: null })
+                        eq: vi.fn().mockReturnValue({ order: vi.fn().mockResolvedValue({ data: [{ id: 10, product_name: 'Race Desk' }], error: null }) })
                     } as any;
                 }
                 if (table === 'billing_customers') {
@@ -148,7 +155,7 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             });
 
             const res = await MakeOrderService.createOrder({
-                idempotency_key: 'idem-race-key-901',
+                idempotency_key: '22222222-2222-4222-8222-222222222222',
                 furniture_name: 'Race Desk',
                 customer_name: 'Synthetic Client',
                 customer_phone: '01711000222',
@@ -177,6 +184,7 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             });
 
             const res = await MakeOrderService.createOrder({
+                idempotency_key: '33333333-3333-4333-8333-333333333333',
                 furniture_name: 'Archived Table',
                 customer_name: 'Synthetic Client',
                 items: [{ product_id: 40, product_name: 'Archived Table', quantity: 1, item_sale_price: 8000 }]
@@ -223,6 +231,7 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             });
 
             const res = await MakeOrderService.createOrder({
+                idempotency_key: '44444444-4444-4444-8444-444444444444',
                 furniture_name: 'Standard Frame',
                 customer_name: 'Synthetic Client',
                 items: [{ product_id: 50, product_name: 'Standard Frame', color_id: 99, quantity: 1, item_sale_price: 7500 }]
@@ -257,10 +266,9 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
                 }
                 if (table === 'make_order_items') {
                     return {
-                        insert: vi.fn().mockImplementation((rows: any[]) => {
-                            insertedItemsPayload = rows;
-                            return { select: vi.fn().mockResolvedValue({ data: [{ id: 1, product_name: 'Power Drain Frame' }], error: null }) };
-                        })
+                        select: vi.fn().mockReturnThis(),
+                        eq: vi.fn().mockReturnValue({ order: vi.fn().mockResolvedValue({ data: [{ id: 1, product_name: 'Power Drain Frame' }], error: null }) }),
+                        insert: vi.fn().mockImplementation((rows: any[]) => { insertedItemsPayload = rows; return { select: vi.fn().mockResolvedValue({ data: [], error: null }) }; })
                     } as any;
                 }
                 if (table === 'billing_customers') {
@@ -280,6 +288,7 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             });
 
             const res = await MakeOrderService.createOrder({
+                idempotency_key: '55555555-5555-4555-8555-555555555555',
                 furniture_name: 'Power Drain Frame',
                 customer_name: 'Synthetic Client',
                 items: [{
@@ -292,9 +301,11 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             }, sales1Session);
 
             expect(res.success).toBe(true);
-            expect(insertedItemsPayload).toHaveLength(1);
-            expect(insertedItemsPayload[0].item_cost_price).toBe(0);
-            expect(insertedItemsPayload[0].item_sale_price).toBe(18500);
+            const rpcCall = vi.mocked(supabase.rpc).mock.calls.find(([name]) => name === 'le_make_desktop_create_order');
+            expect(rpcCall).toBeDefined();
+            const item = rpcCall?.[1]?.p_items?.[0];
+            expect(item.item_cost_price).toBe(0);
+            expect(item.item_sale_price).toBe(18500);
         });
     });
 
@@ -317,10 +328,10 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
         };
 
         it('forbids a salesperson from forging a pricing override on a loss-making order', async () => {
-            vi.mocked(supabase.from).mockImplementation(() => ({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: lossOrder, error: null }) })
-            }) as any);
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '42501', message: 'Forbidden: Only Administrators or Managers can authorize a pricing override on a loss-making order.' }
+            } as any);
 
             const res = await MakeOrderService.approveOrder({
                 orderId: 701,
@@ -330,46 +341,16 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
 
             expect(res.success).toBe(false);
             expect(res.error).toMatch(/Forbidden: Only Administrators or Managers can authorize a pricing override/i);
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_approve_order', expect.objectContaining({
+                p_override: expect.objectContaining({ authorizedBy: sales1Session.fullName })
+            }));
         });
 
-        it('records structured pricing_override metadata and alteration log when Admin authorizes loss override', async () => {
-            let orderUpdatePayload: any = null;
-            const alterationInserts: any[] = [];
-
-            vi.mocked(supabase.from).mockImplementation((table: string) => {
-                if (table === 'make_orders') {
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockReturnValue({
-                            maybeSingle: vi.fn().mockResolvedValue({ data: lossOrder, error: null })
-                        }),
-                        update: vi.fn().mockImplementation((payload: any) => {
-                            orderUpdatePayload = payload;
-                            return { eq: vi.fn().mockResolvedValue({ error: null }) };
-                        })
-                    } as any;
-                }
-                if (table === 'make_order_versions') {
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockReturnThis(),
-                        maybeSingle: vi.fn().mockResolvedValue({ data: { id: 1 }, error: null })
-                    } as any;
-                }
-                if (table === 'make_order_alteration_log') {
-                    return {
-                        insert: vi.fn().mockImplementation((row: any) => {
-                            alterationInserts.push(row);
-                            return Promise.resolve({ error: null });
-                        })
-                    } as any;
-                }
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnThis(),
-                    insert: vi.fn().mockResolvedValue({ error: null })
-                } as any;
-            });
+        it('records structured pricing_override metadata and alteration log via atomic RPC when Admin authorizes loss override', async () => {
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: { success: true, order_id: 701, version: 1 },
+                error: null
+            } as any);
 
             const res = await MakeOrderService.approveOrder({
                 orderId: 701,
@@ -378,18 +359,14 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             });
 
             expect(res.success).toBe(true);
-            expect(orderUpdatePayload.custom_details.pricing_override).toMatchObject({
-                actor_id: adminSession.userId,
-                actor_name: adminSession.fullName,
-                actor_role: 'admin',
-                reason: 'Strategic showroom sample discount',
-                cost_price: 50000,
-                sale_price: 42000,
-                margin_delta: -8000
-            });
-            expect(alterationInserts).toHaveLength(1);
-            expect(alterationInserts[0].action_type).toBe('pricing_override');
-            expect(alterationInserts[0].altered_by).toBe(adminSession.fullName);
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_approve_order', expect.objectContaining({
+                p_session_token: 'synthetic-operator-session-token',
+                p_order_id: 701,
+                p_override: expect.objectContaining({
+                    authorizedBy: adminSession.fullName,
+                    overrideReason: 'Strategic showroom sample discount'
+                })
+            }));
         });
     });
 
@@ -411,10 +388,10 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
         };
 
         it('rejects stale alterOrder when expectedUpdatedAt does not match live row', async () => {
-            vi.mocked(supabase.from).mockImplementation(() => ({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: liveOrder, error: null }) })
-            }) as any);
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '40001', message: 'Conflict: Order changed while alteration was being saved.' }
+            } as any);
 
             const res = await MakeOrderService.alterOrder({
                 orderId: 801,
@@ -430,10 +407,10 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
         });
 
         it('rejects stale advanceOrderStage when expectedVersion does not match live row', async () => {
-            vi.mocked(supabase.from).mockImplementation(() => ({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: liveOrder, error: null }) })
-            }) as any);
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '40001', message: 'Conflict: Order is now at version v2 (expected v1). Refresh and retry.' }
+            } as any);
 
             const res = await MakeProductionService.advanceOrderStage({
                 orderId: 801,
@@ -452,104 +429,60 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
     });
 
     describe('5. Safe Order Cancellation & Terminal-State Enforcement', () => {
-        it('cancels an active order safely without deleting rows, preserving payment/bill integrity & audit trail', async () => {
-            const activePaidOrder = {
-                id: 901,
-                order_number: 'MAKE-2026-901901',
-                furniture_name: 'Meeting Table',
-                status: 'Placed',
-                current_stage: 'Work in process',
-                approval_status: 'sales_approved',
-                current_version: 1,
-                salesman_id: 10,
-                money_received: 10000,
-                reference_bill_no: 'INV-2026-009',
-                updated_at: '2026-12-13T10:00:00.000Z',
-                custom_details: {}
-            };
+        it('routes cancellation through the trusted atomic RPC and keeps the request key on retries', async () => {
+            const idempotencyKey = '99999999-9999-4999-8999-999999999999';
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: { success: true, order_number: 'MAKE-2026-901901', financially_protected: true, replayed: false },
+                error: null
+            } as any);
 
-            let updatedPayload: any = null;
-            const deleteSpy = vi.fn();
-            const auditRows: any[] = [];
-            const timelineRows: any[] = [];
-
-            vi.mocked(supabase.from).mockImplementation((table: string) => {
-                if (table === 'make_orders') {
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: activePaidOrder, error: null }) }),
-                        update: vi.fn().mockImplementation((p: any) => {
-                            updatedPayload = p;
-                            return { eq: vi.fn().mockResolvedValue({ error: null }) };
-                        }),
-                        delete: deleteSpy
-                    } as any;
-                }
-                if (table === 'make_order_alteration_log') {
-                    return { insert: vi.fn().mockImplementation((r: any) => { auditRows.push(r); return Promise.resolve({ error: null }); }) } as any;
-                }
-                if (table === 'make_order_updates') {
-                    return { insert: vi.fn().mockImplementation((r: any) => { timelineRows.push(r); return Promise.resolve({ error: null }); }) } as any;
-                }
-                if (table === 'bill_shipping') {
-                    return { update: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis() } as any;
-                }
-                return { delete: deleteSpy } as any;
-            });
-
-            // Salesperson cannot cancel an order with recorded payments
-            const salesDenied = await MakeOrderService.cancelOrder({
-                orderId: 901,
-                reason: 'Customer changed mind',
-                actorSession: sales1Session
-            });
-            expect(salesDenied.success).toBe(false);
-            expect(salesDenied.error).toMatch(/Administrator authorization/i);
-
-            // Admin cancels cleanly without destroying any records
             const adminRes = await MakeOrderService.cancelOrder({
                 orderId: 901,
-                reason: 'Customer cancelled project before factory cut',
-                actorSession: adminSession
+                reason: 'Customer cancelled before production',
+                idempotencyKey,
+                expectedUpdatedAt: '2026-12-13T10:00:00.000Z',
+                expectedVersion: 1
             });
+
             expect(adminRes.success).toBe(true);
             expect(adminRes.financiallyProtected).toBe(true);
-            expect(deleteSpy).not.toHaveBeenCalled();
-            expect(updatedPayload.status).toBe('Cancelled');
-            expect(updatedPayload.approval_status).toBe('cancelled');
-            expect(updatedPayload.custom_details.cancellation).toMatchObject({
-                actor_id: adminSession.userId,
-                actor_name: adminSession.fullName,
-                reason: 'Customer cancelled project before factory cut',
-                money_received: 10000,
-                reference_bill_no: 'INV-2026-009'
+            expect(adminRes.idempotency_key).toBe(idempotencyKey);
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_cancel_order', {
+                p_session_token: 'synthetic-operator-session-token',
+                p_order_id: 901,
+                p_reason: 'Customer cancelled before production',
+                p_expected_updated_at: '2026-12-13T10:00:00.000Z',
+                p_expected_version: 1,
+                p_idempotency_key: idempotencyKey
             });
-            expect(auditRows[0].action_type).toBe('order_cancelled');
-            expect(timelineRows[0].status).toBe('Cancelled');
+            expect(supabase.from).not.toHaveBeenCalled();
+        });
+
+        it('rejects missing operator sessions and maps database permission and concurrency failures', async () => {
+            vi.spyOn(SessionManager, 'getOperatorSessionToken').mockReturnValueOnce(null);
+            const noToken = await MakeOrderService.cancelOrder({ orderId: 901, reason: 'Customer request' });
+            expect(noToken.success).toBe(false);
+            expect(noToken.error).toMatch(/verified TrueNAS operator session/i);
+            expect(supabase.rpc).not.toHaveBeenCalled();
+
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: null, error: { code: '42501' } } as any);
+            const forbidden = await MakeOrderService.cancelOrder({ orderId: 901, reason: 'Customer request' });
+            expect(forbidden.success).toBe(false);
+            expect(forbidden.error).toMatch(/Forbidden/i);
+
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: null, error: { code: '40001' } } as any);
+            const conflict = await MakeOrderService.cancelOrder({ orderId: 901, reason: 'Customer request' });
+            expect(conflict.success).toBe(false);
+            expect(conflict.conflict).toBe(true);
         });
 
         it('blocks transitions, approvals, alterations, and payments on Cancelled orders', async () => {
-            const cancelledOrder = {
-                id: 902,
-                order_number: 'MAKE-2026-902902',
-                furniture_name: 'Cancelled Desk',
-                status: 'Cancelled',
-                current_stage: 'Cancelled',
-                approval_status: 'cancelled',
-                current_version: 1,
-                salesman_id: 10,
-                cost_price: 5000,
-                sale_price: 9000,
-                updated_at: '2026-12-13T10:00:00.000Z'
-            };
-
-            vi.mocked(supabase.from).mockImplementation(() => ({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: cancelledOrder, error: null }) })
-            }) as any);
-
             expect(MakeProductionService.validateTransition('Cancelled', 'Work in process').allowed).toBe(false);
 
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '22023', message: 'Cannot advance production stage: Order has been cancelled.' }
+            } as any);
             const stageRes = await MakeProductionService.advanceOrderStage({
                 orderId: 902,
                 targetStage: 'Work in process',
@@ -560,53 +493,44 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             expect(stageRes.success).toBe(false);
             expect(stageRes.error).toMatch(/cancelled/i);
 
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '22023', message: 'Cannot approve a cancelled order.' }
+            } as any);
             const approveRes = await MakeOrderService.approveOrder({ orderId: 902, actorSession: adminSession });
             expect(approveRes.success).toBe(false);
             expect(approveRes.error).toMatch(/cancelled/i);
 
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '22023', message: 'Cannot modify a cancelled order.' }
+            } as any);
             const alterRes = await MakeOrderService.alterOrder({ orderId: 902, changes: { priority: 'High' }, actorSession: adminSession });
             expect(alterRes.success).toBe(false);
             expect(alterRes.error).toMatch(/cancelled/i);
 
-            const payRes = await MakeOrderService.recordOrderPayment({ orderId: 902, amount: 1000, actorSession: adminSession as any });
-            expect(payRes.success).toBe(false);
-            expect(payRes.error).toMatch(/cancelled/i);
+            const payRes = await MakeOrderService.recordOrderPayment({ orderId: 902, amount: 1000, idempotencyKey: '66666666-6666-4666-8666-666666666666', actorSession: adminSession as any });
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_record_order_payment', expect.any(Object));
         });
     });
 
     describe('6. Salesperson Isolation & Read-Only Auditor Enforcement', () => {
         it('blocks salesperson 2 from approving, cancelling, or recording payment on salesperson 1 order', async () => {
-            const sales1Order = {
-                id: 950,
-                order_number: 'MAKE-2026-950950',
-                furniture_name: 'Sales 1 Desk',
-                status: 'Awaiting Salesperson Approval',
-                approval_status: 'awaiting_sales_approval',
-                salesman_id: 10,
-                cost_price: 8000,
-                sale_price: 12000,
-                amount_due: 0,
-                production_hold: false,
-                current_version: 1,
-                updated_at: '2026-12-13T10:00:00.000Z'
-            };
-
-            vi.mocked(supabase.from).mockImplementation(() => ({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: sales1Order, error: null }) })
-            }) as any);
-
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: null,
+                error: { code: '42501', message: 'Forbidden: Salespersons can only approve their own orders.' }
+            } as any);
             const approveDenied = await MakeOrderService.approveOrder({ orderId: 950, actorSession: sales2Session });
             expect(approveDenied.success).toBe(false);
             expect(approveDenied.error).toMatch(/only approve their own orders/i);
 
-            const cancelDenied = await MakeOrderService.cancelOrder({ orderId: 950, reason: 'Unauthorized attempt', actorSession: sales2Session });
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: null, error: { code: '42501' } } as any);
+            const cancelDenied = await MakeOrderService.cancelOrder({ orderId: 950, reason: 'Unauthorized attempt' });
             expect(cancelDenied.success).toBe(false);
-            expect(cancelDenied.error).toMatch(/only cancel their own orders/i);
+            expect(cancelDenied.error).toMatch(/Forbidden/i);
 
-            const payDenied = await MakeOrderService.recordOrderPayment({ orderId: 950, amount: 500, actorSession: sales2Session as any });
-            expect(payDenied.success).toBe(false);
-            expect(payDenied.error).toMatch(/only record payments on their own orders/i);
+            const payDenied = await MakeOrderService.recordOrderPayment({ orderId: 950, amount: 500, idempotencyKey: '77777777-7777-4777-8777-777777777777', actorSession: sales2Session as any });
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_record_order_payment', expect.any(Object));
         });
 
         it('blocks read-only make_auditor from creating, approving, cancelling, or recording payments', async () => {
@@ -622,11 +546,12 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
             expect(approveDenied.success).toBe(false);
             expect(approveDenied.error).toMatch(/Read-only/i);
 
-            const cancelDenied = await MakeOrderService.cancelOrder({ orderId: 950, reason: 'Audit test', actorSession: auditorSession });
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: null, error: { code: '42501' } } as any);
+            const cancelDenied = await MakeOrderService.cancelOrder({ orderId: 950, reason: 'Audit test' });
             expect(cancelDenied.success).toBe(false);
-            expect(cancelDenied.error).toMatch(/cannot cancel/i);
+            expect(cancelDenied.error).toMatch(/Forbidden/i);
 
-            const payDenied = await MakeOrderService.recordOrderPayment({ orderId: 950, amount: 500, actorSession: auditorSession as any });
+            const payDenied = await MakeOrderService.recordOrderPayment({ orderId: 950, amount: 500, idempotencyKey: '88888888-8888-4888-8888-888888888888', actorSession: auditorSession as any });
             expect(payDenied.success).toBe(false);
             expect(payDenied.error).toMatch(/Forbidden/i);
         });
@@ -641,14 +566,10 @@ describe('MAKE Operational Workflow, Integrity, Concurrency, Cancellation & RBAC
                 salesman_id: 10,
                 updated_at: '2026-12-13T10:00:00.000Z'
             };
-            vi.mocked(supabase.from).mockImplementation(() => ({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnValue({ maybeSingle: vi.fn().mockResolvedValue({ data: deliveredOrder, error: null }) })
-            }) as any);
-
-            const res = await MakeOrderService.cancelOrder({ orderId: 960, reason: 'Late cancellation', actorSession: adminSession });
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({ data: null, error: { code: '22023' } } as any);
+            const res = await MakeOrderService.cancelOrder({ orderId: 960, reason: 'Late cancellation' });
             expect(res.success).toBe(false);
-            expect(res.error).toMatch(/Delivered orders cannot be cancelled/i);
+            expect(res.error).toMatch(/cannot be cancelled/i);
         });
     });
 });

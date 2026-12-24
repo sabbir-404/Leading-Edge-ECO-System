@@ -429,6 +429,7 @@ export interface ElectronAPI {
     // Auto-Update
     checkForUpdate: () => Promise<any>;
     downloadUpdate: () => Promise<any>;
+    openUpdateReleasePage: (url?: string) => Promise<{ opened: boolean; url: string; error?: string }>;
     installUpdate: () => Promise<any>;
     getAppVersion: () => Promise<string>;
     getRuntimeEnvironment: () => Promise<'development' | 'staging' | 'production'>;
@@ -505,7 +506,7 @@ export interface ElectronAPI {
     makeGetCustomerDetails?: (customerId: number | string) => Promise<{ success: boolean; customer?: any; error?: string }>;
     makeRequestProductionApproval?: (data: { orderId: number | string; notes?: string }) => Promise<{ success: boolean; error?: string; message?: string }>;
     makeDecideProductionApproval?: (data: { orderId: number | string; decision: 'approved' | 'rejected'; notes?: string }) => Promise<{ success: boolean; decision?: 'approved' | 'rejected'; error?: string; message?: string }>;
-    makeRecordOrderPayment?: (data: { orderId: number | string; amount: number; paymentMethod?: string; reference?: string; notes?: string }) => Promise<{ success: boolean; error?: string; moneyReceived?: number; amountDue?: number; paymentStatus?: string; productionHold?: boolean }>;
+    makeRecordOrderPayment?: (data: { orderId: number | string; amount: number; paymentMethod?: string; reference?: string; notes?: string; idempotency_key: string }) => Promise<{ success: boolean; error?: string; moneyReceived?: number; amountDue?: number; paymentStatus?: string; productionHold?: boolean }>;
     makeGetOrderPayments?: (orderId: number | string) => Promise<{ success: boolean; payments: any[]; error?: string }>;
     makeCreateCostingRequest?: (data: any) => Promise<any>;
     onMakeUploadProgress?: (callback: (progress: { operationId: string; fileName?: string; phase: string; uploadedBytes: number; totalBytes: number; percent: number }) => void) => () => void;

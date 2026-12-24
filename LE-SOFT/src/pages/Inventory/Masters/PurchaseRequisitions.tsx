@@ -780,7 +780,7 @@ const PurchaseRequisitions: React.FC = () => {
         return `৳${Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
     };
 
-    const formatStatusLabel = (status: string) => status.replace(/_/g, ' ');
+    const formatStatusLabel = (status?: string | null) => String(status || 'PENDING').replace(/_/g, ' ');
 
     const formatDate = (value?: string) => {
         if (!value) return '—';

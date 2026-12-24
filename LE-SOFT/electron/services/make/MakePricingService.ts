@@ -519,9 +519,20 @@ export class MakePricingService {
                 itemFinalPrice = Math.max(0, round2((rawSale * qty) - itemDiscAmount));
             }
 
+            const hasPreDiscountedUnitPrice = item.unit_sale_price !== undefined
+                && item.unit_sale_price !== null
+                && item.unit_sale_price !== ''
+                && rawSale !== null
+                && Number.isFinite(Number(item.unit_sale_price))
+                && Number(item.unit_sale_price) > rawSale + 0.001;
+
+            // Aggregate line discount only when item_sale_price was NOT already pre-discounted from unit_sale_price
+            const unappliedLineDiscount = hasPreDiscountedUnitPrice ? 0 : itemDiscAmount;
+            const grossUnitForCap = hasPreDiscountedUnitPrice ? Number(item.unit_sale_price) : rawSale;
+
             // Product-level discount limit aggregation (custom/non-catalog items have no discount capacity)
-            if (rawSale !== null && hasProduct) {
-                const itemSub = rawSale * qty;
+            if (grossUnitForCap !== null && hasProduct) {
+                const itemSub = grossUnitForCap * qty;
                 const aggLimitType: 'percent' | 'amount' = item.max_discount_type || (item.max_discount_amount !== undefined && item.max_discount_amount !== null && item.max_discount_amount !== '' ? 'amount' : 'percent');
                 const aggLimitRaw = item.max_discount_value !== undefined && item.max_discount_value !== null && item.max_discount_value !== ''
                     ? item.max_discount_value
@@ -551,7 +562,9 @@ export class MakePricingService {
                 discount_type: itemDiscType,
                 discount_value: itemDiscVal,
                 discount_amount: itemDiscAmount,
-                final_item_price: itemFinalPrice,
+                unapplied_discount_amount: unappliedLineDiscount,
+                already_discounted_amount: hasPreDiscountedUnitPrice ? itemDiscAmount : 0,
+                final_item_price: hasPreDiscountedUnitPrice ? round2((rawSale ?? 0) * qty) : itemFinalPrice,
                 total_cost: itemCostTotal,
                 total_sale: itemSaleTotal
             });
@@ -563,7 +576,8 @@ export class MakePricingService {
             ? round2((totalAllowedDiscountAmount / undiscountedSubtotal) * 100)
             : 0;
 
-        const totalLineDiscountAmount = round2(processedItems.reduce((acc, it) => acc + (it.discount_amount || 0), 0));
+        const totalLineDiscountAmount = round2(processedItems.reduce((acc, it) => acc + (it.unapplied_discount_amount || 0), 0));
+        const totalPreAppliedDiscountAmount = round2(processedItems.reduce((acc, it) => acc + (it.already_discounted_amount || 0), 0));
 
         // Process order discount
         let discType: 'percent' | 'amount' | null = null;
@@ -697,8 +711,30 @@ export class MakePricingService {
             }
         }
 
+        const effectiveDiscount = round2(totalLineDiscountAmount + orderDiscountAmount);
+        const cumulativeDiscountForCap = round2(effectiveDiscount + totalPreAppliedDiscountAmount);
+        if (hasAnyConfiguredDiscountLimit && cumulativeDiscountForCap > totalAllowedDiscountAmount + 0.001) {
+            return {
+                isValid: false,
+                error: `Combined discount (৳${cumulativeDiscountForCap.toLocaleString()}) exceeds the maximum permitted discount limit of ৳${totalAllowedDiscountAmount.toLocaleString()}.`,
+                subtotal: undiscountedSubtotal,
+                discountType: discType,
+                discountValue: discValue,
+                discountAmount: 0,
+                totalCostPrice: round2(totalCost),
+                totalSalePrice: undiscountedSubtotal,
+                finalPrice: undiscountedSubtotal,
+                marginAmount: null,
+                totalMargin: null,
+                isLossMaking: false,
+                maxAllowedDiscountAmount: totalAllowedDiscountAmount,
+                maxAllowedDiscountPercent: totalAllowedDiscountPercent,
+                items: processedItems
+            };
+        }
+
         const finalSalePrice = undiscountedSubtotal !== null
-            ? Math.max(0, round2(undiscountedSubtotal - orderDiscountAmount))
+            ? Math.max(0, round2(undiscountedSubtotal - effectiveDiscount))
             : null;
         const isLossMaking = finalSalePrice !== null && finalSalePrice < round2(totalCost);
         const marginAmount = finalSalePrice !== null ? round2(finalSalePrice - totalCost) : null;
@@ -708,7 +744,7 @@ export class MakePricingService {
             subtotal: undiscountedSubtotal,
             discountType: discType,
             discountValue: discValue,
-            discountAmount: orderDiscountAmount > 0 ? orderDiscountAmount : totalLineDiscountAmount,
+            discountAmount: effectiveDiscount,
             totalCostPrice: round2(totalCost),
             totalSalePrice: finalSalePrice,
             finalPrice: finalSalePrice,
@@ -977,19 +1013,16 @@ export class MakePricingService {
                     ...it,
                     item_cost_price: sanitizedCost,
                     item_sale_price: sanitizedSale,
-                    max_discount_type: it.max_discount_type || catalogProd?.max_discount_type || null,
-                    max_discount_value: it.max_discount_value !== undefined && it.max_discount_value !== null
-                        ? it.max_discount_value
-                        : (catalogProd?.max_discount_value ?? null)
+                    // Never accept client-supplied discount limits over authoritative catalog DB rules.
+                    max_discount_type: catalogProd ? (catalogProd.max_discount_type || null) : null,
+                    max_discount_value: catalogProd ? (catalogProd.max_discount_value ?? null) : null,
                 });
             } else {
                 // Designer, Admin, Super Admin
                 sanitizedItems.push({
                     ...it,
-                    max_discount_type: it.max_discount_type || catalogProd?.max_discount_type || null,
-                    max_discount_value: it.max_discount_value !== undefined && it.max_discount_value !== null
-                        ? it.max_discount_value
-                        : (catalogProd?.max_discount_value ?? null)
+                    max_discount_type: catalogProd ? (catalogProd.max_discount_type || null) : (it.max_discount_type || null),
+                    max_discount_value: catalogProd ? (catalogProd.max_discount_value ?? null) : (it.max_discount_value ?? null),
                 });
             }
         }

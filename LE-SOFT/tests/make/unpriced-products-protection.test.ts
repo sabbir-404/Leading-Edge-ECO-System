@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
+import { SessionManager } from '../../electron/session-manager';
 import { MakePricingService } from '../../electron/services/make/MakePricingService';
 import { supabase } from '../../electron/supabase';
 
 vi.mock('../../electron/supabase', () => ({
-    supabase: { from: vi.fn() }
+    supabase: { from: vi.fn(), rpc: vi.fn() }
 }));
 
 describe('Unpriced 50-4772 Products (Codes 2200-2217) Protection Suite', () => {
@@ -33,6 +34,7 @@ describe('Unpriced 50-4772 Products (Codes 2200-2217) Protection Suite', () => {
 
     beforeEach(() => {
         vi.clearAllMocks();
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
         const query: any = {
             select: vi.fn().mockReturnThis(),
             eq: vi.fn().mockReturnThis(),
@@ -42,6 +44,7 @@ describe('Unpriced 50-4772 Products (Codes 2200-2217) Protection Suite', () => {
             maybeSingle: vi.fn().mockResolvedValue({ data: unpricedOrder, error: null })
         };
         vi.mocked(supabase.from).mockReturnValue(query);
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true }, error: null } as any);
     });
 
     describe('Backend / Service-Level Order Approval Gates', () => {
@@ -74,7 +77,7 @@ describe('Unpriced 50-4772 Products (Codes 2200-2217) Protection Suite', () => {
                 });
 
                 expect(result.success).toBe(false);
-                expect(result.error).toMatch(/cannot edit order (cost|sale) prices/i);
+                expect(result.error).toMatch(/cannot edit order (cost|sale|cost or sale) prices/i);
             }
         });
 
@@ -89,6 +92,11 @@ describe('Unpriced 50-4772 Products (Codes 2200-2217) Protection Suite', () => {
                     set_make_sale_price: true
                 }
             };
+
+            vi.mocked(supabase.rpc).mockResolvedValueOnce({
+                data: { success: true, version: 1, total_cost_price: 6500, total_sale_price: 9200 },
+                error: null
+            } as any);
 
             const result = await MakeOrderService.saveDesignerSpecsAndPricing({
                 orderId: 2205,
@@ -109,6 +117,9 @@ describe('Unpriced 50-4772 Products (Codes 2200-2217) Protection Suite', () => {
             expect(result.success).toBe(true);
             expect(result.totalCostPrice).toBe(6500);
             expect(result.totalSalePrice).toBe(9200);
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_save_pricing_and_specs', expect.objectContaining({
+                p_session_token: 'synthetic-test-operator-session', p_order_id: 2205
+            }));
         });
 
         it('allows order approval ONLY after designer pricing has been applied and validated', () => {

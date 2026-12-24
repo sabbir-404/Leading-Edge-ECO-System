@@ -234,7 +234,8 @@ describe('LE-SOFT MAKE Interface & Catalog Data Presentation Suite', () => {
             expect(modalSrc).toContain('const hasSaleInput =');
 
             const makeHandlerSrc = fs.readFileSync(path.resolve(__dirname, '../../electron/ipc/handlers/make.ts'), 'utf8');
-            expect(makeHandlerSrc).toContain('category.ilike.%${search}%,description.ilike.%${search}%');
+            expect(makeHandlerSrc).toContain('category.ilike.${qSearch},description.ilike.${qSearch}');
+            expect(makeHandlerSrc).toContain('quotePostgrestFilterValue');
             expect(makeHandlerSrc).toContain('hasExplicitCostInput');
             expect(makeHandlerSrc).toContain('hasExplicitSaleInput');
 

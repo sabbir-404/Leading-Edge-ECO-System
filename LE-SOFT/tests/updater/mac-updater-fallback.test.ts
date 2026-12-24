@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
     parseVersion,
     isPrereleaseVersion,
@@ -6,6 +8,7 @@ import {
     isNewerVersion,
     selectManualUpdateRelease,
     getManualUpdateFeedUrl,
+    getAllowedReleasePageUrl,
     type GitHubReleaseLike
 } from '../../electron/services/updater/versionCompare';
 
@@ -222,6 +225,50 @@ describe('macOS Manual Updater Fallback & SemVer Regression Suite', () => {
         it('constructs correct GitHub releases API URL', () => {
             const url = getManualUpdateFeedUrl('sabbir-404', 'Leading-Edge-ECO-System');
             expect(url).toBe('https://api.github.com/repos/sabbir-404/Leading-Edge-ECO-System/releases?per_page=30');
+        });
+    });
+
+    describe('5. v1.9.3-test.2 → v1.9.4 Candidate & Manual Release Page Safety', () => {
+        const candidateFeed: GitHubReleaseLike[] = [
+            { tag_name: 'v1.9.1', prerelease: false, draft: false, html_url: 'https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.1' },
+            { tag_name: 'v1.9.3-test.2', prerelease: true, draft: false, html_url: 'https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.3-test.2' },
+            { tag_name: 'v1.9.3-test.3', prerelease: true, draft: false, html_url: 'https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.3-test.3' },
+            { tag_name: 'v1.9.4', prerelease: false, draft: false, html_url: 'https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4' },
+        ];
+
+        it('selects stable v1.9.4 for installed 1.9.3-test.2 (over v1.9.3-test.3)', () => {
+            const selected = selectManualUpdateRelease('1.9.3-test.2', candidateFeed);
+            expect(selected?.tag_name).toBe('v1.9.4');
+            expect(compareVersions('1.9.4', '1.9.3-test.2')).toBe(1);
+        });
+
+        it('selects stable v1.9.4 for installed 1.9.1 and ignores v1.9.4 for installed 1.9.6', () => {
+            expect(selectManualUpdateRelease('1.9.1', candidateFeed)?.tag_name).toBe('v1.9.4');
+            expect(selectManualUpdateRelease('1.9.6', candidateFeed)).toBeNull();
+        });
+
+        it('allows only exact repository HTTPS GitHub release URLs', () => {
+            const fallback = 'https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/latest';
+            expect(getAllowedReleasePageUrl('https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4', 'sabbir-404', 'Leading-Edge-ECO-System'))
+                .toBe('https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4');
+            expect(getAllowedReleasePageUrl('http://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4', 'sabbir-404', 'Leading-Edge-ECO-System')).toBe(fallback);
+            expect(getAllowedReleasePageUrl('https://evil.example/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4', 'sabbir-404', 'Leading-Edge-ECO-System')).toBe(fallback);
+            expect(getAllowedReleasePageUrl('javascript:alert(1)', 'sabbir-404', 'Leading-Edge-ECO-System')).toBe(fallback);
+            expect(getAllowedReleasePageUrl('https://github.com/sabbir-404/Leading-Edge-ECO-System-evil/releases/tag/v1.9.4', 'sabbir-404', 'Leading-Edge-ECO-System')).toBe(fallback);
+            expect(getAllowedReleasePageUrl('https://user@github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4', 'sabbir-404', 'Leading-Edge-ECO-System')).toBe(fallback);
+            expect(getAllowedReleasePageUrl('', 'sabbir-404', 'Leading-Edge-ECO-System')).toBe(fallback);
+        });
+
+        it('routes UpdateBanner and Settings manual updates through openUpdateReleasePage instead of downloadUpdate()', () => {
+            const bannerSrc = fs.readFileSync(path.resolve(__dirname, '../../src/components/UpdateBanner.tsx'), 'utf8');
+            const settingsSrc = fs.readFileSync(path.resolve(__dirname, '../../src/pages/Settings/Settings.tsx'), 'utf8');
+            const mainSrc = fs.readFileSync(path.resolve(__dirname, '../../electron/main.ts'), 'utf8');
+            expect(bannerSrc).toContain('updateInfo?.isManual');
+            expect(bannerSrc).toContain('openUpdateReleasePage');
+            expect(bannerSrc).toContain('downloadUpdate()');
+            expect(settingsSrc).toContain('openUpdateReleasePage');
+            expect(mainSrc).toContain("ipcMain.handle('open-update-release-page'");
+            expect(mainSrc).toContain('getAllowedReleasePageUrl(candidateUrl');
         });
     });
 });

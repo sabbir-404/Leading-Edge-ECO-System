@@ -222,10 +222,10 @@ const AlterBill: React.FC = () => {
     const discountTotal = items.reduce((s, i) => s + Number(i.discount_amt || 0), 0);
     const grandTotal = subtotal - discountTotal;
 
-    const handleSave = async () => {
+    const handleSave = async (bypassPaymentPrompt = false) => {
         if (!selectedBill) return;
         // If new items were added, show payment popup first
-        if (newlyAddedItems.length > 0 && !pendingSave) {
+        if (newlyAddedItems.length > 0 && !bypassPaymentPrompt && !pendingSave) {
             await ensureProductsLoaded();
             setShowPaymentPopup(true);
             return;
@@ -449,7 +449,7 @@ const AlterBill: React.FC = () => {
                                         </button>
 
                                         <button
-                                            onClick={handleSave}
+                                            onClick={() => void handleSave()}
                                             disabled={saving}
                                             style={{ padding: '0.5rem 1.2rem', borderRadius: '8px', border: 'none', background: 'var(--accent-color)', color: 'white', cursor: saving ? 'default' : 'pointer', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.3rem', opacity: saving ? 0.7 : 1, fontSize: '0.85rem' }}
                                         >
@@ -986,7 +986,7 @@ const AlterBill: React.FC = () => {
                                     <button onClick={() => setShowPaymentPopup(false)} style={{ flex: 1, padding: '0.75rem', borderRadius: '8px', border: '1px solid #ddd', background: '#fff', cursor: 'pointer', fontWeight: 600 }}>Cancel</button>
                                     <button
                                         disabled={!selectedPayment}
-                                        onClick={() => { setShowPaymentPopup(false); setPendingSave(true); setTimeout(() => handleSave(), 50); }}
+                                        onClick={() => { setShowPaymentPopup(false); setPendingSave(false); void handleSave(true); }}
                                         style={{ flex: 2, padding: '0.75rem', borderRadius: '8px', border: 'none', background: selectedPayment ? 'var(--accent-color)' : '#ccc', color: '#fff', fontWeight: 700, cursor: selectedPayment ? 'pointer' : 'not-allowed', fontSize: '0.9rem', transition: 'all 0.15s' }}
                                     >Confirm & Save Bill</button>
                                 </div>

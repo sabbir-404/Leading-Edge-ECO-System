@@ -784,6 +784,7 @@ export function encryptObjectPartial(
     obj: Record<string, any>,
     keepPlain: string[] = []
 ): Record<string, any> {
+    if (!obj || typeof obj !== 'object') return obj;
     const extraSkip = new Set([...SKIP_KEYS, ...keepPlain]);
     const result: Record<string, any> = {};
     for (const [k, v] of Object.entries(obj)) {

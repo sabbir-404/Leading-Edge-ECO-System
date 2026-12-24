@@ -1,192 +1,16 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronDown, ChevronRight, Shield, CheckSquare, Square, Search, UserRound } from 'lucide-react';
+import { ChevronDown, ChevronRight, Shield, CheckSquare, Square, Search, UserRound, Globe } from 'lucide-react';
 import DashboardLayout from '../../components/DashboardLayout';
+import {
+    PERMISSION_GROUPS,
+    PORTAL_SYNC_PERMISSION_KEY,
+    MAKE_PORTAL_ACCESS_KEY,
+    isPortalSyncEnabled,
+    isAdminGroupName
+} from '../../utils/permissionCatalog';
 import '../Accounting/Masters/Masters.css';
-
-// ── Permissions Structure matching the Implementation Plan ──
-const PERMISSION_GROUPS = [
-    {
-        category: 'Masters',
-        desc: 'Core Accounting & Inventory entities',
-        perms: [
-            { key: 'read_group', label: 'Read Ledger Groups' }, { key: 'write_group', label: 'Write Ledger Groups' },
-            { key: 'read_ledger', label: 'Read Ledgers' }, { key: 'write_ledger', label: 'Write Ledgers' },
-            { key: 'read_voucher_type', label: 'Read Voucher Types' }, { key: 'write_voucher_type', label: 'Write Voucher Types' },
-            { key: 'read_currencies', label: 'Read Currencies' }, { key: 'write_currencies', label: 'Write Currencies' },
-            { key: 'read_stock_group', label: 'Read Stock Groups' }, { key: 'write_stock_group', label: 'Write Stock Groups' },
-            { key: 'read_stock_items', label: 'Read Stock Items' }, { key: 'write_stock_items', label: 'Write Stock Items' },
-            { key: 'read_units', label: 'Read Units' }, { key: 'write_units', label: 'Write Units' },
-            { key: 'read_products', label: 'Read Products' }, { key: 'write_products', label: 'Write Products' },
-            { key: 'delete_products', label: 'Delete Products' },
-            { key: 'read_product_ledger', label: 'View Product Ledger' },
-            { key: 'edit_product_information', label: 'Edit Product Information' },
-            { key: 'manage_product_origins', label: 'Manage Product Origins' },
-            { key: 'manage_product_model_rules', label: 'Manage Product Model Rules' },
-            { key: 'manage_product_attributes', label: 'Manage Product Attributes' },
-            { key: 'manage_low_stock_alerts', label: 'Manage Low Stock Alerts' },
-            { key: 'read_damaged_goods', label: 'View Damaged Goods' },
-            { key: 'manage_damaged_goods', label: 'Manage Damaged Goods' },
-            { key: 'read_godowns', label: 'Read Godowns' }, { key: 'write_godowns', label: 'Write Godowns' },
-        ]
-    },
-    {
-        category: 'Procurement',
-        desc: 'Purchase requisition workflow and approvals',
-        perms: [
-            { key: 'read_purchase_requisition', label: 'Read Purchase Requisitions' },
-            { key: 'create_purchase_requisition', label: 'Create Purchase Requisitions' },
-            { key: 'approve_store_requisition', label: 'Store Head Review & Approval' },
-            { key: 'add_purchase_estimates', label: 'Add Supplier Estimates' },
-            { key: 'audit_purchase_requisition', label: 'Audit Requisition' },
-            { key: 'director_approve_purchase_requisition', label: 'Director Approval' },
-            { key: 'purchase_requisition', label: 'Record Purchase' },
-            { key: 'receive_purchase_requisition', label: 'Receive Purchased Goods' },
-            { key: 'complete_purchase_requisition', label: 'Complete & Stock Requisition' },
-            { key: 'view_purchase_requisition_pricing', label: 'View Previous Purchase Prices' },
-            { key: 'view_purchase_requisition_audit', label: 'View Requisition Audit Trail' },
-            { key: 'alter_purchase_requisition', label: 'Alter Requisition Lines' },
-        ]
-    },
-    {
-        category: 'Billing',
-        desc: 'Point of Sale, Billing, and Exchanges',
-        perms: [
-            { key: 'read_bill', label: 'Read Bills' },
-            { key: 'write_bill', label: 'Create Bills' },
-            { key: 'alter_bill', label: 'Alter/Edit Bills' },
-            { key: 'add_bill_items', label: 'Add Products to Existing Bills' },
-            { key: 'see_all_bills', label: "View all users' bills (not just own)" },
-            { key: 'adjust_bill_price', label: 'Apply price adjustment on a bill' },
-            { key: 'delete_bill', label: 'Delete Bills' },
-            { key: 'initiate_exchange', label: 'Initiate Exchanges' },
-            { key: 'approve_bill', label: 'Approve Pending Bills' }
-        ]
-    },
-    {
-        category: 'Accounts',
-        desc: 'Accounting Vouchers & Financial Statements',
-        perms: [
-            { key: 'read_accounts', label: 'View Accounting Vouchers & Reports' },
-            { key: 'write_accounts', label: 'Create Accounting Vouchers' }
-        ]
-    },
-    {
-        category: 'CRM',
-        desc: 'Customer Relationship, Quotations & Ledgers',
-        perms: [
-            { key: 'read_customer', label: 'Read Customers' },
-            { key: 'write_customer', label: 'Write Customers' },
-            { key: 'delete_customer', label: 'Delete Customers' },
-            { key: 'read_quotation', label: 'Quotation Builder access (all active groups)' },
-            { key: 'write_quotation', label: 'Create Quotations (all active groups)' },
-            { key: 'see_all_customers', label: 'View all customers (not just own)' },
-            { key: 'view_customer_contact', label: 'View customer phone & email' },
-            { key: 'view_customer_financials', label: 'View customer balances & payment history' },
-            { key: 'view_customer_ledger', label: 'View Customer Ledgers & Balances' }
-        ]
-    },
-    {
-        category: 'MAKE',
-        desc: 'Manufacturing & Production Orders',
-        perms: [
-            { key: 'read_make', label: 'Read Manufacturing Orders' },
-            { key: 'write_make', label: 'Create Manufacturing Orders' },
-            { key: 'alter_make', label: 'Alter Manufacturing Orders' },
-            { key: 'read_make_catalog', label: 'View Customized Product Catalog' },
-            { key: 'write_make_catalog', label: 'Manage Customized Product Catalog (Specs, Sizes, Colors)' },
-            {
-                key: 'create_product_from_place_order',
-                label: 'Create Product from Place Order',
-                desc: 'Allows creating new products directly from the Place Order page.'
-            },
-            { 
-                key: 'manage_global_product_attributes', 
-                label: 'Manage Global Product Attributes', 
-                desc: 'Create and modify global Categories, Sizes, Colors, and Specifications used by the MAKE product catalog.' 
-            },
-            { key: 'set_make_cost_price', label: 'Enter Production Cost Price' },
-            { key: 'set_make_sale_price', label: 'Set Customer Sale Price' },
-            { key: 'view_product_blueprint', label: 'View Product Blueprint Files', desc: 'Allows viewing and downloading technical blueprint and CAD drawing assets.' },
-            { key: 'view_product_drawing', label: 'View Customer Product Drawings', desc: 'Allows customer-facing product drawings; factory-manager roles remain restricted to production blueprints.' },
-            { key: 'view_product_cost_price', label: 'View Product Cost Prices', desc: 'Allows viewing production cost prices in catalog and order lines.' },
-            { key: 'view_product_sale_price', label: 'View Product Sale Prices', desc: 'Allows viewing customer sale prices in catalog and order lines.' },
-            { key: 'view_product_max_discount', label: 'View Maximum Allowed Discount', desc: 'Allows viewing maximum permitted discount limits in product catalog.' },
-            { key: 'approve_make_order', label: 'Approve Manufacturing Orders' },
-            { key: 'make_record_payment', label: 'Record Order Payments' },
-            { key: 'request_make_production_approval', label: 'Request Production Approval With Due' },
-            { key: 'decide_make_production_approval', label: 'Approve or Reject Production Override' },
-            { key: 'update_make_production_stage', label: 'Update Production Stage and Photos' },
-            { key: 'read_make_costing_requests', label: 'Read Costing Requests', desc: 'Read own requests; use the separate all-requests permission for department-wide access.' },
-            { key: 'read_all_make_costing_requests', label: 'Read All Costing Requests', desc: 'Allows department-wide request visibility; without it users are limited to their own requests.' },
-            { key: 'create_make_costing_request', label: 'Create Costing Requests' },
-            { key: 'price_make_costing_request', label: 'Price and Prepare Requested Products', desc: 'Enter product name/code and prices, attach optional drawings, and create the linked catalog product.' },
-            { key: 'delete_make_costing_request', label: 'Delete Costing Requests' },
-            { key: 'place_order_from_costing_request', label: 'Place Order from Costing Request' },
-            { key: 'access_make_sales_portal', label: 'Authorize WordPress Sales Portal Access' }
-        ]
-    },
-    {
-        category: 'HRM',
-        desc: 'Human Resource Management',
-        perms: [
-            { key: 'read_hrm', label: 'Read Employee Database' },
-            { key: 'write_hrm', label: 'Edit Employee Database' },
-            { key: 'approve_leave', label: 'Approve Leave Requests' },
-            { key: 'view_payroll', label: 'View & Process Payroll' }
-        ]
-    },
-    {
-        category: 'Settings & Security',
-        desc: 'System Configuration and User Management',
-        perms: [
-            { key: 'manage_users', label: 'Manage User Accounts' },
-            { key: 'manage_groups', label: 'Manage Permission Groups' },
-            { key: 'manage_sessions', label: 'View Active Sessions' },
-            { key: 'manage_permissions', label: 'Manage Permission Levels' },
-            { key: 'manage_settings', label: 'Manage Application Settings' }
-        ]
-    },
-    {
-        category: 'Reports',
-        desc: 'Analytics, Summaries, and Data Exports',
-        perms: [
-            { key: 'read_sales_report', label: 'Read Sales Reports' },
-            { key: 'read_inventory_report', label: 'Read Inventory Reports' },
-            { key: 'read_financial_report', label: 'Read Financial Reports' },
-            { key: 'read_product_history', label: 'Read Product History' }
-        ]
-    },
-    {
-        category: 'Website',
-        desc: 'E-commerce Website Integration & Settings',
-        perms: [
-            { key: 'manage_website', label: 'Manage Website Products, Orders, Categories, Pages, Newsletter & Settings' }
-        ]
-    },
-    {
-        category: 'Communications',
-        desc: 'Internal Email and Messaging',
-        perms: [
-            { key: 'read_email', label: 'Access Internal Emails' },
-            { key: 'write_email', label: 'Send Internal Emails' }
-        ]
-    },
-    {
-        category: 'Logistics',
-        desc: 'Shipping and Delivery Management',
-        perms: [
-            { key: 'manage_shipping', label: 'Manage Shipping & Deliveries' }
-        ]
-    }
-];
-
-const PORTAL_SYNC_PERMISSION_KEY = '_le_portal_sync_enabled';
-const isPortalSyncEnabled = (value: any, fallback = true) => {
-    if (value === undefined || value === null) return fallback;
-    return ![false, 0, '0', 'false', 'no', 'off', ''].includes(typeof value === 'string' ? value.trim().toLowerCase() : value);
-};
 
 const UserGroupCreate: React.FC = () => {
     const navigate = useNavigate();
@@ -196,7 +20,7 @@ const UserGroupCreate: React.FC = () => {
     const [portalSyncEnabled, setPortalSyncEnabled] = useState(false);
     const [existingGroupId, setExistingGroupId] = useState<number | null>(null);
     const [error, setError] = useState('');
-    const [expandedCategories, setExpandedCategories] = useState<string[]>(['Billing', 'Settings & Security']);
+    const [expandedCategories, setExpandedCategories] = useState<string[]>(['MAKE', 'Billing', 'Settings & Security']);
     const [permSearch, setPermSearch] = useState('');
 
     const togglePerm = (key: string) => {
@@ -294,15 +118,20 @@ const UserGroupCreate: React.FC = () => {
         e.preventDefault();
         if (!name.trim()) { setError('Group name is required'); return; }
         try {
+            const nextPermissions = {
+                ...permissions,
+                [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled,
+                [MAKE_PORTAL_ACCESS_KEY]: isAdminGroupName(name) ? true : Boolean(permissions[MAKE_PORTAL_ACCESS_KEY])
+            };
             // @ts-ignore
             if (existingGroupId !== null) {
-                const result = await window.electron.updateUserGroup({ id: existingGroupId, name, description, permissions: { ...permissions, [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled } });
+                const result = await window.electron.updateUserGroup({ id: existingGroupId, name, description, permissions: nextPermissions });
                 if (result?.websiteSync?.success === false) {
                     setError('Group saved, but portal member synchronization needs attention.');
                     return;
                 }
             } else {
-                const result = await window.electron.createUserGroup({ name, description, permissions: { ...permissions, [PORTAL_SYNC_PERMISSION_KEY]: portalSyncEnabled } });
+                const result = await window.electron.createUserGroup({ name, description, permissions: nextPermissions });
                 if (result?.websiteSync?.success === false) {
                     if (result?.id) setExistingGroupId(Number(result.id));
                     setError('Group saved, but portal member synchronization needs attention.');
@@ -356,13 +185,34 @@ const UserGroupCreate: React.FC = () => {
                         </div>
                     </div>
 
-                    <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.75rem', margin: '-0.75rem 0 1.5rem', padding: '1rem 1.25rem', border: '1px solid var(--border-color)', borderRadius: '10px', background: 'var(--card-bg)', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={portalSyncEnabled} onChange={e => setPortalSyncEnabled(e.target.checked)} style={{ marginTop: '0.2rem', accentColor: 'var(--accent-color)' }} />
-                        <span>
-                            <strong style={{ display: 'block', color: 'var(--text-primary)' }}>Sync members of this group to the staff portal</strong>
-                            <span style={{ display: 'block', marginTop: '0.25rem', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>When disabled, members keep their LE-SOFT accounts and records, but will not receive portal accounts or access. Existing portal records and quotations are retained.</span>
-                        </span>
-                    </label>
+                    <div style={{ margin: '-0.75rem 0 1.5rem', padding: '1rem 1.25rem', border: '1px solid var(--border-color)', borderRadius: '12px', background: 'var(--card-bg)', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', fontWeight: 800, letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--accent-color)' }}>
+                            <Globe size={15} /> Staff Portal &amp; MAKE Module Access
+                        </div>
+                        <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.75rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={portalSyncEnabled} onChange={e => setPortalSyncEnabled(e.target.checked)} style={{ marginTop: '0.2rem', accentColor: 'var(--accent-color)' }} />
+                            <span>
+                                <strong style={{ display: 'block', color: 'var(--text-primary)' }}>Sync members of this group to the Staff Portal</strong>
+                                <span style={{ display: 'block', marginTop: '0.2rem', color: 'var(--text-secondary)', fontSize: '0.84rem' }}>When disabled, members keep their LE-SOFT accounts and records, but will not receive portal accounts or access. Existing portal records and quotations are retained.</span>
+                            </span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.75rem', cursor: isAdminGroupName(name) ? 'not-allowed' : 'pointer', opacity: !portalSyncEnabled && !isAdminGroupName(name) ? 0.6 : 1 }}>
+                            <input
+                                type="checkbox"
+                                checked={isAdminGroupName(name) ? true : Boolean(permissions[MAKE_PORTAL_ACCESS_KEY])}
+                                disabled={isAdminGroupName(name) || !portalSyncEnabled}
+                                onChange={e => setPermissions(prev => ({ ...prev, [MAKE_PORTAL_ACCESS_KEY]: e.target.checked }))}
+                                style={{ marginTop: '0.2rem', accentColor: 'var(--accent-color)' }}
+                            />
+                            <span>
+                                <strong style={{ display: 'block', color: 'var(--text-primary)' }}>
+                                    Allow MAKE Portal Module Access
+                                    {isAdminGroupName(name) && <span style={{ marginLeft: '8px', fontSize: '0.76rem', color: '#059669' }}>(Always enabled for Admin groups)</span>}
+                                </strong>
+                                <span style={{ display: 'block', marginTop: '0.2rem', color: 'var(--text-secondary)', fontSize: '0.84rem' }}>Allows members of this group to open the MAKE module in the Staff Portal. Individual order, payment, approval, pricing, and requisition permissions remain controlled separately in the matrix below.</span>
+                            </span>
+                        </label>
+                    </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem' }}>
                         <div>

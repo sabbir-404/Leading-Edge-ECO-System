@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MakeProductionService, CANONICAL_PRODUCTION_STAGES } from '../../electron/services/make/MakeProductionService';
+import { SessionManager } from '../../electron/session-manager';
 import { normalizeDurableUploadFieldName } from '../../electron/services/media/DurableUploadService';
 import { orderMatchesFilter, TRACK_ORDERS_FILTERS } from '../../src/pages/Make/TrackOrders';
 import { supabase } from '../../electron/supabase';
@@ -7,7 +8,8 @@ import { supabase } from '../../electron/supabase';
 vi.mock('../../electron/supabase', () => {
   return {
     supabase: {
-      from: vi.fn()
+      from: vi.fn(),
+      rpc: vi.fn()
     }
   };
 });
@@ -15,6 +17,7 @@ vi.mock('../../electron/supabase', () => {
 describe('MAKE Stage Photo Upload & Schema Fallback Regression Suite', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    SessionManager.setOperatorSessionToken('synthetic-stage-test-session');
     MakeProductionService.setSupportsCurrentStagePhoto(null);
   });
 
@@ -24,67 +27,14 @@ describe('MAKE Stage Photo Upload & Schema Fallback Regression Suite', () => {
     expect(normalizeDurableUploadFieldName('make_order_updates', 'stage_photo_url')).toBe('stage_photo_url');
   });
 
-  it('successfully advances stage and preserves photo in make_order_updates when make_orders.current_stage_photo is absent', async () => {
+  it('advances stage atomically via le_make_desktop_advance_stage RPC and preserves stage photo', async () => {
     const orderId = 101;
-    const initialStatus = 'Work in process';
     const targetStage = 'Production On Going';
     const photoUrl = 'make-order-files/101/stages/photo_abc.webp';
 
-    const existingOrder = {
-      id: orderId,
-      status: initialStatus,
-      current_stage: initialStatus,
-      production_hold: false,
-      admin_approval_status: 'none'
-    };
-
-    let orderUpdateAttempts = 0;
-    const insertedUpdates: any[] = [];
-    const updatedOrders: any[] = [];
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'make_orders') {
-        return {
-          select: () => ({
-            eq: () => ({
-              single: async () => ({ data: existingOrder, error: null }),
-              maybeSingle: async () => ({ data: existingOrder, error: null })
-            })
-          }),
-          update: (updates: any) => ({
-            eq: async (_col: string, _val: any) => {
-              orderUpdateAttempts++;
-              if (updates.current_stage_photo && orderUpdateAttempts === 1) {
-                // Simulate PostgREST schema cache error (missing column)
-                return {
-                  data: null,
-                  error: {
-                    message: "Could not find the 'current_stage_photo' column of 'make_orders' in the schema cache",
-                    code: 'PGRST204'
-                  }
-                };
-              }
-              Object.assign(existingOrder, updates);
-              updatedOrders.push(updates);
-              return { data: [updates], error: null };
-            }
-          })
-        };
-      }
-      if (table === 'make_order_updates') {
-        return {
-          insert: async (row: any) => {
-            insertedUpdates.push(row);
-            return { data: [row], error: null };
-          }
-        };
-      }
-      if (table === 'notifications') {
-        return {
-          insert: async () => ({ data: null, error: null })
-        };
-      }
-      return {};
+    (supabase.rpc as any).mockResolvedValueOnce({
+      data: { success: true, order_id: orderId, stage: targetStage, photo_url: photoUrl, salesman_id: null },
+      error: null
     });
 
     const result = await MakeProductionService.advanceOrderStage({
@@ -92,141 +42,76 @@ describe('MAKE Stage Photo Upload & Schema Fallback Regression Suite', () => {
       targetStage,
       note: 'Welding completed, passing to assembly',
       photoUrl,
-      actorName: 'Workshop Lead'
+      actorName: 'Workshop Lead',
+      actorRole: 'factory_manager'
     });
 
     expect(result.success).toBe(true);
     expect(result.stage).toBe(targetStage);
     expect(result.photo_url).toBe(photoUrl);
+    expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_advance_stage', expect.objectContaining({
+      p_session_token: 'synthetic-stage-test-session',
+      p_order_id: orderId,
+      p_target_stage: targetStage,
+      p_photo_url: photoUrl
+    }));
 
-    // Verify photo is preserved in make_order_updates
-    expect(insertedUpdates.length).toBe(1);
-    expect(insertedUpdates[0].stage).toBe(targetStage);
-    expect(insertedUpdates[0].photo_url).toBe(photoUrl);
-    expect(insertedUpdates[0].photo_urls).toEqual([photoUrl]);
-
-    // Verify make_orders update retried without current_stage_photo
-    expect(orderUpdateAttempts).toBe(2);
-    expect(updatedOrders.length).toBe(1);
-    expect(updatedOrders[0].status).toBe(targetStage);
-    expect(updatedOrders[0].current_stage).toBe(targetStage);
-    expect(updatedOrders[0].current_stage_photo).toBeUndefined();
-
-    // Verify capability cache now remembers column is unsupported
-    expect(MakeProductionService.getSupportsCurrentStagePhoto()).toBe(false);
-
-    // Next call should skip current_stage_photo on make_orders immediately without failing first
-    orderUpdateAttempts = 0;
+    (supabase.rpc as any).mockResolvedValueOnce({
+      data: { success: true, order_id: orderId, stage: 'Primary QC', photo_url: 'make-order-files/101/stages/photo_qc.webp', salesman_id: null },
+      error: null
+    });
     const secondResult = await MakeProductionService.advanceOrderStage({
       orderId,
       targetStage: 'Primary QC',
       note: 'QC check',
       photoUrl: 'make-order-files/101/stages/photo_qc.webp',
-      actorName: 'Inspector'
+      actorName: 'Inspector',
+      actorRole: 'factory_manager'
     });
 
     expect(secondResult.success).toBe(true);
-    expect(orderUpdateAttempts).toBe(1); // Exactly 1 attempt, no retry needed
-    expect(updatedOrders[1].current_stage_photo).toBeUndefined();
+    expect(secondResult.stage).toBe('Primary QC');
   });
 
-  it('updates make_orders.current_stage_photo when schema supports it', async () => {
+  it('returns persisted current_stage_photo from atomic RPC response', async () => {
     const orderId = 102;
-    const initialStatus = 'Work in process';
     const targetStage = 'Production On Going';
     const photoUrl = 'make-order-files/102/stages/photo_supported.webp';
 
-    const existingOrder = {
-      id: orderId,
-      status: initialStatus,
-      current_stage: initialStatus,
-      production_hold: false,
-      admin_approval_status: 'none'
-    };
-
-    const updatedOrders: any[] = [];
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'make_orders') {
-        return {
-          select: () => ({
-            eq: () => ({
-              single: async () => ({ data: existingOrder, error: null }),
-              maybeSingle: async () => ({ data: existingOrder, error: null })
-            })
-          }),
-          update: (updates: any) => ({
-            eq: async () => {
-              updatedOrders.push(updates);
-              return { data: [updates], error: null };
-            }
-          })
-        };
-      }
-      if (table === 'make_order_updates') {
-        return {
-          insert: async (row: any) => ({ data: [row], error: null })
-        };
-      }
-      return {};
+    (supabase.rpc as any).mockResolvedValueOnce({
+      data: { success: true, order_id: orderId, stage: targetStage, photo_url: photoUrl, salesman_id: null },
+      error: null
     });
 
     const result = await MakeProductionService.advanceOrderStage({
       orderId,
       targetStage,
       photoUrl,
-      actorName: 'Factory Manager'
+      actorName: 'Factory Manager',
+      actorRole: 'factory_manager'
     });
 
     expect(result.success).toBe(true);
-    expect(updatedOrders.length).toBe(1);
-    expect(updatedOrders[0].current_stage_photo).toBe(photoUrl);
-    expect(MakeProductionService.getSupportsCurrentStagePhoto()).toBe(true);
+    expect(result.photo_url).toBe(photoUrl);
   });
 
   it('fails closed and returns meaningful error on genuine database persistence failure', async () => {
     const orderId = 103;
-    const existingOrder = {
-      id: orderId,
-      status: 'Work in process',
-      current_stage: 'Work in process',
-      production_hold: false,
-      admin_approval_status: 'none'
-    };
-
-    (supabase.from as any).mockImplementation((table: string) => {
-      if (table === 'make_orders') {
-        return {
-          select: () => ({
-            eq: () => ({
-              single: async () => ({ data: existingOrder, error: null }),
-              maybeSingle: async () => ({ data: existingOrder, error: null })
-            })
-          }),
-          update: () => ({
-            eq: async () => ({
-              data: null,
-              error: { message: 'Database connection terminated unexpectedly', code: '57P01' }
-            })
-          })
-        };
-      }
-      if (table === 'make_order_updates') {
-        return {
-          insert: async () => ({ data: [], error: null })
-        };
-      }
-      return {};
+    (supabase.rpc as any).mockResolvedValueOnce({
+      data: null,
+      error: { message: 'Database connection terminated unexpectedly', code: '57P01' }
     });
 
     const result = await MakeProductionService.advanceOrderStage({
       orderId,
       targetStage: 'Production On Going',
       photoUrl: 'make-order-files/103/photo.webp',
-      actorName: 'Lead'
+      actorName: 'Lead',
+      actorRole: 'factory_manager'
     });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('Failed to update order record: Database connection terminated unexpectedly');
+    expect(result.error).toContain('Database connection terminated unexpectedly');
   });
 });
 

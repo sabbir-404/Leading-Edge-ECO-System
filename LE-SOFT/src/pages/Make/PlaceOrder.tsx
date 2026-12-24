@@ -35,6 +35,7 @@ import {
   getTodayYmd
 } from '../../utils/workingDays';
 import { resolveImageSrc, handleImageLoadError } from '../../utils/imageSrc';
+import { getMakeSubmissionKey, clearMakeSubmissionKey } from '../../utils/makeSubmissionKey';
 import './PlaceOrder.css';
 
 const PRIORITIES = ['Low', 'Normal', 'High', 'Urgent'];
@@ -238,6 +239,15 @@ const PlaceOrder: React.FC = () => {
   const [itemDiscountType, setItemDiscountType] = useState<'percent' | 'amount'>('percent');
   const [itemDiscountValue, setItemDiscountValue] = useState<string>('');
   const [moneyReceived, setMoneyReceived] = useState<string>(() => initialDraft.moneyReceived !== undefined && initialDraft.moneyReceived !== null ? String(initialDraft.moneyReceived) : '0');
+  const [initialPaymentMethod, setInitialPaymentMethod] = useState<string>('CASH');
+  const [initialPaymentRef, setInitialPaymentRef] = useState<string>('');
+  const [initialPaymentAttachment, setInitialPaymentAttachment] = useState<{
+    name: string;
+    url: string;
+    previewUrl?: string;
+    isPending?: boolean;
+  } | null>(null);
+  const [uploadingPaymentProof, setUploadingPaymentProof] = useState<boolean>(false);
   const [itemRemarks, setItemRemarks] = useState<string>(() => initialDraft.itemRemarks || '');
 
   // Per-item Invoice Attachment / CAD Drawing
@@ -252,17 +262,6 @@ const PlaceOrder: React.FC = () => {
   const [itemFileProgress, setItemFileProgress] = useState<number | null>(null);
   const pendingItemUploadsRef = React.useRef<Promise<void>[]>([]);
   const submittingRef = React.useRef(false);
-  const submissionIdempotencyKeyRef = React.useRef<string | null>(null);
-
-  const getOrCreateSubmissionKey = () => {
-    if (!submissionIdempotencyKeyRef.current) {
-      const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      submissionIdempotencyKeyRef.current = `lesoft-make-${rand}`;
-    }
-    return submissionIdempotencyKeyRef.current;
-  };
 
   const handleItemFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1204,11 +1203,37 @@ const PlaceOrder: React.FC = () => {
     }
   };
 
+  const handlePickPaymentProof = async () => {
+    setUploadingPaymentProof(true);
+    try {
+      if (window.electron?.makePickAndUploadInvoiceAttachment) {
+        const res = await window.electron.makePickAndUploadInvoiceAttachment();
+        const persistentUrl = res?.durableKey || (res?.publicUrl && !res.publicUrl.includes('token=') ? res.publicUrl : undefined) || res?.durableKey;
+        if (res && (res.success || res.isPendingUpload) && persistentUrl) {
+          setInitialPaymentAttachment({
+            name: res.fileName || 'Payment Proof',
+            url: persistentUrl,
+            previewUrl: res.publicUrl || undefined,
+            isPending: Boolean(res.isPendingUpload)
+          });
+        } else if (res && res.error) {
+          alert('Payment proof upload failed: ' + res.error);
+        }
+      }
+    } catch (err: any) {
+      console.error(err);
+      alert('Error selecting payment reference image: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setUploadingPaymentProof(false);
+    }
+  };
+
   const handleSpecSelect = (specId: number) => {
     if (!selectedProduct) return;
     const spec = (selectedProduct.specifications || []).find((s: any) => s.id === specId) || null;
     setSelectedSpec(spec);
-    setSelectedSize(null);
+    const fixedSize = selectedProduct.size || (selectedProduct.sizes && selectedProduct.sizes.length > 0 ? selectedProduct.sizes[0] : null);
+    setSelectedSize(fixedSize);
     setSelectedColor(null);
   };
 
@@ -1471,15 +1496,11 @@ const PlaceOrder: React.FC = () => {
       const totalQty = pricingSummary.totalQty;
       const totalCostPrice = pricingSummary.totalCostPrice;
       const totalSalePrice = pricingSummary.subtotal;
-      const idempotencyKey = getOrCreateSubmissionKey();
-
       const mainTitle = cartItems.length === 1 
         ? cartItems[0].product_name 
         : `${cartItems[0].product_name} (+${cartItems.length - 1} items)`;
 
-      // @ts-ignore
-      const order = await window.electron.createMakeOrder({
-        idempotency_key: idempotencyKey,
+      const orderPayload = {
         furniture_name: mainTitle,
         description: specialInstructions || cartItems.map(i => `${i.product_name}${i.is_customized ? ' [Customized]' : ''} (${i.quantity})`).join(', '),
         quantity: totalQty,
@@ -1509,6 +1530,10 @@ const PlaceOrder: React.FC = () => {
         discount_amount: pricingSummary.discountAmount,
         final_price: pricingSummary.finalSalePrice,
         money_received: pricingSummary.moneyReceivedNum,
+        initial_payment_method: initialPaymentMethod || 'CASH',
+        initial_payment_reference: initialPaymentRef.trim() || undefined,
+        initial_payment_attachment_url: pricingSummary.moneyReceivedNum > 0 && initialPaymentAttachment?.url ? initialPaymentAttachment.url : null,
+        initial_payment_attachment_name: pricingSummary.moneyReceivedNum > 0 && initialPaymentAttachment?.name ? initialPaymentAttachment.name : null,
         amount_due: pricingSummary.amountDue,
         payment_status: pricingSummary.paymentStatus,
         production_hold: pricingSummary.productionHold,
@@ -1539,7 +1564,13 @@ const PlaceOrder: React.FC = () => {
           custom_dimensions: i.custom_dimensions || (i.is_customized ? i.dimensions_text : null),
           designer_notes: i.notes || null
         }))
-      });
+      };
+      const idempotencyKey = await getMakeSubmissionKey('le-make-desktop-order', orderPayload);
+      // @ts-ignore
+      const order = await window.electron.createMakeOrder({ ...orderPayload, idempotency_key: idempotencyKey });
+      if (!order?.success || !order?.id) {
+        throw new Error(order?.error || 'Order creation was not confirmed. Retry the same submission.');
+      }
 
       const orderId = order?.id;
       const createdItems = order?.items || [];
@@ -1594,7 +1625,7 @@ const PlaceOrder: React.FC = () => {
       }
 
       clearPlaceOrderDraft();
-      submissionIdempotencyKeyRef.current = null;
+      clearMakeSubmissionKey('le-make-desktop-order');
       if (activeSavedDraftId) {
         deleteSavedPlaceOrderDraft(activeSavedDraftId);
         setSavedDrafts(loadSavedPlaceOrderDrafts());
@@ -1610,6 +1641,10 @@ const PlaceOrder: React.FC = () => {
       setTargetDeliveryDays(''); setRequestedDeliveryDays(''); setOrderPlacementDate(getTodayYmd());
       setInvoiceAttachments([]);
       setAttachedFile(null);
+      setMoneyReceived('0');
+      setInitialPaymentMethod('CASH');
+      setInitialPaymentRef('');
+      setInitialPaymentAttachment(null);
       setTimeout(() => {
         setSuccess(false);
         setConfirmedOrderNumber(null);
@@ -2214,98 +2249,26 @@ const PlaceOrder: React.FC = () => {
 
                   {/* 3. Dimensions & Colors */}
                   {selectedProduct && (
-                    <div className={isCustomSize ? '' : 'make-responsive-grid-2'} style={{ display: 'grid', gridTemplateColumns: isCustomSize ? '1fr' : undefined, gap: '1rem' }}>
-                      {/* Dimensions / Sizes Section (Single Product Size) */}
-                      {!isCustomSize ? (
-                        <div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
-                            <label style={{ ...labelStyle, margin: 0 }}>
-                              <Maximize2 size={13} style={{ display: 'inline', marginRight: '4px' }} /> Assigned Product Size
-                            </label>
-                            <button 
-                              type="button" 
-                              onClick={() => { setIsCustomSize(true); setSelectedSize(null); }}
-                              style={{ background: 'rgba(249,115,22,0.1)', color: '#ea580c', border: '1px solid rgba(249,115,22,0.3)', borderRadius: '6px', padding: '2px 8px', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                              <Plus size={12} /> Custom Size
-                            </button>
-                          </div>
-                          <div style={{ ...inputStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--bg-secondary)' }}>
-                            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                              {getOrderSizeLabel(selectedSize, selectedProduct.size || selectedProduct.size_label)}
-                            </span>
-                            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#10b981', background: 'rgba(16,185,129,0.12)', padding: '2px 8px', borderRadius: '4px' }}>
-                              1 Active Size
-                            </span>
-                          </div>
+                    <div className="make-responsive-grid-2" style={{ display: 'grid', gap: '1rem' }}>
+                      {/* Fixed Catalog Product Size (Read-Only, Non-Editable) */}
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
+                          <label style={{ ...labelStyle, margin: 0 }}>
+                            <Maximize2 size={13} style={{ display: 'inline', marginRight: '4px' }} /> Product Size
+                          </label>
+                          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#059669', background: 'rgba(16,185,129,0.12)', padding: '2px 8px', borderRadius: '4px' }}>
+                            Fixed by Catalog
+                          </span>
                         </div>
-                      ) : (
-                        <div style={{ background: 'rgba(249,115,22,0.04)', border: '1px dashed #f97316', borderRadius: '10px', padding: '12px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <span style={{ fontSize: '0.8rem', fontWeight: 800, color: '#ea580c', textTransform: 'uppercase' }}>
-                                ✨ Custom Dimensions for {selectedProduct.product_name}
-                              </span>
-                              <span style={{ background: '#ffedd5', color: '#c2410c', fontSize: '0.7rem', padding: '2px 6px', borderRadius: '4px', fontWeight: 700 }}>
-                                Customized Size
-                              </span>
-                            </div>
-                            <button 
-                              type="button" 
-                              onClick={() => setIsCustomSize(false)}
-                              style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}>
-                              ← Use Standard Sizes
-                            </button>
-                          </div>
-                          
-                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: '8px', alignItems: 'flex-end' }}>
-                            <div>
-                              <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Shape</label>
-                              <select value={customShape} onChange={e => setCustomShape(e.target.value as any)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }}>
-                                <option value="rect">Rectangular</option>
-                                <option value="round">Round (Ø)</option>
-                              </select>
-                            </div>
-
-                            {customShape === 'rect' ? (
-                              <>
-                                <div>
-                                  <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Length (L)</label>
-                                  <input placeholder="e.g. 1800" value={customLength} onChange={e => setCustomLength(e.target.value)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }} />
-                                </div>
-                                <div>
-                                  <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Width (W)</label>
-                                  <input placeholder="e.g. 900" value={customWidth} onChange={e => setCustomWidth(e.target.value)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }} />
-                                </div>
-                                <div>
-                                  <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Height (H)</label>
-                                  <input placeholder="e.g. 750" value={customHeight} onChange={e => setCustomHeight(e.target.value)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }} />
-                                </div>
-                              </>
-                            ) : (
-                              <>
-                                <div style={{ gridColumn: 'span 2' }}>
-                                  <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Diameter (Ø)</label>
-                                  <input placeholder="e.g. 1200" value={customDiameter} onChange={e => setCustomDiameter(e.target.value)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }} />
-                                </div>
-                                <div>
-                                  <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Height (H)</label>
-                                  <input placeholder="e.g. 750" value={customHeight} onChange={e => setCustomHeight(e.target.value)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }} />
-                                </div>
-                              </>
-                            )}
-
-                            <div>
-                              <label style={{ ...labelStyle, fontSize: '0.72rem' }}>Unit</label>
-                              <select value={customUnit} onChange={e => setCustomUnit(e.target.value)} style={{ ...inputStyle, padding: '8px 10px', fontSize: '0.82rem' }}>
-                                <option value="mm">mm</option>
-                                <option value="inch">inch</option>
-                                <option value="cm">cm</option>
-                                <option value="feet">ft</option>
-                              </select>
-                            </div>
-                          </div>
+                        <div
+                          aria-readonly="true"
+                          style={{ ...inputStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--bg-secondary)', cursor: 'default', userSelect: 'text' }}
+                        >
+                          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                            {getOrderSizeLabel(selectedSize, selectedProduct.size || selectedProduct.size_label)}
+                          </span>
                         </div>
-                      )}
+                      </div>
 
                       {/* Color / Finish */}
                       <div>
@@ -2978,33 +2941,134 @@ const PlaceOrder: React.FC = () => {
                           </div>
                         )}
 
-                        {/* Money Received (Initial Payment) */}
+                        {/* Money Received (Initial Payment) + Payment Method + Payment Reference Image */}
                         {pricingPerms.canEnterInitialPayment && (
                           <div style={{ marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
                             <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
                               MONEY RECEIVED (INITIAL PAYMENT)
                             </label>
-                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                              <span style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-secondary)' }}>৳</span>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                placeholder="0.00"
-                                value={moneyReceived}
-                                onChange={e => setMoneyReceived(e.target.value)}
-                                style={{
-                                  flex: 1,
-                                  padding: '8px 12px',
-                                  background: 'var(--input-bg)',
-                                  border: `1px solid ${pricingSummary.paymentValidationError ? '#ef4444' : 'var(--border-color)'}`,
-                                  borderRadius: '8px',
-                                  color: 'var(--text-primary)',
-                                  fontSize: '0.85rem',
-                                  fontWeight: 600
-                                }}
-                              />
+                            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '10px', marginBottom: '10px' }}>
+                              <div>
+                                <div style={{ fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' }}>Amount (BDT ৳)</div>
+                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                  <span style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-secondary)' }}>৳</span>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    placeholder="0.00"
+                                    value={moneyReceived}
+                                    onChange={e => setMoneyReceived(e.target.value)}
+                                    style={{
+                                      flex: 1,
+                                      padding: '8px 12px',
+                                      background: 'var(--input-bg)',
+                                      border: `1px solid ${pricingSummary.paymentValidationError ? '#ef4444' : 'var(--border-color)'}`,
+                                      borderRadius: '8px',
+                                      color: 'var(--text-primary)',
+                                      fontSize: '0.85rem',
+                                      fontWeight: 600
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                              <div>
+                                <div style={{ fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' }}>Payment Method</div>
+                                <select
+                                  aria-label="Initial Payment Method"
+                                  value={initialPaymentMethod}
+                                  onChange={e => setInitialPaymentMethod(e.target.value)}
+                                  style={{
+                                    width: '100%',
+                                    padding: '8px 12px',
+                                    background: 'var(--input-bg)',
+                                    border: '1px solid var(--border-color)',
+                                    borderRadius: '8px',
+                                    color: 'var(--text-primary)',
+                                    fontSize: '0.85rem',
+                                    fontWeight: 600
+                                  }}
+                                >
+                                  <option value="CASH">Cash</option>
+                                  <option value="BANK_TRANSFER">Bank Transfer / EFT</option>
+                                  <option value="BKASH">bKash</option>
+                                  <option value="NAGAD">Nagad</option>
+                                  <option value="CHEQUE">Cheque</option>
+                                  <option value="CARD">Card / POS</option>
+                                  <option value="OTHER">Other</option>
+                                </select>
+                              </div>
                             </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '10px', alignItems: 'end', marginBottom: '8px' }}>
+                              <div>
+                                <div style={{ fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' }}>Payment Reference / TrxID / Slip #</div>
+                                <input
+                                  type="text"
+                                  placeholder="e.g. TXN-984214 / Deposit Slip # / Cheque #"
+                                  value={initialPaymentRef}
+                                  onChange={e => setInitialPaymentRef(e.target.value)}
+                                  style={{
+                                    width: '100%',
+                                    padding: '8px 12px',
+                                    background: 'var(--input-bg)',
+                                    border: '1px solid var(--border-color)',
+                                    borderRadius: '8px',
+                                    color: 'var(--text-primary)',
+                                    fontSize: '0.84rem',
+                                    boxSizing: 'border-box'
+                                  }}
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={handlePickPaymentProof}
+                                disabled={uploadingPaymentProof}
+                                style={{
+                                  padding: '8px 12px',
+                                  borderRadius: '8px',
+                                  border: '1px solid var(--border-color)',
+                                  background: 'var(--bg-secondary)',
+                                  color: 'var(--text-primary)',
+                                  fontSize: '0.8rem',
+                                  fontWeight: 600,
+                                  cursor: uploadingPaymentProof ? 'wait' : 'pointer',
+                                  whiteSpace: 'nowrap'
+                                }}
+                              >
+                                {uploadingPaymentProof ? 'Uploading...' : (initialPaymentAttachment ? 'Replace Proof' : 'Attach Payment Proof')}
+                              </button>
+                            </div>
+
+                            {initialPaymentAttachment && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border-color)', background: 'var(--bg-secondary)', marginBottom: '8px' }}>
+                                {initialPaymentAttachment.previewUrl && /\.(png|jpe?g|webp|gif)$/i.test(initialPaymentAttachment.name) ? (
+                                  <img
+                                    src={initialPaymentAttachment.previewUrl}
+                                    alt={initialPaymentAttachment.name}
+                                    style={{ width: '40px', height: '40px', borderRadius: '6px', objectFit: 'cover', border: '1px solid var(--border-color)' }}
+                                  />
+                                ) : (
+                                  <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '6px 8px', borderRadius: '6px', background: 'rgba(99,102,241,0.12)', color: 'var(--accent-color)' }}>PROOF</span>
+                                )}
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {initialPaymentAttachment.name}
+                                  </div>
+                                  <div style={{ fontSize: '0.72rem', color: '#059669' }}>
+                                    {initialPaymentAttachment.isPending ? 'Queued for secure storage sync' : 'Attached to initial payment record'}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setInitialPaymentAttachment(null)}
+                                  style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(239,68,68,0.35)', background: 'rgba(239,68,68,0.08)', color: '#ef4444', fontSize: '0.75rem', fontWeight: 600, cursor: 'pointer' }}
+                                >
+                                  Remove
+                                </button>
+                              </div>
+                            )}
+
                             {pricingSummary.paymentValidationError ? (
                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#ef4444', fontSize: '0.78rem', fontWeight: 600, marginTop: '6px' }}>
                                 <AlertCircle size={14} />
@@ -3012,7 +3076,7 @@ const PlaceOrder: React.FC = () => {
                               </div>
                             ) : (
                               <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                                Initial payment received at order placement (not full order total). Remaining balance becomes Amount Due.
+                                Initial payment received at order placement. Method, reference, and payment proof are saved atomically with the payment ledger entry.
                               </div>
                             )}
                           </div>

@@ -172,12 +172,12 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
             expect(canDelete.reason).toMatch(/permission|order|delet/i);
         });
 
-        it('allows salesperson to record payments but denies payment modification or deletion', () => {
+        it('denies direct cloud gateway payment inserts, modifications, and deletions (must use TrueNAS atomic RPC)', () => {
             const canInsertPayment = authorizeGatewayOperation(mockSalesman, 'make_order_payments', 'insert', {
                 order_id: 1,
                 amount: 5000
             });
-            expect(canInsertPayment.allowed).toBe(true);
+            expect(canInsertPayment.allowed).toBe(false);
 
             const canUpdatePayment = authorizeGatewayOperation(mockSalesman, 'make_order_payments', 'update', {
                 amount: 3000
@@ -222,11 +222,13 @@ describe('MAKE Cloud Gateway — Comprehensive Security & Reliability Suite (Pha
             expect(canInsertPayment.allowed).toBe(false);
         });
 
-        it('allows superadmin full write access across orders and catalog', () => {
+        it('allows superadmin catalog/order inserts while blocking direct cloud gateway payment, delete, and cancellation bypasses', () => {
             expect(authorizeGatewayOperation(mockAdmin, 'make_orders', 'insert', {}).allowed).toBe(true);
-            expect(authorizeGatewayOperation(mockAdmin, 'make_orders', 'delete').allowed).toBe(true);
+            expect(authorizeGatewayOperation(mockAdmin, 'make_orders', 'delete').allowed).toBe(false);
+            expect(authorizeGatewayOperation(mockAdmin, 'make_orders', 'update', { status: 'Cancelled' }).allowed).toBe(false);
+            expect(authorizeGatewayOperation(mockAdmin, 'make_orders', 'update', { money_received: 500 }).allowed).toBe(false);
             expect(authorizeGatewayOperation(mockAdmin, 'make_products', 'update', { cost_price: 100 }).allowed).toBe(true);
-            expect(authorizeGatewayOperation(mockAdmin, 'make_order_payments', 'insert', {}).allowed).toBe(true);
+            expect(authorizeGatewayOperation(mockAdmin, 'make_order_payments', 'insert', {}).allowed).toBe(false);
         });
     });
 

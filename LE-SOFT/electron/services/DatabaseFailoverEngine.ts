@@ -507,19 +507,25 @@ export class DatabaseFailoverEngine {
     }
 
     private handleNasReachable(url: string, tier: ConnectionTier, latency = 0): void {
+        const wasReachable = this.isNasReachable;
+        const prevActiveUrl = this.activeNasUrl;
+        const prevTier = this.connectionTier;
+
         this.isNasReachable = true;
         this.activeNasUrl = url;
         this.lastWorkingNasUrl = url;
         this.connectionTier = tier;
         this.lastHealthCheckTime = Date.now();
-        this.saveNasConnectionState();
 
-        // Immediately update nasClient to the newly reachable candidate URL before verifying recovery
-        if (this.onRecreateNasClient) {
-            try {
-                this.onRecreateNasClient(url);
-            } catch (e: any) {
-                console.warn('[DB:FAILOVER] Error updating nasClient to reachable URL:', e.message);
+        // Persist and recreate client only on actual endpoint/reachability transitions to avoid 10s disk/crypto churn.
+        if (!wasReachable || url !== prevActiveUrl || tier !== prevTier) {
+            this.saveNasConnectionState();
+            if (this.onRecreateNasClient) {
+                try {
+                    this.onRecreateNasClient(url);
+                } catch (e: any) {
+                    console.warn('[DB:FAILOVER] Error updating nasClient to reachable URL:', e.message);
+                }
             }
         }
 
@@ -750,8 +756,14 @@ export class DatabaseFailoverEngine {
 
     public static isAuthorizationError(err: any): boolean {
         const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
+        const code = String(err?.code || '').toUpperCase();
         const message = String(err?.message || err || '').toLowerCase();
         if (/html response|proxy\/gateway|proxy\/access blocked|unexpected html/.test(message)) return false;
+        // PostgREST maps SECURITY DEFINER business authorization failures to
+        // HTTP 401/403. Preserve their SQLSTATE in supabase.ts so callers can
+        // distinguish them from bad gateway/JWT credentials, but still record
+        // the endpoint as reachable and fail closed instead of triggering a
+        // network-failure path or cloud fallback.
         return status === 401 || status === 403 ||
             /database authorization rejected|nas database (?:authorization|credential)|postgrest authentication error|jwt (?:expired|invalid)|invalid jwt|permission denied|not authorized|unauthorized|forbidden/.test(message);
     }

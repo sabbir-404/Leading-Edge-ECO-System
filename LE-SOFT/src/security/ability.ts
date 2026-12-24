@@ -23,9 +23,9 @@ export function defineAbilityFor(userRole: string, permissions: Record<string, a
     const { can, cannot, build } = new AbilityBuilder<AppAbility>(createMongoAbility);
     const role = (userRole || '').toLowerCase();
 
-    if (!role || role === 'superadmin' || role === 'admin' || role === 'manager' || role === 'undefined') {
+    if (role === 'superadmin' || role === 'admin' || role === 'manager') {
         can('manage', 'all');
-    } else {
+    } else if (role && role !== 'undefined') {
         // Base read access for logged in users
         can('read', 'Product');
         can('read', 'Stock');

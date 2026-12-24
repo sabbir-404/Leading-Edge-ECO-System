@@ -17,7 +17,7 @@ const UpdateBanner: React.FC = () => {
         const cleanup = window.electron?.onUpdateStatus?.((data: any) => {
             if (data.status === 'available') {
                 setUpdateStatus('available');
-                setUpdateInfo(data.info);
+                setUpdateInfo({ ...(data.info || {}), isManual: !!data.isManual });
                 setDismissed(false); // Show banner again for new update
             } else if (data.status === 'downloading') {
                 setUpdateStatus('downloading');
@@ -65,30 +65,53 @@ const UpdateBanner: React.FC = () => {
                 {updateStatus === 'available' && (
                     <>
                         <Download size={16} />
-                        <span>Update v{updateInfo?.version || 'new'} available!</span>
-                        <button
-                            onClick={async () => {
-                                setUpdateStatus('downloading');
-                                setDownloadProgress(0);
-                                // @ts-ignore
-                                const res = await window.electron.downloadUpdate();
-                                if (res?.status === 'error') {
-                                    setUpdateStatus('available');
-                                }
-                            }}
-                            style={{
-                                padding: '4px 14px',
-                                borderRadius: '8px',
-                                border: '1px solid rgba(255,255,255,0.3)',
-                                background: 'rgba(255,255,255,0.15)',
-                                color: 'white',
-                                cursor: 'pointer',
-                                fontWeight: 600,
-                                fontSize: '0.8rem',
-                            }}
-                        >
-                            Download
-                        </button>
+                        <span>
+                            Update v{String(updateInfo?.version || 'new').replace(/^v/i, '')} available!
+                        </span>
+                        {updateInfo?.isManual ? (
+                            <button
+                                onClick={async () => {
+                                    // Unsigned macOS fallback: never invoke downloadUpdate().
+                                    await window.electron?.openUpdateReleasePage?.(updateInfo?.releaseUrl);
+                                }}
+                                style={{
+                                    padding: '4px 14px',
+                                    borderRadius: '8px',
+                                    border: '1px solid rgba(255,255,255,0.3)',
+                                    background: 'rgba(255,255,255,0.15)',
+                                    color: 'white',
+                                    cursor: 'pointer',
+                                    fontWeight: 600,
+                                    fontSize: '0.8rem',
+                                }}
+                            >
+                                Open Release Page
+                            </button>
+                        ) : (
+                            <button
+                                onClick={async () => {
+                                    setUpdateStatus('downloading');
+                                    setDownloadProgress(0);
+                                    // @ts-ignore
+                                    const res = await window.electron.downloadUpdate();
+                                    if (res?.status === 'error') {
+                                        setUpdateStatus('available');
+                                    }
+                                }}
+                                style={{
+                                    padding: '4px 14px',
+                                    borderRadius: '8px',
+                                    border: '1px solid rgba(255,255,255,0.3)',
+                                    background: 'rgba(255,255,255,0.15)',
+                                    color: 'white',
+                                    cursor: 'pointer',
+                                    fontWeight: 600,
+                                    fontSize: '0.8rem',
+                                }}
+                            >
+                                Download
+                            </button>
+                        )}
                     </>
                 )}
 

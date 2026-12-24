@@ -4,10 +4,9 @@ import { ClipboardCheck, ChevronDown, ChevronUp, CheckCircle, XCircle, Clock, Ey
 import DashboardLayout from '../../components/DashboardLayout';
 import '../Accounting/Masters/Masters.css';
 
-const userRole = localStorage.getItem('user_role') || 'admin';
-const userName = localStorage.getItem('user_name') || 'Admin';
-
 const PendingAlterations: React.FC = () => {
+    const userRole = (localStorage.getItem('user_role') || '').trim().toLowerCase();
+    const userName = localStorage.getItem('user_name') || '';
     const [alterations, setAlterations] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [expanded, setExpanded] = useState<number | null>(null);
@@ -51,7 +50,7 @@ const PendingAlterations: React.FC = () => {
         setTimeout(() => setMsg(''), 3000);
     };
 
-    if (userRole !== 'admin') {
+    if (userRole !== 'admin' && userRole !== 'superadmin') {
         return (
             <DashboardLayout title="Pending Approvals">
                 <div style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-secondary)' }}>

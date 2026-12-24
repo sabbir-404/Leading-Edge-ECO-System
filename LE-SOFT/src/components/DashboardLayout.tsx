@@ -42,8 +42,12 @@ import {
   PackageMinus,
   FolderOpen
 } from 'lucide-react';
+import { canViewProductParts } from '../utils/permissions';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTheme } from '../context/ThemeContext';
+import { useToast } from '../context/ToastContext';
+import { resolveDesktopNotificationTarget } from '../utils/notificationRouting';
+import { resolveImageSrc } from '../utils/imageSrc';
 import logoBlack from '../assets/logo-black.png';
 import logoWhite from '../assets/logo-white.png';
 import '../pages/Dashboard/Dashboard.css';
@@ -58,6 +62,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
   const navigate = useNavigate();
   const location = useLocation();
   const { theme } = useTheme();
+  const { showToast } = useToast();
   const { isOnline } = useNetwork();
   const [isMobileViewport, setIsMobileViewport] = useState(() => typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px)').matches);
   const [isSidebarOpen, setSidebarOpen] = useState(() => !(typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px)').matches));
@@ -75,6 +80,29 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
   const userName = (!rawUserName || rawUserName === 'undefined' || rawUserName === 'null') ? 'Admin' : rawUserName;
   const userId = parseInt(localStorage.getItem('user_id') || '0');
   const licenseWarning = localStorage.getItem('license_warning');
+  const [userAvatarUrl, setUserAvatarUrl] = useState<string>(() => {
+    try {
+      const u = JSON.parse(localStorage.getItem('user') || '{}');
+      return u?.avatar_url || localStorage.getItem('user_avatar_url') || '';
+    } catch { return localStorage.getItem('user_avatar_url') || ''; }
+  });
+
+  useEffect(() => {
+    const syncAvatar = () => {
+      try {
+        const u = JSON.parse(localStorage.getItem('user') || '{}');
+        setUserAvatarUrl(u?.avatar_url || localStorage.getItem('user_avatar_url') || '');
+      } catch {
+        setUserAvatarUrl(localStorage.getItem('user_avatar_url') || '');
+      }
+    };
+    window.addEventListener('le-profile-avatar-updated', syncAvatar);
+    window.addEventListener('storage', syncAvatar);
+    return () => {
+      window.removeEventListener('le-profile-avatar-updated', syncAvatar);
+      window.removeEventListener('storage', syncAvatar);
+    };
+  }, []);
   
   // Parse permissions from localStorage
   let userPermissions: Record<string, boolean> = {};
@@ -182,9 +210,20 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         setNotifications(prev => prev.map(p => p.id === notification.id ? { ...p, is_read: 1 } : p));
       } catch { }
     }
-    setSelectedNotification(notification);
     setShowNotifDropdown(false);
-  }, []);
+    const dest = resolveDesktopNotificationTarget(notification, { role: userRole, permissions: userPermissions });
+    if (dest.actionable) {
+      if (!dest.authorized) {
+        showToast(dest.deniedReason || 'You do not have permission to open this record.', 'warning');
+        return;
+      }
+      if (dest.path) {
+        navigate(dest.path);
+        return;
+      }
+    }
+    setSelectedNotification(notification);
+  }, [navigate, showToast, userRole, JSON.stringify(userPermissions)]);
 
   // Auto-expand submenu based on current route (including sub-item paths)
   useEffect(() => {
@@ -301,6 +340,7 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
           ...(hasPermission('write_make_catalog') ? [{ icon: <Clock size={18} />, label: 'Requests to Process', path: '/make/requestion/process' }] : [])
         ] }] : []),
         ...(['read_make', 'write_make', 'create_make_orders', 'approve_make_order', 'update_production_status'].some(permission => hasPermission(permission)) ? [{ icon: <Clock size={18} />, label: 'Track Orders', path: '/make/track' }] : []),
+        ...(canViewProductParts() ? [{ icon: <Layers size={18} />, label: 'Product Parts', path: '/make/product-parts' }] : []),
         ...(hasPermission('view_customer_ledger') ? [{ icon: <FileText size={18} />, label: 'Customer Ledger', path: '/make/customer-ledger' }] : []),
       ]
     }] : []),
@@ -330,8 +370,25 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
         { icon: <Settings size={18} />, label: 'Settings', path: '/website/settings' },
       ]
     }] : []),
-    ...(hasPermission('manage_settings') ? [{ icon: <Settings size={20} />, label: 'Settings', path: '/settings' }] : []),
+    { icon: <BookOpen size={20} />, label: 'Tutorial', path: '/tutorial' },
+    ...(hasPermission('manage_settings') ? [{ icon: <Settings size={20} />, label: 'Settings', path: '/settings' }] : [{ icon: <Settings size={20} />, label: 'Settings', path: '/settings' }]),
   ], [userRole, JSON.stringify(userPermissions)]);
+
+  // Auto-expand the parent menu group for the active route (e.g. MAKE on /make/product-parts)
+  // so refreshes and direct navigation always reveal the active submenu item.
+  useEffect(() => {
+    const activeParents = navItems
+      .filter((item: any) => item.subItems && (
+        location.pathname.startsWith(item.path + '/') ||
+        item.subItems.some((sub: any) => location.pathname === sub.path || location.pathname.startsWith(sub.path + '/'))
+      ))
+      .map((item: any) => item.label);
+    if (activeParents.length === 0) return;
+    setExpandedMenus(prev => {
+      const missing = activeParents.filter((label: string) => !prev.includes(label));
+      return missing.length > 0 ? [...prev, ...missing] : prev;
+    });
+  }, [location.pathname, navItems]);
 
   const handleNavClick = (item: any) => {
     if (item.subItems) {
@@ -536,8 +593,10 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
                       {unreadCount > 0 && <span style={{ background: 'rgba(99,102,241,0.15)', color: 'var(--accent-color)', padding: '1px 8px', borderRadius: '10px', fontSize: '0.75rem', fontWeight: 700 }}>{unreadCount} new</span>}
                     </div>
                     <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
-                      {notifications.slice(0, 5).map((n: any) => (
-                        <div key={n.id} role="button" tabIndex={0} style={{ padding: '0.65rem 1rem', borderBottom: '1px solid var(--border-color)', background: n.is_read ? 'transparent' : 'rgba(99,102,241,0.04)', cursor: 'pointer', transition: 'background 0.15s' }}
+                      {notifications.slice(0, 5).map((n: any) => {
+                        const dest = resolveDesktopNotificationTarget(n, { role: userRole, permissions: userPermissions });
+                        return (
+                        <div key={n.id} role={dest.actionable ? 'link' : 'button'} tabIndex={0} style={{ padding: '0.65rem 1rem', borderBottom: '1px solid var(--border-color)', background: n.is_read ? 'transparent' : 'rgba(99,102,241,0.04)', cursor: dest.actionable ? 'pointer' : 'default', transition: 'background 0.15s' }}
                           onClick={() => openNotification(n)}
                           onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void openNotification(n); } }}
                         >
@@ -546,9 +605,11 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
                             <strong style={{ fontSize: '0.85rem', flex: 1 }}>{n.title}</strong>
                           </div>
                           {n.message && <p style={{ margin: '0.2rem 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{n.message}</p>}
-                          {n.action_label && <div style={{ marginTop: '0.25rem', color: 'var(--accent-color)', fontSize: '0.72rem', fontWeight: 700 }}>{n.action_label}</div>}
+                          {dest.actionable && dest.authorized && dest.label && <div style={{ marginTop: '0.25rem', color: 'var(--accent-color)', fontSize: '0.72rem', fontWeight: 700 }}>{dest.label} →</div>}
+                          {dest.actionable && !dest.authorized && <div style={{ marginTop: '0.25rem', color: '#f59e0b', fontSize: '0.72rem', fontWeight: 600 }}>Restricted</div>}
                         </div>
-                      ))}
+                        );
+                      })}
                       {notifications.length === 0 && <div style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>No notifications</div>}
                     </div>
                     <div style={{ padding: '0.5rem 1rem', borderTop: '1px solid var(--border-color)', textAlign: 'center' }}>
@@ -567,8 +628,18 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
                 ref={profileTriggerRef}
                 className="avatar"
                 onClick={() => setShowProfileMenu(!showProfileMenu)}
+                style={userAvatarUrl ? { padding: 0, overflow: 'hidden' } : undefined}
               >
-                {userName.charAt(0)}
+                {userAvatarUrl ? (
+                  <img
+                    src={resolveImageSrc(userAvatarUrl)}
+                    alt={userName}
+                    style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }}
+                    onError={() => setUserAvatarUrl('')}
+                  />
+                ) : (
+                  userName.charAt(0)
+                )}
               </button>
 
               {/* Profile Dropdown */}
@@ -582,7 +653,18 @@ const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, title }) =>
                     className="profile-dropdown"
                   >
                     <div className="profile-dropdown-header">
-                      <div className="profile-dropdown-avatar">{userName.charAt(0)}</div>
+                      <div className="profile-dropdown-avatar" style={userAvatarUrl ? { padding: 0, overflow: 'hidden' } : undefined}>
+                        {userAvatarUrl ? (
+                          <img
+                            src={resolveImageSrc(userAvatarUrl)}
+                            alt={userName}
+                            style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }}
+                            onError={() => setUserAvatarUrl('')}
+                          />
+                        ) : (
+                          userName.charAt(0)
+                        )}
+                      </div>
                       <div>
                         <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{userName}</div>
                         <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'capitalize' }}>{userRole || 'User'}</div>

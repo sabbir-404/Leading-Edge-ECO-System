@@ -418,11 +418,11 @@ describe('Feature B: Product Catalog Pricing and Order Discount Enforcement', ()
       expect(perms.canEditSalePrice).toBe(true);
     });
 
-    it('allows Salesperson to view cost price but hides sale price and forbids price edits', () => {
+    it('denies Salesperson internal cost price visibility (D1), hides sale price, and forbids price edits', () => {
       localStorage.setItem('user', JSON.stringify({ role: 'salesperson' }));
 
       const perms = getUserPricingPermissions();
-      expect(perms.canViewCostPrice).toBe(true);
+      expect(perms.canViewCostPrice).toBe(false);
       expect(perms.canEditCostPrice).toBe(false);
       expect(perms.canViewSalePrice).toBe(false);
       expect(perms.canEditSalePrice).toBe(false);

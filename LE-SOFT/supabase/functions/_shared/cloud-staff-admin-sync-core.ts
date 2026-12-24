@@ -92,7 +92,6 @@ const ALLOWED_MIRROR_TABLES = new Set([
   'make_product_colors',
   'make_orders',
   'make_order_items',
-  'make_order_payments',
   'make_order_updates',
   'billing_customers',
 ]);

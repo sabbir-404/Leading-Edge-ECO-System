@@ -23,7 +23,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [appVersion, setAppVersion] = useState('1.9.2');
+  const [appVersion, setAppVersion] = useState('1.9.6');
 
   useEffect(() => {
     localStorage.removeItem('supabase_admin_key');

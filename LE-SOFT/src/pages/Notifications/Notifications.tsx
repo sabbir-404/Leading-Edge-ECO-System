@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { Bell, Send, Trash2, CheckCheck, Users, Search } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import DashboardLayout from '../../components/DashboardLayout';
+import { useToast } from '../../context/ToastContext';
+import { resolveDesktopNotificationTarget } from '../../utils/notificationRouting';
 import '../Accounting/Masters/Masters.css';
 
 interface Notification {
@@ -28,7 +30,12 @@ interface UserItem {
 
 const Notifications: React.FC = () => {
     const navigate = useNavigate();
+    const { showToast } = useToast();
     const userId = parseInt(localStorage.getItem('user_id') || '0');
+    const userRole = localStorage.getItem('user_role') || '';
+    const userPermissions = (() => {
+        try { return JSON.parse(localStorage.getItem('user_permissions') || '{}'); } catch { return {}; }
+    })();
     const [notifications, setNotifications] = useState<Notification[]>([]);
     const [users, setUsers] = useState<UserItem[]>([]);
     const [tab, setTab] = useState<'inbox' | 'compose'>('inbox');
@@ -86,9 +93,18 @@ const Notifications: React.FC = () => {
         if (!notification.is_read) {
             // @ts-ignore
             await window.electron.markNotificationRead(notification.id);
+            setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, is_read: 1 } : n));
         }
-        if (notification.action_path) {
-            navigate(notification.action_path);
+        const dest = resolveDesktopNotificationTarget(notification, { role: userRole, permissions: userPermissions });
+        if (!dest.actionable) {
+            return;
+        }
+        if (!dest.authorized) {
+            showToast(dest.deniedReason || 'You do not have permission to open this record.', 'warning');
+            return;
+        }
+        if (dest.path) {
+            navigate(dest.path);
             return;
         }
         fetchNotifications();
@@ -181,16 +197,27 @@ const Notifications: React.FC = () => {
 
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                             <AnimatePresence>
-                                {filteredNotifs.map((n, i) => (
+                                {filteredNotifs.map((n, i) => {
+                                    const dest = resolveDesktopNotificationTarget(n, { role: userRole, permissions: userPermissions });
+                                    const isClickable = dest.actionable;
+                                    return (
                                     <motion.div key={n.id} initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} transition={{ delay: i * 0.03 }}
+                                        role={isClickable ? 'button' : undefined}
+                                        tabIndex={isClickable ? 0 : undefined}
                                         style={{
-                                            padding: '1rem 1.25rem', borderRadius: '10px', cursor: 'pointer',
+                                            padding: '1rem 1.25rem', borderRadius: '10px', cursor: isClickable ? 'pointer' : 'default',
                                             border: n.is_read ? '1px solid var(--border-color)' : '2px solid var(--accent-color)',
                                             background: n.is_read ? 'var(--card-bg)' : 'rgba(99,102,241,0.05)',
                                             display: 'flex', alignItems: 'flex-start', gap: '1rem',
                                             transition: 'all 0.2s ease'
                                         }}
                                         onClick={() => handleOpenNotification(n)}
+                                        onKeyDown={(e) => {
+                                            if (isClickable && (e.key === 'Enter' || e.key === ' ')) {
+                                                e.preventDefault();
+                                                void handleOpenNotification(n);
+                                            }
+                                        }}
                                     >
                                         <div style={{
                                             width: '40px', height: '40px', borderRadius: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
@@ -208,17 +235,23 @@ const Notifications: React.FC = () => {
                                             <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.35rem', opacity: 0.7 }}>
                                                 From: {n.sender_name || 'System'} {n.recipient_id === null && '• Broadcast'}
                                             </div>
-                                            {n.action_label && (
+                                            {dest.actionable && dest.authorized && dest.label && (
                                                 <div style={{ marginTop: '0.45rem', color: 'var(--accent-color)', fontSize: '0.78rem', fontWeight: 700 }}>
-                                                    {n.action_label}
+                                                    {dest.label} →
+                                                </div>
+                                            )}
+                                            {dest.actionable && !dest.authorized && (
+                                                <div style={{ marginTop: '0.45rem', color: '#f59e0b', fontSize: '0.76rem', fontWeight: 600 }}>
+                                                    Restricted — contact administrator for access
                                                 </div>
                                             )}
                                         </div>
-                                        <button onClick={e => { e.stopPropagation(); handleDelete(n.id); }} style={{ background: 'rgba(239,68,68,0.1)', color: '#ef4444', border: 'none', borderRadius: '6px', padding: '6px', cursor: 'pointer', flexShrink: 0 }}>
+                                        <button type="button" aria-label="Delete notification" onClick={e => { e.stopPropagation(); handleDelete(n.id); }} style={{ background: 'rgba(239,68,68,0.1)', color: '#ef4444', border: 'none', borderRadius: '6px', padding: '6px', cursor: 'pointer', flexShrink: 0 }}>
                                             <Trash2 size={14} />
                                         </button>
                                     </motion.div>
-                                ))}
+                                    );
+                                })}
                             </AnimatePresence>
                             {filteredNotifs.length === 0 && (
                                 <div style={{ textAlign: 'center', padding: '3rem', opacity: 0.5 }}>

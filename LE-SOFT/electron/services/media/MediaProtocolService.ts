@@ -156,7 +156,7 @@ export class MediaProtocolService {
 
         let cleanPath = decodePathSegments(filePath.trim());
         if (cleanPath.startsWith('file://')) {
-            cleanPath = cleanPath.replace(/^file:\/\/\/?/i, '');
+            cleanPath = cleanPath.replace(/^file:\/\//i, '');
         }
         if (process.platform === 'win32') {
             if (/^\/[a-zA-Z]:/.test(cleanPath)) {
@@ -278,6 +278,9 @@ export class MediaProtocolService {
         protocol.handle('app-media', async (request: Request) => {
             const urlStr = request.url;
             try {
+                if (urlStr.includes('\0') || /(?:^|[\\/?&])(?:\.\.|%2e%2e)(?:[\\/]|$)/i.test(urlStr)) {
+                    return new Response('Forbidden: Invalid media path', { status: 403 });
+                }
                 const urlObj = new URL(urlStr);
                 const host = urlObj.hostname.toLowerCase();
                 const callerWindowId = this.resolveRequestCallerWindowId(request);
@@ -492,6 +495,25 @@ export class MediaProtocolService {
 
         // Clean and normalize the subpath (decoding spaces / percent-encoded characters)
         const cleanSubPath = isNas ? decodePathSegments(rawPath).replace(/^\/+/, '') : '';
+        if (isNas && (!cleanSubPath || cleanSubPath.includes('\0') || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(cleanSubPath))) {
+            return new Response('Forbidden: Invalid NAS media path', { status: 403 });
+        }
+        if (!isNas) {
+            try {
+                const remoteHost = new URL(targetUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+                if (
+                    remoteHost === 'localhost' ||
+                    remoteHost === '::1' ||
+                    remoteHost.endsWith('.local') ||
+                    /^(127\.|10\.|169\.254\.|192\.168\.|0\.)/.test(remoteHost) ||
+                    /^172\.(1[6-9]|2\d|3[01])\./.test(remoteHost)
+                ) {
+                    return new Response('Forbidden: Internal network media URL blocked', { status: 403 });
+                }
+            } catch {
+                return new Response('Invalid remote URL', { status: 400 });
+            }
+        }
         const ext = path.extname(isNas ? cleanSubPath : new URL(targetUrl).pathname).toLowerCase() || '.webp';
 
         // 1. Check local disk cache (keyed by clean subpath for NAS, or targetUrl for other remote URLs)
@@ -771,15 +793,17 @@ export class MediaProtocolService {
         // 4. Local File Path
         let localPath = trimmed;
         if (localPath.startsWith('file://')) {
-            localPath = decodePathSegments(localPath.replace(/^file:\/\/\/?/i, ''));
+            localPath = decodePathSegments(localPath.replace(/^file:\/\//i, ''));
         }
         if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(localPath)) {
             localPath = localPath.slice(1);
         }
         localPath = path.normalize(localPath);
 
-        // Sanitize path for safe diagnostic (replace username with [USER])
-        const sanitizedPath = localPath.replace(/Users\\[^\\]+/i, 'Users\\[USER]');
+        // Sanitize path for safe diagnostic (replace Windows or POSIX username with [USER])
+        const sanitizedPath = localPath
+            .replace(/Users\\[^\\]+/i, 'Users\\[USER]')
+            .replace(/\/Users\/[^/]+/i, '/Users/[USER]');
 
         const exists = fs.existsSync(localPath);
         let fileSize: number | undefined;

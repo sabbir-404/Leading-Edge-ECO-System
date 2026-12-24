@@ -22,6 +22,7 @@ vi.mock('../../electron/supabase', () => {
     return {
         supabase: {
             from: vi.fn(),
+            rpc: vi.fn(),
             storage: {
                 from: vi.fn()
             }
@@ -33,6 +34,7 @@ describe('LESOFT v1.8.5 — MAKE Feature Requirements & Regression Tests', () =>
     beforeEach(() => {
         localStorage.clear();
         SessionManager.clearSession();
+        SessionManager.setOperatorSessionToken('synthetic-v185-operator-token');
         vi.clearAllMocks();
     });
 
@@ -200,19 +202,12 @@ describe('LESOFT v1.8.5 — MAKE Feature Requirements & Regression Tests', () =>
         });
 
         it('backend MakeOrderService.alterOrder rejects non-admin attempt in post-production', async () => {
-            const mockOrder = {
-                id: 501,
-                order_number: 'MAKE-2026-000501',
-                status: 'Production On Going',
-                current_stage: 'Production On Going',
-                furniture_name: 'Conference Table',
-                quantity: 2
-            };
-
-            (supabase.from as any).mockReturnValue({
-                select: vi.fn().mockReturnThis(),
-                eq: vi.fn().mockReturnThis(),
-                maybeSingle: vi.fn().mockResolvedValue({ data: mockOrder, error: null })
+            (supabase.rpc as any).mockResolvedValueOnce({
+                data: null,
+                error: {
+                    code: '42501',
+                    message: 'Order has entered "Production On Going". At or after "Production On Going", only Administrators can modify orders.'
+                }
             });
 
             // Attempt by designer
@@ -227,8 +222,9 @@ describe('LESOFT v1.8.5 — MAKE Feature Requirements & Regression Tests', () =>
 
             expect(designerResult.error).toContain('Order has entered "Production On Going"');
             expect(designerResult.error).toContain('only Administrators can modify orders');
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_alter_order', expect.objectContaining({ p_order_id: 501 }));
 
-            // Attempt by salesperson
+            // Attempt by salesperson (blocked client-side before even touching RPC)
             const salesResult = await MakeOrderService.alterOrder(
                 501,
                 { quantity: 3 },
@@ -242,50 +238,9 @@ describe('LESOFT v1.8.5 — MAKE Feature Requirements & Regression Tests', () =>
         });
 
         it('backend MakeOrderService.alterOrder allows Admin to modify order after production started', async () => {
-            const mockOrder = {
-                id: 502,
-                order_number: 'MAKE-2026-000502',
-                status: 'Production On Going',
-                current_stage: 'Production On Going',
-                furniture_name: 'Executive Chair',
-                quantity: 5
-            };
-
-            const mockUpdate = vi.fn().mockReturnThis();
-            const mockInsert = vi.fn().mockResolvedValue({ error: null });
-
-            (supabase.from as any).mockImplementation((table: string) => {
-                if (table === 'make_orders') {
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockReturnThis(),
-                        maybeSingle: vi.fn().mockResolvedValue({ data: mockOrder, error: null }),
-                        update: mockUpdate
-                    };
-                }
-                if (table === 'make_order_items') {
-                    return {
-                        select: vi.fn().mockReturnValue({
-                            eq: vi.fn().mockReturnValue({
-                                order: vi.fn().mockResolvedValue({ data: [], error: null })
-                            })
-                        })
-                    };
-                }
-                if (table === 'make_order_alteration_log') {
-                    return {
-                        insert: mockInsert
-                    };
-                }
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnThis(),
-                    maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-                };
-            });
-
-            mockUpdate.mockReturnValue({
-                eq: vi.fn().mockResolvedValue({ error: null })
+            (supabase.rpc as any).mockResolvedValueOnce({
+                data: { success: true, order_id: 502, order_number: 'MAKE-2026-000502', changed: ['quantity'], version: 1 },
+                error: null
             });
 
             const result = await MakeOrderService.alterOrder(
@@ -299,57 +254,21 @@ describe('LESOFT v1.8.5 — MAKE Feature Requirements & Regression Tests', () =>
 
             expect(result.error).toBeUndefined();
             expect(result.success).toBe(true);
-            expect(mockInsert).toHaveBeenCalled();
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_alter_order', expect.objectContaining({
+                p_session_token: 'synthetic-v185-operator-token',
+                p_order_id: 502,
+                p_header_changes: { quantity: 10 },
+                p_reason: 'Urgent VIP expansion approved by GM'
+            }));
         });
     });
 
     // ── 6. MANDATORY MODIFICATION AUDIT LOG ──────────────────────────────────
     describe('6. Mandatory Modification Audit Log', () => {
-        it('records old/new values, user, role, action_type, and reason into make_order_alteration_log', async () => {
-            const mockOrder = {
-                id: 503,
-                order_number: 'MAKE-2026-000503',
-                status: 'Work in process',
-                current_stage: 'Work in process',
-                furniture_name: 'Basic Desk',
-                quantity: 1
-            };
-
-            let insertedLogs: any[] = [];
-
-            (supabase.from as any).mockImplementation((table: string) => {
-                if (table === 'make_orders') {
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        eq: vi.fn().mockReturnThis(),
-                        maybeSingle: vi.fn().mockResolvedValue({ data: mockOrder, error: null }),
-                        update: vi.fn().mockReturnValue({
-                            eq: vi.fn().mockResolvedValue({ error: null })
-                        })
-                    };
-                }
-                if (table === 'make_order_items') {
-                    return {
-                        select: vi.fn().mockReturnValue({
-                            eq: vi.fn().mockReturnValue({
-                                order: vi.fn().mockResolvedValue({ data: [], error: null })
-                            })
-                        })
-                    };
-                }
-                if (table === 'make_order_alteration_log') {
-                    return {
-                        insert: vi.fn().mockImplementation((rows: any[]) => {
-                            insertedLogs = rows;
-                            return Promise.resolve({ error: null });
-                        })
-                    };
-                }
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnThis(),
-                    maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-                };
+        it('routes order alteration with reason through atomic le_make_desktop_alter_order RPC (which writes make_order_alteration_log)', async () => {
+            (supabase.rpc as any).mockResolvedValueOnce({
+                data: { success: true, order_id: 503, order_number: 'MAKE-2026-000503', changed: ['furniture_name', 'quantity'], version: 1 },
+                error: null
             });
 
             const result = await MakeOrderService.alterOrder(
@@ -362,21 +281,13 @@ describe('LESOFT v1.8.5 — MAKE Feature Requirements & Regression Tests', () =>
             );
 
             expect(result.success).toBe(true);
-            expect(insertedLogs.length).toBeGreaterThan(0);
-
-            const nameLog = insertedLogs.find(l => l.field_name === 'furniture_name');
-            expect(nameLog).toBeDefined();
-            expect(nameLog.old_value).toBe('Basic Desk');
-            expect(nameLog.new_value).toBe('Premium Standing Desk');
-            expect(nameLog.altered_by).toBe('designer_sarah');
-            expect(nameLog.user_role).toBe('furniture_designer');
-            expect(nameLog.reason).toBe('Client upgraded to standing desk');
-            expect(nameLog.order_number).toBe('MAKE-2026-000503');
-
-            const qtyLog = insertedLogs.find(l => l.field_name === 'quantity');
-            expect(qtyLog).toBeDefined();
-            expect(qtyLog.old_value).toBe('1');
-            expect(qtyLog.new_value).toBe('3');
+            expect(result.changed).toEqual(['furniture_name', 'quantity']);
+            expect(result.order_number).toBe('MAKE-2026-000503');
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_alter_order', expect.objectContaining({
+                p_order_id: 503,
+                p_header_changes: { furniture_name: 'Premium Standing Desk', quantity: 3 },
+                p_reason: 'Client upgraded to standing desk'
+            }));
         });
     });
 

@@ -219,7 +219,20 @@ describe('DatabaseFailoverEngine — Dual Database Architecture & Reliability', 
       expect(engine.getStatus().connectionTier).toBe('offline');
     });
 
-    it('trips circuit breaker IMMEDIATELY on hard failure (ECONNREFUSED)', () => {
+  it('treats SQLSTATE 42501 as a reachable application authorization denial, not a transport failure', () => {
+    expect(DatabaseFailoverEngine.isAuthorizationError({
+      status: 403,
+      code: '42501',
+      message: 'MAKE order cancellation permission required.'
+    })).toBe(true);
+    expect(DatabaseFailoverEngine.isAuthorizationError({
+      status: 401,
+      code: 'PGRST301',
+      message: 'Invalid JWT.'
+    })).toBe(true);
+  });
+
+  it('trips circuit breaker IMMEDIATELY on hard failure (ECONNREFUSED)', () => {
       expect(engine.getStatus().circuitState).toBe('healthy');
 
       engine.recordNasFailure(new Error('ECONNREFUSED'));

@@ -43,6 +43,13 @@ export const MakeTutorial: React.FC<MakeTutorialProps> = ({ userId }) => {
   // 1. Initial Launch Check (first-time or replay requested)
   useEffect(() => {
     const isMakeRoute = location.pathname.startsWith('/make');
+    const hasUserSession = Boolean(userId || localStorage.getItem('user_id') || localStorage.getItem('user'));
+    if (!isMakeRoute || !hasUserSession) {
+      setActive(false);
+      setShowWelcome(false);
+      return;
+    }
+
     const status = getTutorialStatus(userId);
 
     if (status === 'replay_requested') {
@@ -239,6 +246,12 @@ export const MakeTutorial: React.FC<MakeTutorialProps> = ({ userId }) => {
       position: 'absolute'
     };
   };
+
+  const isMakeRouteRender = location.pathname.startsWith('/make');
+  const hasUserSessionRender = Boolean(userId || localStorage.getItem('user_id') || localStorage.getItem('user'));
+  if (!isMakeRouteRender || !hasUserSessionRender) {
+    return null;
+  }
 
   // Render Welcome Prompt Dialog
   if (showWelcome) {

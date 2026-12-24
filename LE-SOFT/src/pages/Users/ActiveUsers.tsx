@@ -10,6 +10,7 @@ const ActiveUsers: React.FC = () => {
     const [sessions, setSessions] = useState<any[]>([]);
     const [allUsers, setAllUsers] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
     const [searchTerm, setSearchTerm] = useState('');
     const [tab, setTab] = useState<'active' | 'all'>('active');
     const [actionLoading, setActionLoading] = useState<number | null>(null);
@@ -19,13 +20,16 @@ const ActiveUsers: React.FC = () => {
     const fetchData = async () => {
         try {
             setLoading(true);
+            setLoadError('');
             const [sessResult, usersResult] = await Promise.all([
                 window.electron.getActiveSessions(),
                 window.electron.getUsers({ requestingUserId: currentUserId }),
             ]);
             if (sessResult?.success) setSessions(sessResult.data || []);
             if (Array.isArray(usersResult)) setAllUsers(usersResult);
-        } catch (error) {
+        } catch (error: any) {
+            const rawMsg = String(error?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '').trim();
+            setLoadError(rawMsg || 'Failed to load user activity.');
             console.error('Failed to fetch data', error);
         } finally {
             setLoading(false);
@@ -62,7 +66,7 @@ const ActiveUsers: React.FC = () => {
                 email: user.email || '',
                 phone: user.phone || '',
                 isActive: user.is_active ? 0 : 1,
-                requestingUserRole: localStorage.getItem('user_role') || 'admin'
+                requestingUserRole: localStorage.getItem('user_role') || ''
             });
             if (res?.success !== false) {
                 // If active session AND blocking, also kick them
@@ -211,6 +215,14 @@ const ActiveUsers: React.FC = () => {
                             <tbody>
                                 {loading && filteredUsers.length === 0 ? (
                                     <tr><td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>Loading...</td></tr>
+                                ) : loadError && filteredUsers.length === 0 ? (
+                                    <tr>
+                                        <td colSpan={6} role="alert" style={{ textAlign: 'center', padding: '1.5rem', color: '#b91c1c' }}>
+                                            <div style={{ fontWeight: 700, marginBottom: 6 }}>Unable to load users</div>
+                                            <div style={{ fontSize: '0.88rem', marginBottom: 10 }}>{loadError}</div>
+                                            <button type="button" onClick={fetchData} className="action-pill" style={{ cursor: 'pointer' }}>Retry</button>
+                                        </td>
+                                    </tr>
                                 ) : filteredUsers.length === 0 ? (
                                     <tr><td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-secondary)' }}>No users found.</td></tr>
                                 ) : filteredUsers.map((user, idx) => {

@@ -1,10 +1,11 @@
 // @ts-nocheck
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
     Save, Download, RefreshCw, CheckCircle, AlertTriangle, User, Lock,
     Eye, EyeOff, DollarSign, Barcode, Printer, Database, Settings as SettingsIcon,
     Server, Sun, Moon, AtSign, Info, Clock, Key, Copy, CheckCheck, MonitorPlay,
-    Compass, RotateCcw, Bell, Globe
+    Compass, RotateCcw, Bell, Globe, Camera, Trash2, Shield
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTheme } from '../../context/ThemeContext';
@@ -12,14 +13,28 @@ import DashboardLayout from '../../components/DashboardLayout';
 import { useToast } from '../../context/ToastContext';
 import { PRINT_PAGE_SIZE_OPTIONS, getPrintPageSize, getPrintPageSizeKey } from '../../utils/printPageSize';
 import { isSuperadmin } from '../../utils/permissions';
+import { resolveImageSrc } from '../../utils/imageSrc';
 import { requestTutorialReplay } from '../../components/tutorial/tutorialState';
 import { DiagnosticsTab } from './DiagnosticsTab';
+import { ActivityLogsTab } from './ActivityLogsTab';
 import '../Accounting/Masters/Masters.css';
 
-type SettingsTab = 'profile' | 'system_hardware' | 'payment_methods' | 'database_api' | 'policy' | 'about' | 'license_generator' | 'versions' | 'diagnostics';
+type SettingsTab = 'profile' | 'my_activity' | 'admin_audit' | 'system_hardware' | 'payment_methods' | 'database_api' | 'policy' | 'about' | 'license_generator' | 'versions' | 'diagnostics';
 
-const TAB_LIST: { id: SettingsTab; label: string; icon: React.ReactNode; adminOnly?: boolean; superadminOnly?: boolean }[] = [
+const canViewAdminAudit = (): boolean => {
+    if (isSuperadmin()) return true;
+    try {
+        const perms = JSON.parse(localStorage.getItem('user_permissions') || '{}');
+        return Boolean(perms?.view_audit_logs || perms?.manage_sessions);
+    } catch {
+        return false;
+    }
+};
+
+const TAB_LIST: { id: SettingsTab; label: string; icon: React.ReactNode; adminOnly?: boolean; superadminOnly?: boolean; auditOnly?: boolean }[] = [
     { id: 'profile',            label: 'Profile',             icon: <User size={18} />       },
+    { id: 'my_activity',        label: 'My Activity',         icon: <Clock size={18} />      },
+    { id: 'admin_audit',        label: 'Activity Audit',      icon: <Shield size={18} />, auditOnly: true },
     { id: 'versions',           label: 'App Versions & Devices', icon: <MonitorPlay size={18} />, superadminOnly: true },
     { id: 'diagnostics',        label: 'System Diagnostics',  icon: <AlertTriangle size={18} />, superadminOnly: true },
     { id: 'system_hardware',    label: 'System & Hardware',    icon: <SettingsIcon size={18} />},
@@ -31,15 +46,21 @@ const TAB_LIST: { id: SettingsTab; label: string; icon: React.ReactNode; adminOn
 ];
 
 const Settings: React.FC = () => {
+    const location = useLocation();
     const { theme, toggleTheme } = useTheme();
     const { showToast } = useToast();
-    const [activeTab, setActiveTab] = useState<SettingsTab>('profile');
+    const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
+        const q = new URLSearchParams(window.location.search).get('tab');
+        if (q === 'my_activity') return 'my_activity';
+        if (q === 'admin_audit' && canViewAdminAudit()) return 'admin_audit';
+        return 'profile';
+    });
 
     // ── App version & updater ─────────────────────────────────────────────────
     const [updateStatus, setUpdateStatus] = useState<string>('idle');
     const [updateInfo, setUpdateInfo] = useState<any>(null);
     const [downloadProgress, setDownloadProgress] = useState(0);
-    const [appVersion, setAppVersion] = useState('1.0.0');
+    const [appVersion, setAppVersion] = useState('1.9.6');
 
     // ── Barcode ───────────────────────────────────────────────────────────────
     const STICKER_SIZES = ['38x25', '50x30', '58x40', '100x50'];
@@ -66,7 +87,105 @@ const Settings: React.FC = () => {
     const [confirmPassword, setConfirmPassword] = useState('');
     const [showCurrentPw, setShowCurrentPw] = useState(false);
     const [showNewPw, setShowNewPw] = useState(false);
+    const [showConfirmPw, setShowConfirmPw] = useState(false);
     const [profileSaving, setProfileSaving] = useState(false);
+
+    // ── Shared Profile Picture ────────────────────────────────────────────────
+    const avatarInputRef = useRef<HTMLInputElement>(null);
+    const [avatarUrl, setAvatarUrl] = useState<string>(signedInProfile.avatar_url || localStorage.getItem('user_avatar_url') || '');
+    const [pendingAvatarPreview, setPendingAvatarPreview] = useState<string>('');
+    const [pendingAvatarBase64, setPendingAvatarBase64] = useState<string>('');
+    const [pendingAvatarFilename, setPendingAvatarFilename] = useState<string>('');
+    const [avatarBusy, setAvatarBusy] = useState(false);
+
+    const syncLocalAvatarState = (nextUrl: string) => {
+        setAvatarUrl(nextUrl);
+        if (nextUrl) localStorage.setItem('user_avatar_url', nextUrl);
+        else localStorage.removeItem('user_avatar_url');
+        try {
+            const u = JSON.parse(localStorage.getItem('user') || '{}');
+            localStorage.setItem('user', JSON.stringify({ ...u, avatar_url: nextUrl || null }));
+        } catch {}
+        window.dispatchEvent(new Event('le-profile-avatar-updated'));
+    };
+
+    useEffect(() => {
+        const q = new URLSearchParams(location.search).get('tab');
+        if (q === 'my_activity') setActiveTab('my_activity');
+        else if (q === 'admin_audit' && canViewAdminAudit()) setActiveTab('admin_audit');
+    }, [location.search]);
+
+    useEffect(() => {
+        window.electron?.getMyProfile?.().then((res: any) => {
+            if (res?.success && res?.profile) {
+                const raw = res.profile.avatar_url || '';
+                const ver = res.profile.avatar_updated_at ? String(new Date(res.profile.avatar_updated_at).getTime() || '') : '';
+                const display = raw ? (ver ? `${raw}${raw.includes('?') ? '&' : '?'}v=${ver}` : raw) : '';
+                syncLocalAvatarState(display);
+            }
+        }).catch(() => {});
+    }, []);
+
+    const handleAvatarFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+            showToast('Unsupported image format. Please choose a JPEG, PNG, or WebP image.', 'error');
+            e.target.value = '';
+            return;
+        }
+        if (file.size > 5 * 1024 * 1024) {
+            showToast('Profile picture must be 5 MB or smaller.', 'error');
+            e.target.value = '';
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+            const dataUrl = String(reader.result || '');
+            setPendingAvatarPreview(dataUrl);
+            setPendingAvatarBase64(dataUrl);
+            setPendingAvatarFilename(file.name);
+        };
+        reader.readAsDataURL(file);
+    };
+
+    const handleAvatarUpload = async () => {
+        if (!pendingAvatarBase64) return;
+        setAvatarBusy(true);
+        try {
+            const res = await window.electron?.uploadMyAvatar?.({ base64: pendingAvatarBase64, filename: pendingAvatarFilename });
+            if (!res?.success) throw new Error(res?.error || 'Failed to upload profile picture.');
+            const raw = res.avatar_url || '';
+            const ver = res.avatar_updated_at ? String(new Date(res.avatar_updated_at).getTime() || Date.now()) : String(Date.now());
+            syncLocalAvatarState(raw ? `${raw}${raw.includes('?') ? '&' : '?'}v=${ver}` : '');
+            setPendingAvatarPreview('');
+            setPendingAvatarBase64('');
+            setPendingAvatarFilename('');
+            if (avatarInputRef.current) avatarInputRef.current.value = '';
+            showToast('Profile picture updated across LE-SOFT Desktop and Staff Portal.', 'success');
+        } catch (err: any) {
+            showToast(err?.message || 'Could not upload profile picture.', 'error');
+        } finally {
+            setAvatarBusy(false);
+        }
+    };
+
+    const handleAvatarRemove = async () => {
+        if (!window.confirm('Remove your profile picture and restore your default initial avatar?')) return;
+        setAvatarBusy(true);
+        try {
+            const res = await window.electron?.removeMyAvatar?.();
+            if (!res?.success) throw new Error(res?.error || 'Failed to remove profile picture.');
+            syncLocalAvatarState('');
+            setPendingAvatarPreview('');
+            setPendingAvatarBase64('');
+            showToast('Profile picture removed.', 'success');
+        } catch (err: any) {
+            showToast(err?.message || 'Could not remove profile picture.', 'error');
+        } finally {
+            setAvatarBusy(false);
+        }
+    };
 
     // ── System settings ───────────────────────────────────────────────────────
     const [settings, setSettings] = useState({
@@ -330,8 +449,13 @@ const Settings: React.FC = () => {
 
     useEffect(() => {
         const superadminAllowed = isSuperadmin();
+        const auditAllowed = canViewAdminAudit();
         const activeMeta = TAB_LIST.find(t => t.id === activeTab);
         if ((activeMeta?.superadminOnly || activeMeta?.adminOnly) && !superadminAllowed) {
+            setActiveTab('profile');
+            return;
+        }
+        if (activeMeta?.auditOnly && !auditAllowed) {
             setActiveTab('profile');
             return;
         }
@@ -355,14 +479,15 @@ const Settings: React.FC = () => {
     };
 
     const handlePasswordChange = async () => {
-        if (!currentPassword || !newPassword) return showToast('Fill in all password fields', 'error');
+        if (!currentPassword || !newPassword || !confirmPassword) return showToast('Fill in all password fields', 'error');
         if (newPassword !== confirmPassword) return showToast('New passwords do not match', 'error');
-        if (newPassword.length < 4) return showToast('Password must be at least 4 characters', 'error');
+        if (newPassword.length < 8 || newPassword.length > 128) return showToast('New password must be between 8 and 128 characters', 'error');
+        if (newPassword === currentPassword) return showToast('New password must be different from your current password', 'error');
         try {
             const userId = parseInt(localStorage.getItem('user_id') || '0');
             const result = await window.electron.changePassword?.({ id: userId, currentPassword, newPassword });
             if (result?.success) {
-                showToast('Password changed successfully!', 'success');
+                showToast('Password changed across LE-SOFT Desktop and Staff Portal! Other active sessions were signed out.', 'success');
                 setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
             } else { showToast(result?.error || 'Incorrect current password', 'error'); }
         } catch { showToast('Failed to change password', 'error'); }
@@ -433,21 +558,23 @@ const Settings: React.FC = () => {
             <div style={{ maxWidth: '900px', margin: '0 auto' }}>
 
                 {/* Tab strip */}
-                <div style={{ display: 'flex', gap: '0.35rem', overflowX: 'auto', marginBottom: '1.5rem', padding: '4px', background: 'var(--input-bg)', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', marginBottom: '1.5rem', padding: '4px', background: 'var(--input-bg)', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
                     {TAB_LIST.filter(t => {
+                        if (t.auditOnly) return canViewAdminAudit();
                         if (t.superadminOnly || t.adminOnly) return isSuperadmin();
                         return true;
                     }).map(tab => (
                         <button
                             key={tab.id}
                             onClick={() => {
+                                if (tab.auditOnly && !canViewAdminAudit()) return;
                                 if ((tab.superadminOnly || tab.adminOnly) && !isSuperadmin()) return;
                                 setActiveTab(tab.id);
                             }}
                             style={{
-                                display: 'flex', alignItems: 'center', gap: '0.5rem',
-                                padding: '0.6rem 1.2rem', borderRadius: '9px', border: 'none',
-                                fontWeight: 600, fontSize: '0.88rem', cursor: 'pointer',
+                                display: 'flex', alignItems: 'center', gap: '0.45rem',
+                                padding: '0.52rem 0.95rem', borderRadius: '9px', border: 'none',
+                                fontWeight: 600, fontSize: '0.84rem', cursor: 'pointer',
                                 whiteSpace: 'nowrap', flexShrink: 0, transition: 'all 0.18s',
                                 background: activeTab === tab.id ? 'var(--accent-color)' : 'transparent',
                                 color: activeTab === tab.id ? '#fff' : 'var(--text-secondary)',
@@ -460,6 +587,16 @@ const Settings: React.FC = () => {
 
                 <AnimatePresence mode="wait">
                     <motion.div key={activeTab} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
+
+                        {/* ── MY ACTIVITY TAB (All authenticated users) ─── */}
+                        {activeTab === 'my_activity' && (
+                            <ActivityLogsTab mode="me" />
+                        )}
+
+                        {/* ── ADMIN ACTIVITY AUDIT TAB (Permission-gated) ─ */}
+                        {activeTab === 'admin_audit' && canViewAdminAudit() && (
+                            <ActivityLogsTab mode="admin" />
+                        )}
 
                         {/* ── DIAGNOSTICS TAB (Superadmin only) ────────── */}
                         {activeTab === 'diagnostics' && isSuperadmin() && (
@@ -634,6 +771,95 @@ const Settings: React.FC = () => {
                         {/* ── PROFILE TAB ─────────────────────────────────────── */}
                         {activeTab === 'profile' && (
                             <>
+                                {/* Shared Profile Picture Card */}
+                                <div style={card}>
+                                    <div style={cardHeader}>
+                                        <div style={iconBox('#ec4899', 'rgba(236,72,153,0.12)')}><Camera size={20} /></div>
+                                        <div>
+                                            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Shared Profile Picture</h2>
+                                            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>Synchronized across both LE-SOFT Desktop and the Staff Portal (JPEG, PNG, or WebP · max 5 MB)</p>
+                                        </div>
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem', flexWrap: 'wrap' }}>
+                                        <div style={{
+                                            width: '78px', height: '78px', borderRadius: '50%', overflow: 'hidden',
+                                            background: 'var(--accent-color)', color: '#fff',
+                                            display: 'flex', alignItems: 'center', justifyContent: 'center',
+                                            fontSize: '1.75rem', fontWeight: 700, flexShrink: 0,
+                                            border: '2px solid var(--border-color)'
+                                        }}>
+                                            {(pendingAvatarPreview || avatarUrl) ? (
+                                                <img
+                                                    src={pendingAvatarPreview || resolveImageSrc(avatarUrl)}
+                                                    alt="Profile avatar"
+                                                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                                                />
+                                            ) : (
+                                                (profileName || profileUsername || 'U').charAt(0).toUpperCase()
+                                            )}
+                                        </div>
+                                        <div style={{ flex: '1 1 260px', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                                            <input
+                                                ref={avatarInputRef}
+                                                type="file"
+                                                accept="image/jpeg,image/png,image/webp"
+                                                onChange={handleAvatarFileSelected}
+                                                style={{ display: 'none' }}
+                                            />
+                                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.55rem' }}>
+                                                <button
+                                                    type="button"
+                                                    disabled={avatarBusy}
+                                                    onClick={() => avatarInputRef.current?.click()}
+                                                    style={btn('var(--accent-color)')}
+                                                >
+                                                    <Camera size={15} /> {avatarUrl ? 'Change Photo' : 'Upload Photo'}
+                                                </button>
+                                                {pendingAvatarBase64 && (
+                                                    <>
+                                                        <button
+                                                            type="button"
+                                                            disabled={avatarBusy}
+                                                            onClick={handleAvatarUpload}
+                                                            style={btn('#10b981')}
+                                                        >
+                                                            <Save size={15} /> {avatarBusy ? 'Uploading…' : 'Save Photo'}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            disabled={avatarBusy}
+                                                            onClick={() => {
+                                                                setPendingAvatarPreview('');
+                                                                setPendingAvatarBase64('');
+                                                                setPendingAvatarFilename('');
+                                                                if (avatarInputRef.current) avatarInputRef.current.value = '';
+                                                            }}
+                                                            style={btn('var(--text-secondary)')}
+                                                        >
+                                                            Cancel
+                                                        </button>
+                                                    </>
+                                                )}
+                                                {avatarUrl && !pendingAvatarBase64 && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={avatarBusy}
+                                                        onClick={handleAvatarRemove}
+                                                        style={{ ...btn('#ef4444'), background: 'rgba(239,68,68,0.12)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.3)' }}
+                                                    >
+                                                        <Trash2 size={15} /> Remove Photo
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                                                {pendingAvatarFilename
+                                                    ? `Previewing "${pendingAvatarFilename}". Click Save Photo to apply.`
+                                                    : 'Select a photo to preview before saving.'}
+                                            </span>
+                                        </div>
+                                    </div>
+                                </div>
+
                                 <div style={card}>
                                     <div style={cardHeader}>
                                         <div style={iconBox('#f97316', 'rgba(249,115,22,0.12)')}><User size={20} /></div>
@@ -695,8 +921,16 @@ const Settings: React.FC = () => {
                                     </div>
                                     <div style={{ marginTop: '1rem' }}>
                                         <span style={label}>Confirm New Password</span>
-                                        <input style={{ ...input, borderColor: confirmPassword && confirmPassword !== newPassword ? '#ef4444' : undefined }} type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} placeholder="Confirm new password" />
+                                        <div style={{ position: 'relative' }}>
+                                            <input style={{ ...input, borderColor: confirmPassword && confirmPassword !== newPassword ? '#ef4444' : undefined }} type={showConfirmPw ? 'text' : 'password'} value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} placeholder="Confirm new password" />
+                                            <span onClick={() => setShowConfirmPw(!showConfirmPw)} style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', cursor: 'pointer', color: 'var(--text-secondary)' }}>
+                                                {showConfirmPw ? <EyeOff size={16} /> : <Eye size={16} />}
+                                            </span>
+                                        </div>
                                         {confirmPassword && confirmPassword !== newPassword && <p style={{ color: '#ef4444', fontSize: '0.82rem', margin: '4px 0 0' }}>Passwords don't match</p>}
+                                        <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '6px 0 0' }}>
+                                            Policy: 8–128 characters, different from current password. Changing your password updates both Desktop and Staff Portal and signs out other sessions.
+                                        </p>
                                     </div>
                                     <button onClick={handlePasswordChange} style={{ ...btn('var(--accent-color)'), marginTop: '1.25rem' }}>
                                         <Lock size={15} /> Change Password
@@ -1361,7 +1595,7 @@ const Settings: React.FC = () => {
                                         {updateStatus === 'idle' && 'Click to check for updates'}
                                         {updateStatus === 'checking' && 'Checking for updates…'}
                                         {updateStatus === 'up-to-date' && '✓ You are on the latest version'}
-                                        {updateStatus === 'available' && `Update available: v${updateInfo?.version || 'new'}`}
+                                        {updateStatus === 'available' && `Update available: v${String(updateInfo?.version || 'new').replace(/^v/i, '')}`}
                                         {updateStatus === 'downloading' && `Downloading… ${Math.round(downloadProgress)}%`}
                                         {updateStatus === 'ready' && 'Update downloaded — ready to install!'}
                                         {updateStatus === 'error' && 'Update check failed. Try again later.'}
@@ -1384,10 +1618,14 @@ const Settings: React.FC = () => {
                                             </button>
                                         )}
                                         {updateStatus === 'available' && updateInfo?.isManual && (
-                                            <a href="https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/latest" target="_blank" rel="noreferrer"
-                                                style={{ padding: '0.6rem 1.2rem', borderRadius: '8px', border: 'none', background: 'var(--accent-color)', color: 'white', cursor: 'pointer', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '0.4rem', textDecoration: 'none' }}>
-                                                <Download size={15} /> Download From Website
-                                            </a>
+                                            <button
+                                                type="button"
+                                                onClick={async () => {
+                                                    await window.electron?.openUpdateReleasePage?.(updateInfo?.releaseUrl);
+                                                }}
+                                                style={{ padding: '0.6rem 1.2rem', borderRadius: '8px', border: 'none', background: 'var(--accent-color)', color: 'white', cursor: 'pointer', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                                                <Download size={15} /> Open Release Page
+                                            </button>
                                         )}
                                         {updateStatus === 'available' && !updateInfo?.isManual && (
                                             <button onClick={async () => { setUpdateStatus('downloading'); const r = await window.electron.downloadUpdate?.(); if (r?.status === 'error') setUpdateStatus('error'); }} style={{ padding: '0.6rem 1.2rem', borderRadius: '8px', border: 'none', background: 'var(--accent-color)', color: 'white', cursor: 'pointer', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>

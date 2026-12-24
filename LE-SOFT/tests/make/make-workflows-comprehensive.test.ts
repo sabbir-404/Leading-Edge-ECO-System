@@ -5,6 +5,7 @@ import { MakePricingService } from '../../electron/services/make/MakePricingServ
 import { MakeProductionService } from '../../electron/services/make/MakeProductionService';
 import { MakeSearchService } from '../../electron/services/make/MakeSearchService';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
+import { supabase } from '../../electron/supabase';
 
 const ipcHandlers = new Map<string, Function>();
 const fromMock = vi.fn();
@@ -80,6 +81,8 @@ describe('MAKE 16-Workflow Security, Integrity & Edge-Case Verification', () => 
     beforeEach(() => {
         SessionManager.clearSession();
         vi.clearAllMocks();
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, financially_protected: true, cancelled: true }, error: null } as any);
     });
 
     it('escapes PostgREST .or filter injection characters in MakeSearchService queries', () => {
@@ -88,35 +91,7 @@ describe('MAKE 16-Workflow Security, Integrity & Edge-Case Verification', () => 
     });
 
     it('protects orders with money_received > 0 or bill_id from destructive delete (soft-cancels cleanly)', async () => {
-        const orderUpdateSpy = vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) });
-        const updateInsertSpy = vi.fn().mockResolvedValue({ error: null });
-
-        fromMock.mockImplementation((table: string) => {
-            if (table === 'make_orders') {
-                return {
-                    select: vi.fn().mockReturnThis(),
-                    eq: vi.fn().mockReturnValue({
-                        maybeSingle: vi.fn().mockResolvedValue({
-                            data: {
-                                id: 77,
-                                order_number: 'MAKE-2026-0077',
-                                status: 'Placed',
-                                reference_bill_no: null,
-                                bill_id: null,
-                                money_received: 5000,
-                            },
-                            error: null,
-                        }),
-                    }),
-                    update: orderUpdateSpy,
-                };
-            }
-            if (table === 'make_order_updates') {
-                return { insert: updateInsertSpy };
-            }
-            return { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis() };
-        });
-
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, financially_protected: true, cancelled: true }, error: null } as any);
         const res = await MakeOrderService.deleteOrder(77, {
             userId: 9,
             username: 'sabbirsuperadmin',
@@ -126,8 +101,8 @@ describe('MAKE 16-Workflow Security, Integrity & Edge-Case Verification', () => 
 
         expect(res.success).toBe(true);
         expect(res.financiallyProtected).toBe(true);
-        expect(res.error).toContain('recorded payment');
-        expect(orderUpdateSpy).toHaveBeenCalledWith(expect.objectContaining({ status: 'Cancelled' }));
+        expect(res.cancelled).toBe(true);
+        expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_delete_order', expect.objectContaining({ p_order_id: 77 }));
     });
 
     it('enforces order ownership on make-upsert-part and make-delete-part and denies read-only auditors', async () => {

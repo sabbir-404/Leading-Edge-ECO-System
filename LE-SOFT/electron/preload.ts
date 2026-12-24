@@ -202,6 +202,12 @@ contextBridge.exposeInMainWorld('electron', {
     updateBill: (bill: any) => ipcRenderer.invoke('update-bill', bill),
     getBillAudit: (billId: number) => ipcRenderer.invoke('get-bill-audit', billId),
     changePassword: (data: any) => ipcRenderer.invoke('change-password', data),
+    getMyProfile: () => ipcRenderer.invoke('get-my-profile'),
+    uploadMyAvatar: (payload: { base64: string; filename?: string }) => ipcRenderer.invoke('upload-my-avatar', payload),
+    removeMyAvatar: () => ipcRenderer.invoke('remove-my-avatar'),
+    recordUserActivity: (payload: any) => ipcRenderer.invoke('record-user-activity', payload),
+    getMyActivityLogs: (filters?: any) => ipcRenderer.invoke('get-my-activity-logs', filters),
+    getAdminActivityLogs: (filters?: any) => ipcRenderer.invoke('get-admin-activity-logs', filters),
 
     // --- PHASE 2: Website Expansion ---
 
@@ -278,6 +284,7 @@ contextBridge.exposeInMainWorld('electron', {
     // Auto-Update
     checkForUpdate: () => ipcRenderer.invoke('check-for-update'),
     downloadUpdate: () => ipcRenderer.invoke('download-update'),
+    openUpdateReleasePage: (url?: string) => ipcRenderer.invoke('open-update-release-page', url),
     installUpdate: () => ipcRenderer.invoke('install-update'),
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
     getRuntimeEnvironment: () => ipcRenderer.invoke('get-runtime-environment'),
@@ -316,7 +323,7 @@ contextBridge.exposeInMainWorld('electron', {
     getMakeOrderUpdates: (orderId: number) => ipcRenderer.invoke('get-make-order-updates', orderId),
     deleteMakeOrder: (id: number | string) => ipcRenderer.invoke('delete-make-order', id),
     makeDeleteOrder: (orderId: number | string) => ipcRenderer.invoke('make-delete-order', orderId),
-    makeCancelOrder: (data: { orderId: number | string; reason: string; expectedUpdatedAt?: string | null; expectedVersion?: number | null }) => ipcRenderer.invoke('make-cancel-order', data),
+    makeCancelOrder: (data: { orderId: number | string; reason: string; idempotencyKey?: string; expectedUpdatedAt?: string | null; expectedVersion?: number | null }) => ipcRenderer.invoke('make-cancel-order', data),
     getMakeFurnitureNames: () => ipcRenderer.invoke('get-make-furniture-names'),
     // Make — PDF Attachments & Invoice Attachments
     makeUploadPdf: (data: any) => ipcRenderer.invoke('make-upload-pdf', data),
@@ -379,11 +386,18 @@ contextBridge.exposeInMainWorld('electron', {
         return ipcRenderer.invoke('make-get-version-diff', payload);
     },
     makeUpdateProductionStage: (data: any) => ipcRenderer.invoke('make-update-production-stage', data),
+    makeGetProductParts: (productId: number) => ipcRenderer.invoke('make-get-product-parts', productId),
+    makeSaveProductParts: (data: any) => ipcRenderer.invoke('make-save-product-parts', data),
+    makeDecideProductPartCost: (data: { productId: number; department: string; decision: 'approve' | 'reject'; notes?: string }) => ipcRenderer.invoke('make-decide-product-part-cost', data),
+    makeGetOrderedProductParts: (filters?: any) => ipcRenderer.invoke('make-get-ordered-product-parts', filters || {}),
+    makeUpdateOrderedPartStatus: (data: { id: number; production_status: string }) => ipcRenderer.invoke('make-update-ordered-part-status', data),
+    makeExportPartsWorksheet: (data: { mode: 'metal' | 'wooden' | 'fabric' | 'consolidated'; action: 'pdf' | 'print'; partIds?: number[]; filters?: any }) => ipcRenderer.invoke('make-export-parts-worksheet', data),
+    makeUploadPartDrawing: (data: { productId: number; department: 'metal' | 'wooden' | 'fabric' }) => ipcRenderer.invoke('make-upload-part-drawing', data),
     makeSearchCustomers: (query: string) => ipcRenderer.invoke('make-search-customers', query),
     makeGetCustomerDetails: (customerId: number | string) => ipcRenderer.invoke('make-get-customer-details', customerId),
     makeRequestProductionApproval: (data: { orderId: number | string; notes?: string }) => ipcRenderer.invoke('make-request-production-approval', data),
     makeDecideProductionApproval: (data: { orderId: number | string; decision: 'approved' | 'rejected'; notes?: string }) => ipcRenderer.invoke('make-decide-production-approval', data),
-    makeRecordOrderPayment: (data: { orderId: number | string; amount: number; paymentMethod?: string; reference?: string; notes?: string }) => ipcRenderer.invoke('make-record-order-payment', data),
+    makeRecordOrderPayment: (data: { orderId: number | string; amount: number; paymentMethod?: string; reference?: string; notes?: string; idempotency_key: string }) => ipcRenderer.invoke('make-record-order-payment', data),
     makeGetOrderPayments: (orderId: number | string) => ipcRenderer.invoke('make-get-order-payments', orderId),
     makeCreateCostingRequest: (data: any) => ipcRenderer.invoke('make-create-costing-request', data),
     onMakeUploadProgress: (callback: (progress: { operationId: string; fileName?: string; phase: string; uploadedBytes: number; totalBytes: number; percent: number }) => void) => {

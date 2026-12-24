@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
+import { SessionManager } from '../../electron/session-manager';
 import { supabase } from '../../electron/supabase';
 
 vi.mock('../../electron/supabase', () => ({
-    supabase: { from: vi.fn() }
+    supabase: { from: vi.fn(), rpc: vi.fn() }
 }));
 
 describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
@@ -88,7 +89,9 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
 
     beforeEach(() => {
         vi.clearAllMocks();
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
         vi.mocked(supabase.from).mockImplementation(() => createMockQuery());
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, id: 501, order_number: 'MK-2026-0501' }, error: null } as any);
     });
 
     it('asserts actual persisted database state has cost_price=null and sale_price=14,670', () => {
@@ -100,24 +103,16 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
 
     it('order creation flags Product 2331 into pending_pricing_review and places production_hold', async () => {
         let insertedOrderPayload: any = null;
-        vi.mocked(supabase.from).mockImplementation((table: string) => {
-            const query = createMockQuery();
-            if (table === 'make_orders') {
-                query.insert = vi.fn().mockImplementation((payload: any) => {
-                    insertedOrderPayload = payload;
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        single: vi.fn().mockResolvedValue({ data: { id: 501, order_number: 'MK-2026-0501' }, error: null })
-                    };
-                });
-            }
-            return query;
+        vi.mocked(supabase.rpc).mockImplementation(async (_name: string, args: any) => {
+            insertedOrderPayload = args.p_order;
+            return { data: { success: true, id: 501, order_number: 'MK-2026-0501' }, error: null } as any;
         });
 
         const result = await MakeOrderService.createOrder({
             furniture_name: 'Workstation Table Frame 50-4773',
             customer_name: 'Leading Edge Test Client',
             customer_phone: '01711223344',
+            idempotency_key: '8b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2240',
             items: [
                 {
                     product_id: 122,
@@ -140,28 +135,21 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(insertedOrderPayload.production_hold).toBe(true);
         expect(insertedOrderPayload.hold_reason).toContain('Product 2331 unverified source cost anomaly quarantined');
         expect(insertedOrderPayload.custom_details.pricing_review_required).toBe(true);
+        expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_create_order', expect.objectContaining({ p_session_token: 'synthetic-test-operator-session' }));
     });
 
     it('order creation flags Product 2331 even when product ID is completely different (ID 999 in production)', async () => {
         let insertedOrderPayload: any = null;
-        vi.mocked(supabase.from).mockImplementation((table: string) => {
-            const query = createMockQuery();
-            if (table === 'make_orders') {
-                query.insert = vi.fn().mockImplementation((payload: any) => {
-                    insertedOrderPayload = payload;
-                    return {
-                        select: vi.fn().mockReturnThis(),
-                        single: vi.fn().mockResolvedValue({ data: { id: 701, order_number: 'MK-2026-0701' }, error: null })
-                    };
-                });
-            }
-            return query;
+        vi.mocked(supabase.rpc).mockImplementation(async (_name: string, args: any) => {
+            insertedOrderPayload = args.p_order;
+            return { data: { success: true, id: 701, order_number: 'MK-2026-0701' }, error: null } as any;
         });
 
         const result = await MakeOrderService.createOrder({
             furniture_name: 'Workstation Table Frame 50-4773',
             customer_name: 'Production Environment Client',
             customer_phone: '01711999888',
+            idempotency_key: '9b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2241',
             items: [
                 {
                     product_id: 999, // Non-122 ID
@@ -196,6 +184,14 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
     });
 
     it('strictly blocks forged caller supplying authorizedBy="Managing Director" when session is salesperson', async () => {
+        vi.mocked(supabase.rpc).mockResolvedValueOnce({
+            data: null,
+            error: {
+                code: '42501',
+                message: 'Cannot approve order containing Product 2331 while its pricing review remains unresolved. Administrative pricing approval is required.'
+            }
+        } as any);
+
         const result = await MakeOrderService.approveOrder({
             orderId: 501,
             actorSession: {
@@ -206,16 +202,27 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
                 permissions: {}
             },
             override: {
-                authorizedBy: 'Managing Director', // FORGED: caller tries to claim manager authority
+                authorizedBy: 'Managing Director', // FORGED: overwritten from session before RPC
                 overrideReason: 'Attempting to bypass pricing review'
             }
         });
 
         expect(result.success).toBe(false);
         expect(result.error).toMatch(/Cannot approve order containing Product 2331 while its pricing review remains unresolved/i);
+        expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_approve_order', expect.objectContaining({
+            p_override: expect.objectContaining({ authorizedBy: 'Standard Salesperson' })
+        }));
     });
 
     it('strictly forbids factory manager from approving order with unresolved 2331 review', async () => {
+        vi.mocked(supabase.rpc).mockResolvedValueOnce({
+            data: null,
+            error: {
+                code: '42501',
+                message: 'Cannot approve order containing Product 2331 while its pricing review remains unresolved. Administrative pricing approval is required.'
+            }
+        } as any);
+
         const result = await MakeOrderService.approveOrder({
             orderId: 501,
             actorSession: {
@@ -233,6 +240,13 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
     });
 
     it('rejects admin approval if override reason is omitted or empty/whitespace only', async () => {
+        vi.mocked(supabase.rpc).mockResolvedValueOnce({
+            data: null,
+            error: {
+                code: '22023',
+                message: 'Product 2331 requires an authorized administrative override with an explicit reason to resolve its pricing review before approval.'
+            }
+        } as any);
         const result1 = await MakeOrderService.approveOrder({
             orderId: 501,
             actorSession: {
@@ -247,6 +261,13 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(result1.success).toBe(false);
         expect(result1.error).toMatch(/requires an authorized administrative override with an explicit reason/i);
 
+        vi.mocked(supabase.rpc).mockResolvedValueOnce({
+            data: null,
+            error: {
+                code: '22023',
+                message: 'Product 2331 requires an authorized administrative override with an explicit reason to resolve its pricing review before approval.'
+            }
+        } as any);
         const result2 = await MakeOrderService.approveOrder({
             orderId: 501,
             actorSession: {
@@ -266,6 +287,13 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
     });
 
     it('strictly rejects administrative approval when reason alone is provided without a verified manufacturing cost snapshot', async () => {
+        vi.mocked(supabase.rpc).mockResolvedValueOnce({
+            data: null,
+            error: {
+                code: '22023',
+                message: 'A reason alone cannot authorize production for Product 2331 while manufacturing cost is unknown. A verified cost or authorized per-order cost snapshot (> 0) is required.'
+            }
+        } as any);
         const result = await MakeOrderService.approveOrder({
             orderId: 501,
             actorSession: {
@@ -278,7 +306,6 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
             override: {
                 authorizedBy: 'Admin',
                 overrideReason: 'Customer requested fast-track production without waiting for BOM costing'
-                // No verifiedCost or authorizedCostSnapshot provided!
             }
         });
 
@@ -286,45 +313,17 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         expect(result.error).toMatch(/A reason alone cannot authorize production for Product 2331 while manufacturing cost is unknown/i);
     });
 
-    it('allows approval ONLY when authorized administrator provides explicit reason AND verified cost snapshot, recording full audit trail', async () => {
-        let updatedPayload: any = null;
-        let auditPayload: any = null;
-        let timelinePayload: any = null;
-
-        vi.mocked(supabase.from).mockImplementation((table: string) => {
-            const mockQuery = createMockQuery();
-            if (table === 'make_orders') {
-                mockQuery.update = vi.fn().mockImplementation((payload) => {
-                    updatedPayload = payload;
-                    return {
-                        eq: vi.fn().mockResolvedValue({ error: null })
-                    };
-                });
-            } else if (table === 'make_order_approvals') {
-                mockQuery.insert = vi.fn().mockImplementation((payload) => {
-                    auditPayload = payload;
-                    return Promise.resolve({ error: null });
-                });
-            } else if (table === 'make_order_updates') {
-                mockQuery.insert = vi.fn().mockImplementation((payload) => {
-                    timelinePayload = payload;
-                    return Promise.resolve({ error: null });
-                });
-            } else if (table === 'make_order_items') {
-                mockQuery.update = vi.fn().mockImplementation(() => {
-                    return {
-                        eq: vi.fn().mockResolvedValue({ error: null })
-                    };
-                });
-            }
-            return mockQuery;
-        });
-
+    it('allows approval ONLY when authorized administrator provides explicit reason AND verified cost snapshot via atomic RPC', async () => {
         const validOverride = {
             authorizedBy: 'Managing Director',
             overrideReason: 'Cost anomaly investigated: pricing verified against production BOM at BDT 9,800. Approved for release.',
             verifiedCost: 9800
         };
+
+        vi.mocked(supabase.rpc).mockResolvedValueOnce({
+            data: { success: true, order_id: 501, order_number: 'MK-2026-0501', version: 1 },
+            error: null
+        } as any);
 
         const result = await MakeOrderService.approveOrder({
             orderId: 501,
@@ -339,39 +338,15 @@ describe('Product 2331 Pricing Anomaly Backend Protection Suite', () => {
         });
 
         expect(result.success).toBe(true);
-        expect(updatedPayload).not.toBeNull();
-        expect(updatedPayload.approval_status).toBe('sales_approved');
-        expect(updatedPayload.admin_approval_status).toBe('approved');
-        expect(updatedPayload.production_hold).toBe(false);
-        expect(updatedPayload.is_approved).toBe(true);
-        expect(updatedPayload.cost_price).toBe(9800);
-
-        // Verify that decision authority is derived from session, NOT forged text
-        expect(updatedPayload.admin_approval_decision_by).toBe('Dr. Kabir Ahmed (superadmin)');
-        expect(updatedPayload.admin_approval_notes).toBe(validOverride.overrideReason);
-        expect(updatedPayload.admin_approval_decision_at).toBeDefined();
-
-        // Verify custom_details pricing_review_override structure
-        const overrideAudit = updatedPayload.custom_details.pricing_review_override;
-        expect(overrideAudit).toBeDefined();
-        expect(overrideAudit.actor_id).toBe(42);
-        expect(overrideAudit.actor_name).toBe('Dr. Kabir Ahmed');
-        expect(overrideAudit.actor_role).toBe('superadmin');
-        expect(overrideAudit.reason).toBe(validOverride.overrideReason);
-        expect(overrideAudit.decision).toBe('override_approved');
-        expect(overrideAudit.product_code).toBe('2331');
-        expect(overrideAudit.verified_cost).toBe(9800);
-        expect(overrideAudit.cost_snapshot).toBe(9800);
-        expect(overrideAudit.timestamp).toBeDefined();
-
-        // Verify make_order_approvals audit record captures verified cost
-        expect(auditPayload).not.toBeNull();
-        expect(auditPayload.notes_or_reason).toMatch(/verified cost ৳9,800/i);
-        expect(auditPayload.acted_by).toBe('Dr. Kabir Ahmed');
-
-        // Verify make_order_updates timeline note captures verified cost
-        expect(timelinePayload).not.toBeNull();
-        expect(timelinePayload.note).toMatch(/verified cost ৳9,800/i);
+        expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_approve_order', expect.objectContaining({
+            p_session_token: 'synthetic-test-operator-session',
+            p_order_id: 501,
+            p_override: expect.objectContaining({
+                authorizedBy: 'Dr. Kabir Ahmed',
+                overrideReason: validOverride.overrideReason,
+                verifiedCost: 9800
+            })
+        }));
     });
 
     it('guarantees that unverified original raw source cost (104,850) is quarantined and order cost_price remains NULL', async () => {

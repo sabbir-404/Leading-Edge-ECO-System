@@ -123,7 +123,11 @@ describe('MAKE cloud gateway client', () => {
         };
         expect(authorizeGatewayOperation(admin, 'make_orders', 'insert', { customer_name: 'Test' }).allowed).toBe(true);
         expect(authorizeGatewayOperation(salesman, 'make_orders', 'insert', { customer_name: 'Test' }).allowed).toBe(true);
-        expect(authorizeGatewayOperation(salesman, 'make_order_payments', 'insert', { order_id: 1, amount: 100 }).allowed).toBe(true);
+        // Direct payment ledger writes, financial summary mutations, and cancellations fail closed on cloud gateway
+        expect(authorizeGatewayOperation(salesman, 'make_order_payments', 'insert', { order_id: 1, amount: 100 }).allowed).toBe(false);
+        expect(authorizeGatewayOperation(admin, 'make_order_payments', 'insert', { order_id: 1, amount: 100 }).allowed).toBe(false);
+        expect(authorizeGatewayOperation(admin, 'make_orders', 'update', { money_received: 500, amount_due: 0 }).allowed).toBe(false);
+        expect(authorizeGatewayOperation(admin, 'make_orders', 'update', { status: 'Cancelled', approval_status: 'cancelled' }).allowed).toBe(false);
         expect(authorizeGatewayOperation(factory, 'make_order_updates', 'insert', { order_id: 1, stage: 'Work in process' }).allowed).toBe(true);
         expect(authorizeGatewayOperation(factory, 'make_order_payments', 'insert', { order_id: 1, amount: 100 }).allowed).toBe(false);
         expect(authorizeGatewayOperation(salesman, 'make_products', 'update', { product_name: 'forged' }).allowed).toBe(false);

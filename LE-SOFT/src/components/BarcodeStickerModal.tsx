@@ -51,13 +51,20 @@ const BarcodeStickerModal: React.FC<Props> = ({ product, config, onClose }) => {
 
   useEffect(() => { generateBarcode(); }, [generateBarcode]);
 
+  const escapeHtml = (val: unknown): string => String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+
   const handlePrint = () => {
     const printWindow = window.open('', '_blank', 'width=600,height=400');
     if (!printWindow) return;
 
     const svg = svgRef.current?.outerHTML || '';
-    const mmW = config.width.split('x')[0];
-    const mmH = config.width.split('x')[1];
+    const mmW = Number(config.width.split('x')[0]) || 50;
+    const mmH = Number(config.width.split('x')[1]) || 30;
 
     printWindow.document.write(`
       <!DOCTYPE html>
@@ -82,7 +89,7 @@ const BarcodeStickerModal: React.FC<Props> = ({ product, config, onClose }) => {
             background: white;
           }
           .product-name {
-            font-size: ${Number(mmW) < 50 ? '6pt' : '8pt'};
+            font-size: ${mmW < 50 ? '6pt' : '8pt'};
             font-weight: 700;
             text-align: center;
             white-space: nowrap;
@@ -102,7 +109,7 @@ const BarcodeStickerModal: React.FC<Props> = ({ product, config, onClose }) => {
             height: auto;
           }
           .barcode-text {
-            font-size: ${Number(mmW) < 50 ? '5pt' : '6pt'};
+            font-size: ${mmW < 50 ? '5pt' : '6pt'};
             letter-spacing: 1px;
             text-align: center;
             margin-top: 0.5mm;
@@ -115,23 +122,23 @@ const BarcodeStickerModal: React.FC<Props> = ({ product, config, onClose }) => {
             margin-top: 1mm;
           }
           .sku {
-            font-size: ${Number(mmW) < 50 ? '5pt' : '6pt'};
+            font-size: ${mmW < 50 ? '5pt' : '6pt'};
             color: #555;
           }
           .price {
-            font-size: ${Number(mmW) < 50 ? '7pt' : '9pt'};
+            font-size: ${mmW < 50 ? '7pt' : '9pt'};
             font-weight: 800;
             color: #000;
           }
         </style>
       </head>
       <body>
-        <div class="product-name">${product.name}</div>
+        <div class="product-name">${escapeHtml(product.name)}</div>
         <div class="barcode-wrap">${svg}</div>
-        <div class="barcode-text">${barcodeValue}</div>
+        <div class="barcode-text">${escapeHtml(barcodeValue)}</div>
         <div class="row">
-          <span class="sku">SKU: ${product.sku || '—'}</span>
-          <span class="price">৳ ${product.selling_price?.toLocaleString() || '0'}</span>
+          <span class="sku">SKU: ${escapeHtml(product.sku || '—')}</span>
+          <span class="price">৳ ${escapeHtml(product.selling_price?.toLocaleString() || '0')}</span>
         </div>
       </body>
       </html>

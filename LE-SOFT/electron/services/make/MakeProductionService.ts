@@ -21,6 +21,7 @@
 
 import { supabase } from '../../supabase';
 import { DurableOutboxService } from '../outbox/DurableOutboxService';
+import { SessionManager } from '../../session-manager';
 
 export const CANONICAL_PRODUCTION_STAGES = [
     'Work in process',
@@ -220,309 +221,180 @@ export class MakeProductionService {
         targetStage: string;
         note?: string;
         photoUrl?: string | null;
+        photoUrls?: string[];
         actorName: string;
         actorRole: string;
         actorUserId?: number | null;
         expectedUpdatedAt?: string | null;
         expectedVersion?: number | null;
-    }): Promise<{ success: boolean; stage: string; photo_url: string | null; conflict?: boolean; current_updated_at?: string | null; current_version?: number | null; error?: string }> {
-        const { orderId, targetStage, note, photoUrl, actorName, actorRole, actorUserId, expectedUpdatedAt, expectedVersion } = params;
+    }): Promise<{ success: boolean; stage: string; photo_url: string | null; photo_urls?: string[]; conflict?: boolean; current_updated_at?: string | null; current_version?: number | null; error?: string }> {
+        const { orderId, targetStage, note, photoUrl, photoUrls, actorName, actorRole, actorUserId, expectedUpdatedAt, expectedVersion } = params;
+        const normalizedPhotoUrls = Array.from(new Set(
+            [photoUrl, ...(Array.isArray(photoUrls) ? photoUrls : [])]
+                .map((u) => (typeof u === 'string' ? u.trim() : ''))
+                .filter(Boolean)
+        ));
+        const primaryPhotoUrl = normalizedPhotoUrls[0] || null;
 
-        // 1. Fetch current order from primary Supabase source of truth
-        let order: any = null;
-        const { data: remoteOrder, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('*')
-            .eq('id', orderId)
-            .maybeSingle();
+        // 1. If the parent order is still pending remote commitment in the Durable Outbox,
+        // defer the stage update with strict dependency ordering instead of failing FK checks.
+        const outbox = DurableOutboxService.getInstance();
+        const pendingParent = outbox.findPendingOrderOperation(orderId);
+        if (pendingParent) {
+            const roleLabel = actorRole || 'Factory Manager';
+            const formattedActor = `${actorName} (${roleLabel})`;
+            const finalPhotoUrl = primaryPhotoUrl || (pendingParent.payload as any)?.current_stage_photo || null;
+            const finalPhotoUrls = normalizedPhotoUrls.length > 0 ? normalizedPhotoUrls : (finalPhotoUrl ? [finalPhotoUrl] : []);
 
-        if (remoteOrder) {
-            order = remoteOrder;
-        } else {
-            // Parent order not found in Supabase database.
-            // Check if parent order is currently staged/pending in the Durable Outbox!
-            const outbox = DurableOutboxService.getInstance();
-            const pendingParent = outbox.findPendingOrderOperation(orderId);
+            const deferredUpdateRow = {
+                order_id: orderId,
+                status: targetStage,
+                stage: targetStage,
+                note: note || '',
+                photo_url: finalPhotoUrl,
+                photo_urls: finalPhotoUrls,
+                updated_by: formattedActor
+            };
 
-            if (pendingParent) {
-                // Parent order is pending remote commitment in Supabase.
-                // Do NOT issue a direct insert to Supabase, which would violate foreign-key constraint 23503!
-                // Instead, defer this stage update in the Durable Outbox with strict dependency ordering.
-                const roleLabel = actorRole || 'Factory Manager';
-                const formattedActor = `${actorName} (${roleLabel})`;
-                const finalPhotoUrl = photoUrl || (pendingParent.payload as any)?.current_stage_photo || null;
-
-                const deferredUpdateRow = {
-                    order_id: orderId,
-                    status: targetStage,
-                    stage: targetStage,
-                    note: note || '',
-                    photo_url: finalPhotoUrl,
-                    photo_urls: finalPhotoUrl ? [finalPhotoUrl] : [],
-                    updated_by: formattedActor
-                };
-
-                const deferredOrderUpdates: any = {
-                    status: targetStage,
-                    current_stage: targetStage,
-                    updated_at: new Date().toISOString(),
-                    factory_manager_name: actorName,
-                    factory_manager_id: actorUserId || null
-                };
-                if (finalPhotoUrl && MakeProductionService.supportsCurrentStagePhoto !== false) {
-                    deferredOrderUpdates.current_stage_photo = finalPhotoUrl;
-                }
-
-                const childUpdateOpId = outbox.enqueueSingle({
-                    entityType: 'make_order_updates',
-                    operation: 'insert',
-                    payload: deferredUpdateRow,
-                    dependencyOpId: pendingParent.id,
-                    target: 'both'
-                });
-
-                outbox.enqueueSingle({
-                    entityType: 'make_orders',
-                    operation: 'update',
-                    payload: deferredOrderUpdates,
-                    filter: [{ column: 'id', value: orderId }],
-                    dependencyOpId: childUpdateOpId,
-                    target: 'both'
-                });
-
-                console.warn(`[MakeProductionService] Parent order ${orderId} is pending in durable outbox. Deferred stage update "${targetStage}" with dependency op ${pendingParent.id}.`);
-                return {
-                    success: true,
-                    stage: targetStage,
-                    photo_url: finalPhotoUrl,
-                    error: undefined
-                };
+            const deferredOrderUpdates: any = {
+                status: targetStage,
+                current_stage: targetStage,
+                updated_at: new Date().toISOString(),
+                factory_manager_name: actorName,
+                factory_manager_id: actorUserId || null
+            };
+            if (finalPhotoUrl && MakeProductionService.supportsCurrentStagePhoto !== false) {
+                deferredOrderUpdates.current_stage_photo = finalPhotoUrl;
             }
 
+            const childUpdateOpId = outbox.enqueueSingle({
+                entityType: 'make_order_updates',
+                operation: 'insert',
+                payload: deferredUpdateRow,
+                dependencyOpId: pendingParent.id,
+                target: 'both'
+            });
+
+            outbox.enqueueSingle({
+                entityType: 'make_orders',
+                operation: 'update',
+                payload: deferredOrderUpdates,
+                filter: [{ column: 'id', value: orderId }],
+                dependencyOpId: childUpdateOpId,
+                target: 'both'
+            });
+
+            console.warn(`[MakeProductionService] Parent order ${orderId} is pending in durable outbox. Deferred stage update "${targetStage}" with dependency op ${pendingParent.id}.`);
             return {
-                success: false,
+                success: true,
                 stage: targetStage,
-                photo_url: null,
-                error: `Parent order "${orderId}" does not exist in database or pending outbox.`
+                photo_url: finalPhotoUrl,
+                error: undefined
             };
         }
 
-        // 1.5 Terminal state & optimistic concurrency checks
-        const orderStatusNorm = String(order.status || '').trim().toLowerCase();
-        const orderApprovalNorm = String(order.approval_status || '').trim().toLowerCase();
-        if (orderStatusNorm === 'cancelled' || orderStatusNorm === 'canceled' || orderApprovalNorm === 'cancelled') {
+        // 2. Require a verified TrueNAS operator session and execute atomically in PostgreSQL
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) {
             return {
                 success: false,
                 stage: targetStage,
                 photo_url: null,
-                error: 'Cannot advance production stage: Order has been cancelled.'
-            };
-        }
-        if (expectedVersion !== undefined && expectedVersion !== null && Number(order.current_version || 1) !== Number(expectedVersion)) {
-            return {
-                success: false,
-                stage: targetStage,
-                photo_url: null,
-                conflict: true,
-                current_updated_at: order.updated_at || null,
-                current_version: Number(order.current_version || 1),
-                error: `Conflict: Order is now at version v${order.current_version || 1} (expected v${expectedVersion}). Refresh and retry.`
-            };
-        }
-        if (expectedUpdatedAt && order.updated_at && String(order.updated_at) !== String(expectedUpdatedAt)) {
-            return {
-                success: false,
-                stage: targetStage,
-                photo_url: null,
-                conflict: true,
-                current_updated_at: order.updated_at,
-                current_version: Number(order.current_version || 1),
-                error: 'Conflict: Order was modified by another user. Refresh and retry.'
+                error: 'A verified staff session is required to advance production stages.'
             };
         }
 
-        // 2. Enforce Production Hold: If order is on hold and admin has not approved, reject transition
-        if (order.production_hold && order.admin_approval_status !== 'approved') {
-            const dueMsg = order.amount_due ? ` (Outstanding balance: ৳${Number(order.amount_due).toLocaleString()})` : '';
-            return {
-                success: false,
-                stage: targetStage,
-                photo_url: null,
-                error: `Cannot advance production stage: Order is on Production Hold${dueMsg}. Administrator approval is required to proceed.`
-            };
-        }
-
-        const normalizedRole = String(actorRole || '').trim().toLowerCase();
-        const isFactoryActor = ['factory_manager', 'factory manager', 'factory'].includes(normalizedRole);
-        const isStartingProduction = MakeProductionService.getStageIndex(order.status || order.current_stage) < 0 && targetStage === CANONICAL_PRODUCTION_STAGES[0];
-        if (isFactoryActor && isStartingProduction) {
-            if (order.approval_status !== 'sales_approved') {
-                return { success: false, stage: targetStage, photo_url: null, error: 'Salesperson approval is required before the factory can start production.' };
-            }
-            if (Number(order.amount_due || 0) > 0 && order.admin_approval_status !== 'approved') {
-                return { success: false, stage: targetStage, photo_url: null, error: `This order still has a due balance of ৳${Number(order.amount_due).toLocaleString()}. Payment or admin release approval is required before production.` };
-            }
-        }
-
-        // 3. Validate transition
-        const validation = this.validateTransition(order.status, targetStage, {
-            productionHold: order.production_hold,
-            adminApprovalStatus: order.admin_approval_status
+        const { data, error } = await supabase.rpc('le_make_desktop_advance_stage', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_target_stage: targetStage,
+            p_note: note?.trim() || null,
+            p_photo_url: primaryPhotoUrl,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
         });
-        if (!validation.allowed) {
-            return { success: false, stage: targetStage, photo_url: null, error: validation.error };
-        }
 
-        // 3. Photo requirement check for stages 0 through 4 (Stages 1-5 in 1-based indexing)
-        if (validation.targetStageIndex >= 0 && validation.targetStageIndex <= 4) {
-            const hasPhoto = !!photoUrl || !!order.current_stage_photo;
-            // Encourage photo verification
-            if (!hasPhoto && !note) {
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') {
                 return {
                     success: false,
                     stage: targetStage,
                     photo_url: null,
-                    error: `Stage "${targetStage}" requires either a completion photo or explanatory notes.`
+                    conflict: true,
+                    error: msg || 'Conflict: Order was modified concurrently while advancing production stage. Refresh and retry.'
                 };
             }
+            if (code === '42501') {
+                return {
+                    success: false,
+                    stage: targetStage,
+                    photo_url: null,
+                    error: msg || 'Forbidden: your current session cannot advance this production stage.'
+                };
+            }
+            if (code === 'P0002') {
+                return {
+                    success: false,
+                    stage: targetStage,
+                    photo_url: null,
+                    error: `Parent order "${orderId}" does not exist in database or pending outbox.`
+                };
+            }
+            if (code === '22023') {
+                return {
+                    success: false,
+                    stage: targetStage,
+                    photo_url: null,
+                    error: msg || 'Invalid production stage transition.'
+                };
+            }
+            return {
+                success: false,
+                stage: targetStage,
+                photo_url: null,
+                error: msg || 'Failed to advance production stage.'
+            };
         }
 
-        const roleLabel = actorRole || 'Factory Manager';
-        const formattedActor = `${actorName} (${roleLabel})`;
-        let finalPhotoUrl = photoUrl || order.current_stage_photo || null;
-        if (!finalPhotoUrl) {
+        const canonicalStage = String(data.stage || targetStage);
+        const finalPhotoUrl = data.photo_url ? String(data.photo_url) : primaryPhotoUrl;
+        const finalPhotoUrls = normalizedPhotoUrls.length > 0
+            ? normalizedPhotoUrls
+            : (finalPhotoUrl ? [finalPhotoUrl] : []);
+
+        // Persist additional stage photos when multiple images were attached to the stage update.
+        if (finalPhotoUrls.length > 1) {
             try {
-                const { data: latestUpdate } = await supabase
+                const { data: latestUpdates } = await supabase
                     .from('make_order_updates')
-                    .select('photo_url')
-                    .eq('order_id', orderId)
-                    .not('photo_url', 'is', null)
-                    .order('created_at', { ascending: false })
-                    .limit(1)
-                    .maybeSingle();
-                if (latestUpdate?.photo_url) {
-                    finalPhotoUrl = latestUpdate.photo_url;
+                    .select('id, photo_url, photo_urls')
+                    .eq('order_id', Number(orderId))
+                    .eq('status', canonicalStage)
+                    .order('id', { ascending: false })
+                    .limit(1);
+                const latestRow = Array.isArray(latestUpdates) ? latestUpdates[0] : null;
+                if (latestRow?.id) {
+                    await supabase
+                        .from('make_order_updates')
+                        .update({ photo_url: finalPhotoUrls[0], photo_urls: finalPhotoUrls })
+                        .eq('id', latestRow.id);
                 }
-            } catch {
-                // Non-fatal query fallback
+            } catch (multiPhotoErr) {
+                console.warn('[MakeProductionService] Multi-photo update non-fatal error:', multiPhotoErr);
             }
         }
 
-        // 4. Record stage update in make_order_updates
-        const updateTimestamp = new Date().toISOString();
-        const updateRow: any = {
-            order_id: orderId,
-            status: targetStage,
-            stage: targetStage,
-            note: note || '',
-            photo_url: finalPhotoUrl,
-            photo_urls: finalPhotoUrl ? [finalPhotoUrl] : [],
-            updated_by: formattedActor
-        };
-        const { data: insertedUpdate, error: insErr } = await (async () => {
-            const q: any = supabase.from('make_order_updates').insert(updateRow);
-            if (q && typeof q.select === 'function') {
-                const s = q.select('id');
-                if (s && typeof s.maybeSingle === 'function') return await s.maybeSingle();
-                return await s;
-            }
-            return await q;
-        })();
-        if (insErr) {
-            console.error('[MakeProductionService] Failed to insert update:', insErr);
-            // Fail closed: propagate actual persistence failure; DO NOT update order or imply success
-            return {
-                success: false,
-                stage: targetStage,
-                photo_url: finalPhotoUrl,
-                error: `Failed to insert production update: ${insErr.message}`
-            };
-        }
-        const insertedUpdateId = Array.isArray(insertedUpdate) ? insertedUpdate[0]?.id : insertedUpdate?.id;
-
-        // 5. Update make_orders table
-        const baseOrderUpdates: any = {
-            status: targetStage,
-            current_stage: targetStage,
-            updated_at: updateTimestamp
-        };
-        if (actorUserId) {
-            baseOrderUpdates.factory_manager_id = actorUserId;
-        }
-        baseOrderUpdates.factory_manager_name = actorName;
-
-        const orderUpdates = { ...baseOrderUpdates };
-        if (finalPhotoUrl && MakeProductionService.supportsCurrentStagePhoto !== false) {
-            orderUpdates.current_stage_photo = finalPhotoUrl;
-        }
-
-        const executeOrderUpdate = async (payloadToWrite: any) => {
-            let query: any = supabase
-                .from('make_orders')
-                .update(payloadToWrite)
-                .eq('id', orderId);
-            if (expectedUpdatedAt && typeof query.eq === 'function') {
-                query = query.eq('updated_at', expectedUpdatedAt);
-                if (typeof query.select === 'function') {
-                    return await query.select('id');
-                }
-            }
-            return await query;
-        };
-
-        let updateRes: any = await executeOrderUpdate(orderUpdates);
-        let updErr = updateRes?.error;
-
-        // Safe fallback: If make_orders update failed because 'current_stage_photo' column is absent in schema cache
-        if (updErr && orderUpdates.current_stage_photo && MakeProductionService.isMissingColumnError(updErr, 'current_stage_photo')) {
-            console.warn(`[MakeProductionService] 'current_stage_photo' not found on make_orders schema. Retrying update without optional column while preserving photo in make_order_updates.`);
-            MakeProductionService.supportsCurrentStagePhoto = false;
-            delete orderUpdates.current_stage_photo;
-
-            updateRes = await executeOrderUpdate(orderUpdates);
-            updErr = updateRes?.error;
-        } else if (!updErr && orderUpdates.current_stage_photo) {
-            MakeProductionService.supportsCurrentStagePhoto = true;
-        }
-
-        if (!updErr && expectedUpdatedAt && Array.isArray(updateRes?.data) && updateRes.data.length === 0) {
-            if (insertedUpdateId) {
-                try {
-                    await supabase.from('make_order_updates').delete().eq('id', insertedUpdateId);
-                } catch {}
-            }
-            return {
-                success: false,
-                stage: targetStage,
-                photo_url: finalPhotoUrl,
-                conflict: true,
-                error: 'Conflict: Order was modified concurrently while advancing production stage. Refresh and retry.'
-            };
-        }
-
-        if (updErr) {
-            if (insertedUpdateId) {
-                try {
-                    await supabase.from('make_order_updates').delete().eq('id', insertedUpdateId);
-                } catch {}
-            }
-            return {
-                success: false,
-                stage: targetStage,
-                photo_url: finalPhotoUrl,
-                error: `Failed to update order record: ${updErr.message}`
-            };
-        }
-
-        // 6. Send real-time notification to Salesman and Designer
+        // 3. Best-effort post-commit notification to Salesman (never alters order/ledger state)
         try {
-            const furnitureTitle = order.furniture_name || `Order #${orderId}`;
-            const notifTitle = `Stage Update: ${furnitureTitle} → ${targetStage}`;
-            const notifMsg = `${actorName} advanced order #${order.order_number || orderId} to "${targetStage}".${note ? ` Note: ${note}` : ''}`;
+            const furnitureTitle = data.furniture_name || `Order #${orderId}`;
+            const notifTitle = `Stage Update: ${furnitureTitle} → ${canonicalStage}`;
+            const notifMsg = `${actorName} advanced order #${data.order_number || orderId} to "${canonicalStage}".${note ? ` Note: ${note}` : ''}`;
 
             const recipients: number[] = [];
-            if (order.salesman_id && typeof order.salesman_id === 'number') {
-                recipients.push(order.salesman_id);
+            if (data.salesman_id && typeof data.salesman_id === 'number') {
+                recipients.push(data.salesman_id);
             }
 
             if (recipients.length > 0) {
@@ -535,7 +407,7 @@ export class MakeProductionService {
                     action_label: 'View Order',
                     metadata: {
                         order_id: orderId,
-                        stage: targetStage,
+                        stage: canonicalStage,
                         photo_url: finalPhotoUrl
                     }
                 }));
@@ -547,8 +419,9 @@ export class MakeProductionService {
 
         return {
             success: true,
-            stage: targetStage,
-            photo_url: finalPhotoUrl
+            stage: canonicalStage,
+            photo_url: finalPhotoUrl,
+            photo_urls: finalPhotoUrls
         };
     }
 }

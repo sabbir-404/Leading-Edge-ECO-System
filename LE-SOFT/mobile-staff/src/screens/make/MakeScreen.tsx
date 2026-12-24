@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { View, Text, FlatList, SafeAreaView, RefreshControl, StyleSheet, TouchableOpacity, Modal, ScrollView, Alert } from 'react-native';
+import { View, Text, FlatList, SafeAreaView, RefreshControl, StyleSheet, TouchableOpacity, Modal, ScrollView } from 'react-native';
 import { supabase } from '../../lib/supabase';
-import { Briefcase, X, Check } from 'lucide-react-native';
+import { Briefcase, X } from 'lucide-react-native';
 
 export default function MakeScreen() {
   const [orders, setOrders] = useState<any[]>([]);
@@ -20,13 +20,6 @@ export default function MakeScreen() {
   useEffect(() => { fetchOrders(); }, []);
   const onRefresh = useCallback(async () => { setRefreshing(true); await fetchOrders(); setRefreshing(false); }, []);
 
-  const updateStatus = async (id: number, newStatus: string) => {
-    const { error } = await supabase.from('make_orders').update({ status: newStatus }).eq('id', id);
-    if (error) return Alert.alert('Error', error.message);
-    setSelected((prev: any) => ({ ...prev, status: newStatus }));
-    fetchOrders();
-  };
-
   const statusColor = (s: string) => ({ Placed: '#3b82f6', 'In Production': '#f59e0b', Delivered: '#10b981', Cancelled: '#ef4444' }[s] || '#6b7280');
 
   return (
@@ -43,7 +36,7 @@ export default function MakeScreen() {
           <TouchableOpacity style={s.card} onPress={() => setSelected(item)}>
             <View style={s.iconBox}><Briefcase color="#8b5cf6" size={20} /></View>
             <View style={{ flex: 1 }}>
-              <Text style={s.orderName}>{item.item_name || `Order #${item.id}`}</Text>
+              <Text style={s.orderName}>{item.item_name || item.furniture_name || `Order #${item.id}`}</Text>
               <Text style={s.meta}>Qty: {item.quantity || 1}{item.customer_name ? ` · ${item.customer_name}` : ''}</Text>
               <Text style={s.meta}>{new Date(item.created_at).toLocaleDateString('en-GB')}</Text>
             </View>
@@ -58,7 +51,7 @@ export default function MakeScreen() {
         <View style={s.overlay}>
           <View style={s.modal}>
             <View style={s.modalHead}>
-              <Text style={s.modalTitle}>{selected?.item_name || `Order #${selected?.id}`}</Text>
+              <Text style={s.modalTitle}>{selected?.item_name || selected?.furniture_name || `Order #${selected?.id}`}</Text>
               <TouchableOpacity onPress={() => setSelected(null)}><X color="#6b7280" size={22} /></TouchableOpacity>
             </View>
             <ScrollView>
@@ -81,17 +74,11 @@ export default function MakeScreen() {
                 </>
               )}
 
-              <Text style={[s.sectionLabel, { marginTop: 24 }]}>Update Status</Text>
-              <View style={s.statusGrid}>
-                {['Placed', 'In Production', 'Delivered', 'Cancelled'].map(st => (
-                  <TouchableOpacity
-                    key={st}
-                    style={[s.statusBtn, selected?.status === st && { backgroundColor: statusColor(st) }]}
-                    onPress={() => updateStatus(selected.id, st)}
-                  >
-                    <Text style={[s.statusBtnText, selected?.status === st && { color: '#fff' }]}>{st}</Text>
-                  </TouchableOpacity>
-                ))}
+              <View style={s.readOnlyNotice}>
+                <Text style={s.readOnlyTitle}>Read-Only Production View</Text>
+                <Text style={s.readOnlyBody}>
+                  Production stage changes and order cancellations require a verified staff session in LE-SOFT Desktop or the LE-MAKE Web Portal.
+                </Text>
               </View>
             </ScrollView>
           </View>
@@ -123,7 +110,7 @@ const s = StyleSheet.create({
   partRow: { backgroundColor: '#1a1a1a', borderRadius: 10, padding: 12, marginBottom: 6 },
   partName: { color: '#fff', fontWeight: '600' },
   partMeta: { color: '#6b7280', fontSize: 12, marginTop: 2 },
-  statusGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8, marginBottom: 40 },
-  statusBtn: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10, borderWidth: 1, borderColor: '#333', minWidth: '48%' },
-  statusBtnText: { color: '#9ca3af', fontWeight: '700', fontSize: 13, textAlign: 'center' },
+  readOnlyNotice: { backgroundColor: '#171717', borderRadius: 12, padding: 14, borderWidth: 1, borderColor: '#262626', marginTop: 24, marginBottom: 32 },
+  readOnlyTitle: { color: '#e5e7eb', fontWeight: '700', fontSize: 13, marginBottom: 4 },
+  readOnlyBody: { color: '#9ca3af', fontSize: 12, lineHeight: 18 },
 });

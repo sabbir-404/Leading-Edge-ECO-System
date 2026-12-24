@@ -57,6 +57,8 @@ import { QuotationService } from './services/quotation/QuotationService';
 import {
     FRIENDLY_LOGIN_UNAVAILABLE_MESSAGE,
     FRIENDLY_SERVICE_UNAVAILABLE_MESSAGE,
+    isSuperadminSession,
+    sanitizeUserFacingErrorMessage,
     wrapIpcListenerForVisibility,
 } from './utils/visibilityPolicy';
 
@@ -472,6 +474,12 @@ export function registerHandlers() {
         if (!session) {
             throw new Error('Unauthorized: Authentication required');
         }
+        if (SessionManager.isOperatorSessionExpired()) {
+            clearSession();
+            SessionManager.clearSession();
+            if (typeof (cache as any).clearAll === 'function') (cache as any).clearAll();
+            throw new Error('Unauthorized: Session expired');
+        }
         return session;
     }
 
@@ -884,7 +892,16 @@ export function registerHandlers() {
     // ═══ VOUCHERS ════════════════════════════════════════════════════════════════
 
     ipcMain.handle('get-vouchers', async () => {
-        requireSession();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        const canReadVouchers = isSessionAdminOrSuper(session)
+            || !!session.permissions?.['read_accounts']
+            || !!session.permissions?.['write_accounts']
+            || !!session.permissions?.['read_voucher']
+            || ['accountant', 'auditor', 'make_auditor', 'manager'].includes(role);
+        if (!canReadVouchers) {
+            throw new Error('Unauthorized: Accounts access required');
+        }
         const { data, error } = await supabase.from('vouchers').select('*, voucher_entries(ledger_id, amount, type, ledger:ledgers(name))').order('date', { ascending: false }).order('id', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []).map((v: any) => ({ ...v, particulars: v.voucher_entries?.map((e: any) => e.ledger?.name).filter(Boolean).join(', ') || '' }));
@@ -2082,9 +2099,11 @@ export function registerHandlers() {
             throw new Error('You do not have permission to transfer stock to damaged goods.');
         }
         const actorName = session.fullName || session.username;
-        const productId = Number(payload.productId);
-        const quantity = Number(payload.quantity);
-        if (!productId || quantity <= 0) throw new Error('Product and damaged quantity are required.');
+        const productId = Number(payload?.productId);
+        const quantity = Number(payload?.quantity);
+        if (!Number.isInteger(productId) || productId <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
+            throw new Error('Product and a valid positive damaged quantity are required.');
+        }
 
         const sourceType = payload.sourceRequisitionId ? 'PURCHASE_RECEIPT' : 'MANUAL';
         if (sourceType === 'MANUAL') {
@@ -2142,6 +2161,18 @@ export function registerHandlers() {
         if (fetchError) throw fetchError;
         if (!before) throw new Error('Damaged goods record not found.');
 
+        const currentStatus = String(before.status || '').toUpperCase();
+        if (currentStatus === nextStatus) {
+            return { success: true };
+        }
+        const allowedTransitions: Record<string, Set<string>> = {
+            DAMAGED: new Set(['IN_REPAIR', 'REPAIRED', 'WRITTEN_OFF']),
+            IN_REPAIR: new Set(['REPAIRED', 'WRITTEN_OFF']),
+        };
+        if (!allowedTransitions[currentStatus]?.has(nextStatus)) {
+            throw new Error(`Invalid damaged goods transition from ${currentStatus || 'UNKNOWN'} to ${nextStatus}.`);
+        }
+
         const now = new Date().toISOString();
         const updatePayload: any = {
             status: nextStatus,
@@ -2155,13 +2186,6 @@ export function registerHandlers() {
         }
 
         if (nextStatus === 'REPAIRED') {
-            if (before.status === 'REPAIRED') return { success: true };
-            const { data: product, error: productError } = await supabase.from('products').select('quantity').eq('id', before.product_id).maybeSingle();
-            if (productError) throw productError;
-            const newQty = Number(product?.quantity || 0) + Number(before.quantity || 0);
-            const { error: stockError } = await supabase.from('products').update({ quantity: newQty }).eq('id', before.product_id);
-            if (stockError) throw stockError;
-            await checkLowStockForProduct(before.product_id);
             updatePayload.repaired_at = now;
             updatePayload.repair_notes = payload?.notes || before.repair_notes || null;
             updatePayload.repaired_by_name = actorName;
@@ -2173,8 +2197,37 @@ export function registerHandlers() {
             updatePayload.written_off_by_name = actorName;
         }
 
-        const { error } = await supabase.from('damaged_goods').update(updatePayload).eq('id', id);
+        const { data: transitioned, error } = await supabase
+            .from('damaged_goods')
+            .update(updatePayload)
+            .eq('id', id)
+            .eq('status', before.status)
+            .select('id')
+            .maybeSingle();
         if (error) throw error;
+        if (!transitioned) {
+            throw new Error('Damaged goods status was already updated.');
+        }
+
+        if (nextStatus === 'REPAIRED') {
+            const qtyToRestore = Number(before.quantity || 0);
+            if (qtyToRestore > 0 && before.product_id) {
+                const { error: incErr } = await supabase.rpc('increment_product_qty', {
+                    p_id: before.product_id,
+                    qty: qtyToRestore,
+                });
+                if (incErr) {
+                    const isMissingRpc = incErr.code === 'PGRST202' || incErr.code === '42883' || /Could not find the function.*increment_product_qty/i.test(String(incErr.message || ''));
+                    if (!isMissingRpc) throw incErr;
+                    const { data: product, error: productError } = await supabase.from('products').select('quantity').eq('id', before.product_id).maybeSingle();
+                    if (productError) throw productError;
+                    const newQty = Number(product?.quantity || 0) + qtyToRestore;
+                    const { error: stockError } = await supabase.from('products').update({ quantity: newQty }).eq('id', before.product_id);
+                    if (stockError) throw stockError;
+                }
+                await checkLowStockForProduct(before.product_id);
+            }
+        }
         return { success: true };
     });
 
@@ -2403,6 +2456,12 @@ export function registerHandlers() {
 
     ipcMain.handle('create-bill', async (_e, billData) => {
         const session = requireSession();
+        const billRole = (session.role || '').toLowerCase().trim();
+        const explicitWriteBill = session.permissions?.['write_bill'] ?? session.permissions?.['create_bill'] ?? session.permissions?.['manage_billing'];
+        const isRestrictedRoleForBill = ['auditor', 'make_auditor', 'viewer', 'factory_manager', 'factory manager', 'factory', 'make_factory_manager'].includes(billRole);
+        if (!isSessionAdminOrSuper(session) && (explicitWriteBill === false || (isRestrictedRoleForBill && explicitWriteBill !== true))) {
+            throw new Error('Unauthorized: Your role cannot create bills.');
+        }
         const actor = session.fullName || session.username || 'Admin';
         const { customer_id, items, shipping } = billData || {};
         const validatedBillFields = await buildSchemaSafeBillFields(supabase, billData || {});
@@ -2784,6 +2843,8 @@ export function registerHandlers() {
             }
         }
 
+        // Encrypt audit rows BEFORE mutating bills/items/stock so missing encryption key fails closed cleanly
+        const encAudit = auditRows.length ? auditRows.map(encryptObject) : [];
         // BUG-09: Do NOT encrypt update payload — original create-bill stores bills plaintext.
         // Encrypting here would store ciphertext in columns that are read back as plain numbers.
         const updates = { 
@@ -2872,8 +2933,7 @@ export function registerHandlers() {
         }
         
         // Insert audit records if any
-        if (auditRows.length) {
-            const encAudit = auditRows.map(encryptObject);
+        if (encAudit.length) {
             await supabase.from('bill_audit').insert(encAudit);
         }
 
@@ -2949,13 +3009,45 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-customer-ledger-detail', async (_e, customerId: number) => {
-        requireSession();
+        const session = requireSession();
+        const isAdmin = isSessionAdminOrSuper(session);
+        const seeAll = isAdmin || !!session.permissions?.['see_all_customers'] || !!session.permissions?.['canSeeAllCustomers'];
+        const role = (session.role || '').toLowerCase().trim();
+        if (!seeAll && ['auditor', 'make_auditor', 'viewer', 'factory_manager', 'factory manager', 'factory', 'make_factory_manager'].includes(role)) {
+            throw new Error('Unauthorized: You do not have permission to view customer ledgers.');
+        }
+
+        const safeCustId = Number(customerId);
+        if (!seeAll) {
+            const [custRes, billsRes, ownedMakeRes] = await Promise.all([
+                supabase.from('billing_customers').select('*').eq('id', safeCustId).maybeSingle(),
+                supabase.from('bills').select('id, invoice_number, grand_total, created_at, billed_by').eq('customer_id', safeCustId).order('created_at', { ascending: false }),
+                supabase.from('make_orders').select('*, items:make_order_items(*)').eq('customer_id', safeCustId).order('created_at', { ascending: false }),
+            ]);
+            if (!custRes.data) return null;
+            const myIdentitySet = new Set(
+                [session.fullName, session.username]
+                    .filter(Boolean)
+                    .map((v) => String(v).trim().toLowerCase())
+            );
+            const ownsBill = (billsRes.data || []).some((b: any) =>
+                myIdentitySet.has(String(b.billed_by || '').trim().toLowerCase())
+            );
+            const ownsMakeOrder = (ownedMakeRes.data || []).some((o: any) =>
+                Number(o.salesman_id) === Number(session.userId)
+            );
+            const createdCustomer = myIdentitySet.has(String((custRes.data as any).created_by || '').trim().toLowerCase());
+            if (!ownsBill && !ownsMakeOrder && !createdCustomer) {
+                throw new Error('Unauthorized: You do not have access to this customer ledger.');
+            }
+        }
+
         const [custRes, billsRes, paymentsRes, addressesRes, exchangesRes, quotationsRes] = await Promise.all([
-            supabase.from('billing_customers').select('*').eq('id', customerId).maybeSingle(),
-            supabase.from('bills').select('id, invoice_number, grand_total, created_at, billed_by').eq('customer_id', customerId).order('created_at', { ascending: false }),
-            supabase.from('customer_payments').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
-            supabase.from('customer_addresses').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
-            supabase.from('exchange_orders').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
+            supabase.from('billing_customers').select('*').eq('id', safeCustId).maybeSingle(),
+            supabase.from('bills').select('id, invoice_number, grand_total, created_at, billed_by').eq('customer_id', safeCustId).order('created_at', { ascending: false }),
+            supabase.from('customer_payments').select('*').eq('customer_id', safeCustId).order('created_at', { ascending: false }),
+            supabase.from('customer_addresses').select('*').eq('customer_id', safeCustId).order('created_at', { ascending: false }),
+            supabase.from('exchange_orders').select('*').eq('customer_id', safeCustId).order('created_at', { ascending: false }),
             supabase.from('quotations').select('id, quote_number, quote_date, valid_until, company_name, customer_name, customer_mobile, customer_email, grand_total, status, created_at').order('created_at', { ascending: false }).limit(500),
         ]);
 
@@ -2998,7 +3090,6 @@ export function registerHandlers() {
             .select('*, items:make_order_items(*)')
             .order('created_at', { ascending: false });
 
-        const safeCustId = Number(customerId);
         if (decryptedPhone) {
             makeQuery = makeQuery.or(`customer_id.eq.${safeCustId},customer_phone.eq.${quotePostgrestValue(decryptedPhone)},customer_phone.eq.${quotePostgrestValue(cust.phone)}`);
         } else {
@@ -3025,9 +3116,19 @@ export function registerHandlers() {
 
     ipcMain.handle('add-customer-payment', async (_e, payment: any) => {
         const session = requireSession();
+        const billRole = (session.role || '').toLowerCase().trim();
+        const explicitWriteBill = session.permissions?.['write_bill'] ?? session.permissions?.['create_bill'] ?? session.permissions?.['manage_billing'];
+        const isRestrictedRoleForPayment = ['auditor', 'make_auditor', 'viewer', 'factory_manager', 'factory manager', 'factory', 'make_factory_manager'].includes(billRole);
+        if (!isSessionAdminOrSuper(session) && (explicitWriteBill === false || (isRestrictedRoleForPayment && explicitWriteBill !== true))) {
+            throw new Error('Unauthorized: Your role cannot record customer payments.');
+        }
         const actor = session.fullName || session.username || 'Admin';
         const { customer_id, amount, payment_type, payment_method, note } = payment || {};
-        if (!customer_id || !amount) throw new Error('customer_id and amount are required');
+        const numCustomerId = Number(customer_id);
+        const numAmount = Number(amount);
+        if (!Number.isInteger(numCustomerId) || numCustomerId <= 0 || !Number.isFinite(numAmount) || numAmount <= 0) {
+            throw new Error('Valid customer_id and positive amount are required');
+        }
         const { data, error } = await supabase.from('customer_payments').insert({
             customer_id,
             amount: Number(amount),
@@ -3296,9 +3397,13 @@ export function registerHandlers() {
         }
         const currentPassword = typeof data?.currentPassword === 'string' ? data.currentPassword : '';
         const newPassword = typeof data?.newPassword === 'string' ? data.newPassword : '';
-        if (!id || newPassword.length < 4) return { success: false, error: 'New password must be at least 4 characters' };
+        if (!id || newPassword.length < 8) return { success: false, error: 'New password must be at least 8 characters long.' };
+        if (newPassword.length > 128) return { success: false, error: 'New password must not exceed 128 characters.' };
         if (Number(session.userId) === id && !currentPassword) {
-            return { success: false, error: 'Current password is required' };
+            return { success: false, error: 'Current password is required.' };
+        }
+        if (Number(session.userId) === id && currentPassword === newPassword) {
+            return { success: false, error: 'New password must be different from your current password.' };
         }
 
         const nas = getScopedAdminNasClient();
@@ -3337,11 +3442,215 @@ export function registerHandlers() {
     // Seed superadmin on first load (non-blocking)
     checkAndSeedSuperAdmin().catch(() => { });
 
+    // ═══ SHARED PROFILE PICTURE & CENTRALIZED ACTIVITY AUDIT LOGS ═════════════
+    const validateAvatarBytes = (buffer: Buffer, filename = ''): { ok: true; mime: string; ext: string } | { ok: false; error: string } => {
+        if (!buffer || buffer.length === 0) return { ok: false, error: 'Please select an image file.' };
+        if (buffer.length > 5 * 1024 * 1024) return { ok: false, error: 'Profile picture must be 5 MB or smaller.' };
+        const extName = path.extname(String(filename || '')).replace(/^\./, '').toLowerCase();
+        if (['php', 'phtml', 'js', 'html', 'htm', 'svg', 'exe', 'sh', 'bat', 'cmd', 'ps1'].includes(extName)) {
+            return { ok: false, error: 'Only JPEG, PNG, and WebP images are allowed.' };
+        }
+        const headAscii = buffer.subarray(0, Math.min(256, buffer.length)).toString('latin1');
+        if (/^\s*(<\?php|<svg|<html|<script|MZ|\x7fELF)/i.test(headAscii)) {
+            return { ok: false, error: 'Invalid image content detected.' };
+        }
+        if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+            return { ok: true, mime: 'image/jpeg', ext: 'jpg' };
+        }
+        if (
+            buffer.length >= 8 &&
+            buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+            buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+        ) {
+            return { ok: true, mime: 'image/png', ext: 'png' };
+        }
+        if (
+            buffer.length >= 12 &&
+            buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+        ) {
+            return { ok: true, mime: 'image/webp', ext: 'webp' };
+        }
+        return { ok: false, error: 'Unsupported image format. Please choose a JPEG, PNG, or WebP image.' };
+    };
+
+    ipcMain.handle('get-my-profile', async () => {
+        requireSession();
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas || !opToken) return { success: false, error: 'Active server session required.' };
+        const { data, error } = await nas.rpc('erp_get_my_profile', { p_session_token: opToken });
+        if (error) return { success: false, error: formatRpcErrorMessage(error, 'Could not load profile.') };
+        return data;
+    });
+
+    ipcMain.handle('upload-my-avatar', async (_e, payload: { base64?: string; filename?: string }) => {
+        const session = requireSession();
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas || !opToken) return { success: false, error: 'Active server session required to upload profile picture.' };
+
+        const raw = String(payload?.base64 || '').replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+        const buffer = Buffer.from(raw, 'base64');
+        const check = validateAvatarBytes(buffer, payload?.filename || '');
+        if (!check.ok) return { success: false, error: check.error };
+
+        const finalFilename = `user_${session.userId}_${Date.now()}.${check.ext}`;
+        const candidates = getNasStorageCandidates();
+        let canonicalUrl = '';
+
+        for (const candidateUrl of candidates) {
+            try {
+                const formData = new FormData();
+                formData.append('file', new Blob([new Uint8Array(buffer)], { type: check.mime }), finalFilename);
+                const cfHeaders = isApprovedCloudflareTunnelUrl(candidateUrl) ? getCfAccessHeaders() : {};
+                const response = await fetch(`${candidateUrl.replace(/\/$/, '')}/upload`, {
+                    method: 'POST',
+                    body: formData,
+                    headers: {
+                        'x-subfolder': 'avatars',
+                        ...getNasStorageAuthHeaders(),
+                        ...cfHeaders,
+                    },
+                    signal: AbortSignal.timeout(20000),
+                });
+                if (response.ok) {
+                    const data: any = await response.json().catch(() => ({}));
+                    if (data?.success) {
+                        const relPath = data?.urlPath ? String(data.urlPath).replace(/^\/+/, '') : `avatars/${finalFilename}`;
+                        const baseStorage = (getNasStorageUrl() || candidateUrl).replace(/\/$/, '');
+                        canonicalUrl = `${baseStorage}/files/${relPath}`;
+                        break;
+                    }
+                }
+            } catch {}
+        }
+
+        if (!canonicalUrl) {
+            return { success: false, error: 'Could not upload profile picture to storage. Please check connectivity and try again.' };
+        }
+
+        const { data: rpcData, error: rpcError } = await nas.rpc('erp_update_user_avatar', {
+            p_session_token: opToken,
+            p_target_user_id: null,
+            p_avatar_url: canonicalUrl,
+            p_source_app: 'desktop',
+            p_ip_address: null,
+            p_user_agent: `LE-SOFT-Desktop/${app.getVersion()}`,
+        });
+        if (rpcError || !rpcData?.success) {
+            return { success: false, error: formatRpcErrorMessage(rpcError || rpcData, 'Failed to save profile picture.') };
+        }
+        return rpcData;
+    });
+
+    ipcMain.handle('remove-my-avatar', async () => {
+        requireSession();
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas || !opToken) return { success: false, error: 'Active server session required.' };
+
+        const { data: rpcData, error: rpcError } = await nas.rpc('erp_update_user_avatar', {
+            p_session_token: opToken,
+            p_target_user_id: null,
+            p_avatar_url: null,
+            p_source_app: 'desktop',
+            p_ip_address: null,
+            p_user_agent: `LE-SOFT-Desktop/${app.getVersion()}`,
+        });
+        if (rpcError || !rpcData?.success) {
+            return { success: false, error: formatRpcErrorMessage(rpcError || rpcData, 'Failed to remove profile picture.') };
+        }
+        return rpcData;
+    });
+
+    ipcMain.handle('record-user-activity', async (_e, payload: any) => {
+        requireSession();
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas || !opToken) return { success: false, skipped: true };
+        const { data, error } = await nas.rpc('erp_record_user_activity', {
+            p_session_token: opToken,
+            p_module: String(payload?.module || 'desktop'),
+            p_action: String(payload?.action || 'EVENT'),
+            p_entity_type: payload?.entityType || null,
+            p_entity_id: payload?.entityId != null ? String(payload.entityId) : null,
+            p_description: String(payload?.description || ''),
+            p_source_app: 'desktop',
+            p_outcome: payload?.outcome === 'failure' ? 'failure' : 'success',
+            p_metadata: payload?.metadata && typeof payload.metadata === 'object' ? payload.metadata : {},
+            p_request_id: payload?.requestId || null,
+            p_ip_address: null,
+            p_user_agent: `LE-SOFT-Desktop/${app.getVersion()}`,
+            p_correlation_key: payload?.correlationKey || null,
+        });
+        if (error) return { success: false, error: formatRpcErrorMessage(error, 'Failed to record activity.') };
+        return data;
+    });
+
+    ipcMain.handle('get-my-activity-logs', async (_e, filters: any) => {
+        requireSession();
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas || !opToken) return { success: false, error: 'Active server session required.', items: [], total: 0 };
+        const { data, error } = await nas.rpc('erp_get_my_activity_logs', {
+            p_session_token: opToken,
+            p_search: filters?.search || null,
+            p_module: filters?.module || null,
+            p_action: filters?.action || null,
+            p_outcome: filters?.outcome || null,
+            p_date_from: filters?.dateFrom || null,
+            p_date_to: filters?.dateTo || null,
+            p_limit: Math.max(1, Math.min(100, Number(filters?.limit || 25))),
+            p_offset: Math.max(0, Number(filters?.offset || 0)),
+        });
+        if (error) return { success: false, error: formatRpcErrorMessage(error, 'Failed to load your activity logs.'), items: [], total: 0 };
+        return data;
+    });
+
+    ipcMain.handle('get-admin-activity-logs', async (_e, filters: any) => {
+        const session = requireSession();
+        const perms = (session as any)?.permissions || {};
+        const allowed = isSessionSuperadmin(session) || Boolean(perms?.view_audit_logs) || Boolean(perms?.manage_sessions);
+        if (!allowed) {
+            return { success: false, error: 'Unauthorized: Activity audit dashboard requires Super Admin or View Activity Audit Logs permission.', items: [], total: 0 };
+        }
+        const nas = getScopedAdminNasClient();
+        const opToken = SessionManager.getOperatorSessionToken();
+        if (!nas || !opToken) return { success: false, error: 'Active server session required.', items: [], total: 0 };
+        const { data, error } = await nas.rpc('erp_get_admin_activity_logs', {
+            p_session_token: opToken,
+            p_user_id: filters?.userId ? Number(filters.userId) : null,
+            p_user_search: filters?.userSearch || null,
+            p_module: filters?.module || null,
+            p_action: filters?.action || null,
+            p_outcome: filters?.outcome || null,
+            p_source_app: filters?.sourceApp || null,
+            p_entity_type: filters?.entityType || null,
+            p_entity_id: filters?.entityId || null,
+            p_search: filters?.search || null,
+            p_date_from: filters?.dateFrom || null,
+            p_date_to: filters?.dateTo || null,
+            p_limit: Math.max(1, Math.min(500, Number(filters?.limit || 25))),
+            p_offset: Math.max(0, Number(filters?.offset || 0)),
+        });
+        if (error) return { success: false, error: formatRpcErrorMessage(error, 'Failed to load activity audit logs.'), items: [], total: 0 };
+        return data;
+    });
+
     // ═══ USERS ════════════════════════════════════════════════════════════════
     ipcMain.handle('get-users', async () => {
         requireSession();
-        const { data, error } = await supabase.from('users').select('id,username,full_name,role,email,phone,is_active,created_at,group_id').order('created_at', { ascending: false });
-        if (error) throw error;
+        // Select strictly the columns granted SELECT to nas_authenticated on public.users.
+        // avatar_url and avatar_updated_at (added in Migration 104) are NOT column-granted
+        // on public.users; own-profile avatars are served via erp_get_my_profile RPC.
+        const { data, error } = await supabase
+            .from('users')
+            .select('id,username,full_name,role,email,phone,is_active,created_at,group_id')
+            .order('created_at', { ascending: false });
+        if (error) {
+            throw new Error(formatRpcErrorMessage(error, 'Failed to load users.'));
+        }
         return decryptRows(data || []);
     });
 
@@ -4415,9 +4724,14 @@ export function registerHandlers() {
     };
 
     ipcMain.handle('get-user-groups', async () => {
-        requireSession();
+        const session = requireSession();
+        if (!isSessionAdminOrSuper(session) && !session.permissions?.['manage_users'] && !session.permissions?.['manage_groups']) {
+            throw new Error('Unauthorized: Admin or User Group management permission required');
+        }
         const { data, error } = await supabase.from('user_groups').select('*').order('id');
-        if (error) throw error;
+        if (error) {
+            throw new Error(formatRpcErrorMessage(error, 'Failed to load user groups.'));
+        }
 
         // Determine if requesting user is superadmin
         const isSuperAdmin = isSessionSuperadmin();
@@ -4427,7 +4741,11 @@ export function registerHandlers() {
             const permissions = typeof normalized.permissions === 'string'
                 ? (() => { try { return JSON.parse(normalized.permissions); } catch { return {}; } })()
                 : { ...(normalized.permissions || {}) };
-            normalized.permissions = { ...permissions, read_quotation: true, write_quotation: true };
+            normalized.permissions = {
+                ...permissions,
+                read_quotation: permissions.read_quotation !== undefined ? !!permissions.read_quotation : true,
+                write_quotation: permissions.write_quotation !== undefined ? !!permissions.write_quotation : true,
+            };
             return normalized;
         });
 
@@ -4454,8 +4772,8 @@ export function registerHandlers() {
             group?.portalSyncEnabled ?? group?.portal_sync_enabled ?? groupPermissions[portalSyncPermissionKey],
             false,
         );
-        groupPermissions.read_quotation = true;
-        groupPermissions.write_quotation = true;
+        if (groupPermissions.read_quotation === undefined) groupPermissions.read_quotation = true;
+        if (groupPermissions.write_quotation === undefined) groupPermissions.write_quotation = true;
 
         const { data, error } = await nas.rpc('erp_create_user_group', {
             p_session_token: opToken,
@@ -4512,8 +4830,8 @@ export function registerHandlers() {
             requestedPortalSync,
             isEnabledFlag(currentPermissions[portalSyncPermissionKey], true),
         );
-        groupPermissions.read_quotation = true;
-        groupPermissions.write_quotation = true;
+        if (groupPermissions.read_quotation === undefined) groupPermissions.read_quotation = true;
+        if (groupPermissions.write_quotation === undefined) groupPermissions.write_quotation = true;
 
         const { error } = await nas.rpc('erp_update_user_group', {
             p_session_token: opToken,
@@ -4611,7 +4929,7 @@ export function registerHandlers() {
         const userId = Number(session.id);
         const { error } = await supabase.from('notifications')
             .delete()
-            .or(`recipient_id.eq.${userId},recipient_id.is.null`);
+            .eq('recipient_id', userId);
         if (error) throw error;
         return { success: true };
     });
@@ -4640,21 +4958,23 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('mark-notification-read', async (_e, id: number) => {
-        requireSession();
-        await supabase.from('notifications').update({ is_read: true }).eq('id', id);
+        const session = requireSession();
+        const userId = Number(session.id);
+        await supabase.from('notifications').update({ is_read: true }).eq('id', id).eq('recipient_id', userId);
         return { success: true };
     });
 
     ipcMain.handle('mark-all-notifications-read', async (_e, _userId?: number) => {
         const session = requireSession();
         const userId = Number(session.id);
-        await supabase.from('notifications').update({ is_read: true }).or(`recipient_id.eq.${userId},recipient_id.is.null`).eq('is_read', false);
+        await supabase.from('notifications').update({ is_read: true }).eq('recipient_id', userId).eq('is_read', false);
         return { success: true };
     });
 
     ipcMain.handle('delete-notification', async (_e, id: number) => {
-        requireSession();
-        await supabase.from('notifications').delete().eq('id', id);
+        const session = requireSession();
+        const userId = Number(session.id);
+        await supabase.from('notifications').delete().eq('id', id).eq('recipient_id', userId);
         return { success: true };
     });
 
@@ -4705,7 +5025,14 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('report-profit-and-loss', async () => {
-        requireSession();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        const canViewReports = isSessionAdminOrSuper(session)
+            || !!session.permissions?.['read_accounts']
+            || ['accountant', 'auditor', 'make_auditor', 'manager'].includes(role);
+        if (!canViewReports) {
+            throw new Error('Unauthorized: Accounts access required');
+        }
         const { data } = await supabase.from('ledgers').select('id,name,opening_balance,opening_balance_type,group:groups!inner(name,nature)').in('groups.nature', ['Income', 'Expenses']).order('name');
         const { data: entries } = await supabase.from('voucher_entries').select('ledger_id,amount,type');
         const em: Record<number, { dr: number; cr: number }> = {};
@@ -4746,7 +5073,7 @@ export function registerHandlers() {
         if (isSales && !session?.userId) return [];
         const isFactory = role === 'factory_manager' || role === 'factory manager' || role === 'factory';
         const isDesigner = role === 'furniture_designer' || role === 'furniture designer' || role === 'designer' || role === 'make_designer';
-        const canSeeFactoryStagePhotos = isAdmin || isDesigner;
+        const canSeeFactoryStagePhotos = isAdmin || isDesigner || isFactory;
         const canViewCost = isAdmin || isSales || isFactory || isDesigner || !!session?.permissions?.view_product_cost_price;
         const canViewSale = isAdmin || isDesigner || (!isSales && !isFactory && !!session?.permissions?.view_product_sale_price);
         const canViewBalance = isAdmin || isSales || isDesigner;
@@ -4760,7 +5087,7 @@ export function registerHandlers() {
                 delete copy.current_stage_photo;
                 delete copy.stage_photo_url;
                 delete copy.factory_photo_url;
-                if (Array.isArray(copy.updates)) copy.updates = copy.updates.map((update: any) => { const { photo_url: _photo, image_url: _image, ...safe } = update; return safe; });
+                if (Array.isArray(copy.updates)) copy.updates = copy.updates.map((update: any) => { const { photo_url: _photo, photo_urls: _photos, image_url: _image, ...safe } = update; return safe; });
             }
             if (!canViewCost) {
                 delete copy.cost_price;
@@ -5120,8 +5447,8 @@ export function registerHandlers() {
         const { data, error } = await supabase.from('make_order_updates').select('*').eq('order_id', orderId).order('created_at');
         if (error) throw error;
         const rows = decryptRows(data || []);
-        if (['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role)) {
-            return rows.map((update: any) => { const { photo_url: _photo, image_url: _image, ...safe } = update; return safe; });
+        if (['salesperson', 'salesman', 'sales'].includes(role)) {
+            return rows.map((update: any) => { const { photo_url: _photo, photo_urls: _photos, image_url: _image, ...safe } = update; return safe; });
         }
         return rows;
     });
@@ -5688,7 +6015,11 @@ export function registerHandlers() {
 
     // Employees
     ipcMain.handle('hrm-get-employees', async () => {
-        requireSession();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        if (!isSessionAdminOrSuper(session) && !session.permissions?.['read_hrm'] && !session.permissions?.['write_hrm'] && !session.permissions?.['approve_leave'] && !session.permissions?.['view_payroll'] && !['hr', 'hrm'].includes(role)) {
+            throw new Error('Unauthorized: HRM access required');
+        }
         const { data, error } = await supabase.from('hrm_employees').select('*').order('name');
         if (error) throw error;
         return decryptRows(data || []);
@@ -5755,7 +6086,11 @@ export function registerHandlers() {
 
     // Attendance
     ipcMain.handle('hrm-get-attendance', async (_e, { date }: { date?: string }) => {
-        requireSession();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        if (!isSessionAdminOrSuper(session) && !session.permissions?.['read_hrm'] && !session.permissions?.['write_hrm'] && !['hr', 'hrm'].includes(role)) {
+            throw new Error('Unauthorized: HRM access required');
+        }
         let q = supabase.from('hrm_attendance').select('*, employee:employee_id(name)');
         if (date) q = q.eq('date', date);
         const { data, error } = await q.order('date', { ascending: false });
@@ -5765,6 +6100,10 @@ export function registerHandlers() {
 
     ipcMain.handle('hrm-mark-attendance', async (_e, att) => {
         const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        if (!isSessionAdminOrSuper(session) && !session.permissions?.['write_hrm'] && !['hr', 'hrm'].includes(role)) {
+            throw new Error('Unauthorized: HRM write access required');
+        }
         const actor = session.fullName || session.username;
         const { error } = await supabase.from('hrm_attendance').upsert({
             employee_id: att.employee_id,
@@ -5787,7 +6126,11 @@ export function registerHandlers() {
 
     // Leaves
     ipcMain.handle('hrm-get-leaves', async () => {
-        requireSession();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        if (!isSessionAdminOrSuper(session) && !session.permissions?.['read_hrm'] && !session.permissions?.['write_hrm'] && !session.permissions?.['approve_leave'] && !['hr', 'hrm'].includes(role)) {
+            throw new Error('Unauthorized: HRM access required');
+        }
         const { data, error } = await supabase.from('hrm_leaves').select('*, employee:employee_id(name)').order('created_at', { ascending: false });
         if (error) throw error;
         return decryptRows(data || []);
@@ -5796,7 +6139,19 @@ export function registerHandlers() {
     ipcMain.handle('hrm-request-leave', async (_e, leave) => {
         const session = requireSession();
         const actor = session.fullName || session.username;
-        const { data, error } = await supabase.from('hrm_leaves').insert(leave).select('id').single();
+        const employeeId = Number(leave?.employee_id);
+        if (!Number.isInteger(employeeId) || employeeId <= 0 || !leave?.start_date) {
+            throw new Error('Valid employee_id and start_date are required');
+        }
+        const safeLeave = {
+            employee_id: employeeId,
+            start_date: String(leave.start_date),
+            end_date: String(leave?.end_date || leave.start_date),
+            type: leave?.type ? String(leave.type).slice(0, 60) : 'Casual',
+            reason: leave?.reason ? String(leave.reason).slice(0, 1000) : null,
+            status: 'Pending',
+        };
+        const { data, error } = await supabase.from('hrm_leaves').insert(safeLeave).select('id').single();
         if (error) throw error;
         await writeAuditLog({
             module: 'HRM',
@@ -5830,7 +6185,11 @@ export function registerHandlers() {
 
     // Payroll
     ipcMain.handle('hrm-get-payroll', async (_e, { month, year }) => {
-        requireSession();
+        const session = requireSession();
+        const role = (session.role || '').toLowerCase().trim();
+        if (!isSessionAdminOrSuper(session) && !session.permissions?.['view_payroll'] && !session.permissions?.['hrm_payroll'] && !['hr', 'hrm'].includes(role)) {
+            throw new Error('Unauthorized: Admin or Payroll permission required');
+        }
         let q = supabase.from('hrm_payroll').select('*, employee:employee_id(name)');
         if (month) q = q.eq('month', month);
         if (year) q = q.eq('year', year);
@@ -6071,18 +6430,20 @@ export function registerHandlers() {
         if (!isSessionAdminOrSuper(session)) {
             throw new Error('Unauthorized: Admin or Super Admin access required');
         }
-        await supabase.from('quotation_items').delete().eq('quotation_id', id);
-        const { error } = await supabase.from('quotations').delete().eq('id', id);
-        if (error) throw error;
-        await writeAuditLog({
-            module: 'CRM',
-            action: 'DELETE',
-            entity_type: 'quotation',
-            entity_id: id,
-            description: `Deleted quotation #${id}`,
-            performed_by: session.fullName || session.username,
+        const quotationId = Number(id);
+        if (!Number.isSafeInteger(quotationId) || quotationId <= 0) {
+            throw new Error('Invalid quotation ID.');
+        }
+        const operatorToken = SessionManager.getOperatorSessionToken();
+        if (!operatorToken) throw new Error('Unauthorized: verified operator session required.');
+        const { data, error } = await supabase.rpc('erp_delete_quotation_atomic', {
+            p_session_token: operatorToken,
+            p_id: quotationId,
         });
-        return { success: true };
+        if (error) {
+            throw new Error(sanitizeUserFacingErrorMessage(error, isSuperadminSession(session), 'Unable to delete quotation.'));
+        }
+        return data || { success: true, id: quotationId };
     });
 
     // ═══ PERMISSION LEVELS ════════════════════════════════════════════════════
@@ -6580,6 +6941,7 @@ export function registerHandlers() {
     });
 
     ipcMain.handle('get-purchase-requisition-by-id', async (_e, id: string) => {
+        requireSession();
         try {
             const { data, error } = await supabase
                 .from('purchase_requisitions')
@@ -7270,12 +7632,19 @@ export function registerHandlers() {
 
     ipcMain.handle('receive-purchase-requisition', async (_e, id: string) => {
         const session = requireSession();
+        const isAdmin = isSessionAdminOrSuper(session);
+        const roleLower = (session.role || '').toLowerCase().trim();
+        const isStoreOrPurchase = roleLower === 'store head' || roleLower === 'store_head' || roleLower === 'purchase';
+        const hasPerm = !!session.permissions?.['receive_purchase_requisition'] || !!session.permissions?.['manage_purchase_requisitions'];
+        if (!isAdmin && !isStoreOrPurchase && !hasPerm) {
+            throw new Error('Unauthorized: Admin or Store Head access required');
+        }
         try {
             const userName = session.fullName || session.username;
             const receivedDate = new Date().toISOString();
             const { data: before } = await supabase.from('purchase_requisitions').select('*').eq('id', id).maybeSingle();
             
-            const { error } = await supabase
+            const { data: transitioned, error } = await supabase
                 .from('purchase_requisitions')
                 .update({
                     status: 'RECEIVED',
@@ -7284,9 +7653,14 @@ export function registerHandlers() {
                     updated_by: Number(session.id) || null,
                 })
                 .eq('id', id)
-                .eq('status', 'PURCHASED');
+                .eq('status', 'PURCHASED')
+                .select('id')
+                .maybeSingle();
             
             if (error) throw error;
+            if (!transitioned) {
+                return { success: false, error: 'Requisition is not in PURCHASED status or was already received.' };
+            }
             const { data: after } = await supabase.from('purchase_requisitions').select('*').eq('id', id).maybeSingle();
             await recordPurchaseRequisitionHistory({
                 requisitionId: id,
@@ -7308,6 +7682,13 @@ export function registerHandlers() {
 
     ipcMain.handle('complete-purchase-requisition', async (_e, id: string) => {
         const session = requireSession();
+        const isAdmin = isSessionAdminOrSuper(session);
+        const roleLower = (session.role || '').toLowerCase().trim();
+        const isStoreOrPurchase = roleLower === 'store head' || roleLower === 'store_head' || roleLower === 'purchase';
+        const hasPerm = !!session.permissions?.['complete_purchase_requisition'] || !!session.permissions?.['receive_purchase_requisition'] || !!session.permissions?.['manage_purchase_requisitions'];
+        if (!isAdmin && !isStoreOrPurchase && !hasPerm) {
+            throw new Error('Unauthorized: Admin or Store Head access required');
+        }
         try {
             const userName = session.fullName || session.username;
             const completedDate = new Date().toISOString();
@@ -7361,9 +7742,9 @@ export function registerHandlers() {
                 }
             });
             
-            // Update requisition status
+            // Atomically claim the RECEIVED -> COMPLETED transition before incrementing inventory.
             const { data: before } = await supabase.from('purchase_requisitions').select('*').eq('id', id).maybeSingle();
-            const { error: updateError } = await supabase
+            const { data: transitioned, error: updateError } = await supabase
                 .from('purchase_requisitions')
                 .update({
                     status: 'COMPLETED',
@@ -7372,9 +7753,14 @@ export function registerHandlers() {
                     updated_by: Number(session.id) || null,
                 })
                 .eq('id', id)
-                .eq('status', 'RECEIVED');
+                .eq('status', 'RECEIVED')
+                .select('id')
+                .maybeSingle();
             
             if (updateError) throw updateError;
+            if (!transitioned) {
+                return { success: false, error: 'Requisition is not in RECEIVED status or was already completed.' };
+            }
             
             let addedQuantity = 0;
             for (const item of stockItems) {

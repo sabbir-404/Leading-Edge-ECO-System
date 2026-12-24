@@ -7,6 +7,7 @@ import {
 } from '../../src/utils/quotationMath';
 
 const fromMock = vi.fn();
+const rpcMock = vi.fn();
 
 vi.mock('electron', () => ({
     app: {
@@ -21,6 +22,7 @@ vi.mock('electron', () => ({
 vi.mock('../../electron/supabase', () => {
     const client = {
         from: (...args: any[]) => fromMock(...args),
+        rpc: (...args: any[]) => rpcMock(...args),
     };
     return {
         default: client,
@@ -40,6 +42,7 @@ describe('Desktop Quotation Builder — Portal Parity & Security', () => {
     beforeEach(() => {
         SessionManager.clearSession();
         vi.clearAllMocks();
+        rpcMock.mockResolvedValue({ data: { success: true, id: 101, quote_number: 'Q-2026-001' }, error: null });
     });
 
     it('calculates percentage/fixed discounts, advance payment caps, and Bangladeshi Lakh/Crore words accurately', () => {
@@ -96,27 +99,7 @@ describe('Desktop Quotation Builder — Portal Parity & Security', () => {
     });
 
     it('locks tampered charges/discounts/advance server-side when user lacks edit_quotation_charges permission', async () => {
-        const insertedRows: any[] = [];
-        fromMock.mockImplementation((table: string) => {
-            if (table === 'quotations') {
-                return {
-                    insert: vi.fn((row: any) => {
-                        insertedRows.push(row);
-                        return {
-                            select: vi.fn().mockReturnValue({
-                                single: vi.fn().mockResolvedValue({ data: { id: 101, quote_number: 'Q-2026-001' }, error: null }),
-                            }),
-                        };
-                    }),
-                };
-            }
-            if (table === 'quotation_items') {
-                return {
-                    insert: vi.fn().mockResolvedValue({ error: null }),
-                };
-            }
-            return { select: vi.fn().mockReturnThis() };
-        });
+        SessionManager.setOperatorSessionToken('verified-test-operator-session-token-1234567890');
 
         const salesNoChargePerm: any = {
             id: 12,
@@ -142,11 +125,17 @@ describe('Desktop Quotation Builder — Portal Parity & Security', () => {
 
         expect(res.quoteNumber).toBe('Q-2026-001');
         expect(res.grandTotal).toBe(20000);
-        expect(insertedRows[0].fitting_charge).toBe(0);
-        expect(insertedRows[0].delivery_charge).toBe(0);
-        expect(insertedRows[0].discount).toBe(0);
-        expect(insertedRows[0].advance_value).toBe(80);
-        expect(insertedRows[0].created_by_user_id).toBe(12);
+        expect(rpcMock).toHaveBeenCalledWith('erp_create_quotation_atomic', expect.objectContaining({
+            p_session_token: 'verified-test-operator-session-token-1234567890',
+            p_header: expect.objectContaining({
+                fitting_charge: 0,
+                delivery_charge: 0,
+                discount: 0,
+                advance_value: 80,
+                created_by_user_id: 12,
+            }),
+            p_items: expect.arrayContaining([expect.objectContaining({ item_name: 'Desk', rate: 10000 })]),
+        }));
     });
 
     it('blocks read-only auditors from writing and scopes salespersons strictly to their own quotations', async () => {

@@ -3264,9 +3264,11 @@ async function runReplicationCycle(options = {}) {
 // Failover Recovery Records Drain & Validation (Directives 4 & 5)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Payment ledger entries MUST NOT be replayed via raw INSERT outside the atomic payment RPC;
+// staged make_order_payments rows are explicitly quarantined for manual financial reconciliation.
 const APPROVED_RECOVERY_ENTITIES = new Set([
     'make_orders', 'make_order_items', 'make_order_parts', 'make_order_updates',
-    'make_order_payments', 'make_order_approvals', 'make_order_versions', 'make_order_alteration_log',
+    'make_order_approvals', 'make_order_versions', 'make_order_alteration_log',
     'make_costing_requests', 'make_costing_request_items',
     'make_products', 'make_product_categories', 'make_product_specifications',
     'make_product_sizes', 'make_product_colors'
@@ -3368,6 +3370,20 @@ async function drainFailoverRecoveryRecords({ supabaseClient, pgClient, failover
     const errors = [];
 
     for (const record of sorted) {
+        if (record && record.entity_type === 'make_order_payments') {
+            const reason = 'MANUAL_FINANCIAL_RECONCILIATION_REQUIRED: Staged make_order_payments failover records cannot be raw-inserted outside the atomic payment RPC.';
+            console.warn(`[NAS-Recovery] Quarantining payment record ${record.operation_id}: ${reason}`);
+            await supabaseClient
+                .from('failover_recovery_records')
+                .update({
+                    recovery_status: 'quarantined',
+                    quarantine_reason: reason,
+                    updated_at: new Date().toISOString()
+                })
+                .eq('operation_id', record.operation_id);
+            quarantinedCount++;
+            continue;
+        }
         const validation = validateFailoverRecord(record, failoverEpoch);
         if (!validation.valid) {
             console.warn(`[NAS-Recovery] Quarantining record ${record.operation_id}: ${validation.reason}`);

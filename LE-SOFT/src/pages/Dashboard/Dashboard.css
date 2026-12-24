@@ -178,6 +178,7 @@
     flex: 1;
     overflow: hidden;
     align-self: center;
+    margin: 0;
 }
 
 .window-controls {

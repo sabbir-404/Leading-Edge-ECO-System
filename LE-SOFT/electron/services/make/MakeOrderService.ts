@@ -12,6 +12,7 @@
  */
 
 import { supabase } from '../../supabase';
+import { randomUUID } from 'crypto';
 import { MakePricingService, PricingItem, PricingOverride, round2 } from './MakePricingService';
 import { MakeVersionService } from './MakeVersionService';
 import { MakeSearchService } from './MakeSearchService';
@@ -92,6 +93,11 @@ export class MakeOrderService {
     /**
      * Generates a canonical, human-readable order number: MAKE-YYYY-XXXXXX
      */
+    private static quoteFilterValue(value: unknown): string {
+        const cleaned = String(value ?? '').replace(/[\0\r\n]/g, '').trim();
+        return `"${cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    }
+
     public static generateOrderNumber(): string {
         const year = new Date().getFullYear();
         const randomNum = Math.floor(100000 + Math.random() * 900000);
@@ -216,10 +222,11 @@ export class MakeOrderService {
         // 2. Phone exact normalized match
         const normPhone = this.normalizePhoneNumber(customerPhone);
         if (normPhone && normPhone.length >= 7) {
+            const rawTrimmedPhone = customerPhone?.trim() || normPhone;
             const { data: byPhone } = await supabase
                 .from('billing_customers')
                 .select('id, name, phone, email')
-                .or(`phone.eq.${normPhone},phone.eq.${customerPhone?.trim()}`)
+                .or(`phone.eq.${this.quoteFilterValue(normPhone)},phone.eq.${this.quoteFilterValue(rawTrimmedPhone)}`)
                 .limit(1)
                 .maybeSingle();
 
@@ -479,66 +486,36 @@ export class MakeOrderService {
             }
         }
 
-        // 0.1 Idempotency check BEFORE any writes (prevents duplicate submissions on retries/double-clicks)
-        const idempotencyKey = String(input.idempotency_key || input.outbox_operation_id || '').trim() || null;
-        if (idempotencyKey) {
-            try {
-                const { data: existingOrder, error: idemErr } = await supabase
-                    .from('make_orders')
-                    .select('id, order_number')
-                    .eq('outbox_operation_id', idempotencyKey)
-                    .maybeSingle();
-
-                if (idemErr && this.isTransientNetworkError(idemErr)) {
-                    return {
-                        success: false,
-                        retryable: true,
-                        idempotency_key: idempotencyKey,
-                        error: `Database unreachable while checking order submission state: ${idemErr.message}`
-                    };
-                }
-
-                if (!idemErr && existingOrder?.id) {
-                    const { data: existingItems } = await supabase
-                        .from('make_order_items')
-                        .select('id, product_name')
-                        .eq('order_id', existingOrder.id);
-                    return {
-                        success: true,
-                        id: existingOrder.id,
-                        order_number: existingOrder.order_number,
-                        items: existingItems || [],
-                        deduplicated: true,
-                        idempotency_key: idempotencyKey
-                    };
-                }
-            } catch (idemCatchErr: any) {
-                if (this.isTransientNetworkError(idemCatchErr)) {
-                    return {
-                        success: false,
-                        retryable: true,
-                        idempotency_key: idempotencyKey,
-                        error: `Database unreachable while verifying order idempotency: ${idemCatchErr?.message || 'Network error'}`
-                    };
-                }
-                console.warn('[MakeOrderService] Idempotency pre-check skipped:', idemCatchErr?.message || idemCatchErr);
-            }
+        // The stable key is required by the database transaction. Never infer
+        // successful creation from an outbox text key or a best-effort read.
+        const suppliedKey = String(input.idempotency_key || input.outbox_operation_id || '').trim();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(suppliedKey)) {
+            return { success: false, error: 'A valid order request key is required. Reopen the order form and try again.' };
         }
+        const idempotencyKey = suppliedKey;
 
         // Pre-fetch product catalog pricing, active flag & discount limits if items have product_id
-        const productIds = (input.items || []).map(it => it.product_id).filter(Boolean) as number[];
+        const productIds = Array.from(new Set((input.items || []).map(it => it.product_id).filter(Boolean).map(Number)));
         let productsMap: Record<number, any> = {};
         if (productIds.length > 0) {
             try {
-                const { data: dbProds } = await supabase
+                const { data: dbProds, error: dbProdsErr } = await supabase
                     .from('make_products')
                     .select('id, product_code, product_name, is_active, cost_price, sale_price, max_discount_type, max_discount_value')
                     .in('id', productIds);
+                if (dbProdsErr) {
+                    return { success: false, retryable: true, error: 'Unable to verify catalog pricing rules right now. Please try again.' };
+                }
                 if (dbProds && dbProds.length > 0) {
                     productsMap = Object.fromEntries(dbProds.map((p: any) => [p.id, p]));
                 }
             } catch (err) {
                 console.warn('[MakeOrderService] Could not prefetch product discount rules:', err);
+                return { success: false, retryable: true, error: 'Unable to verify catalog pricing rules right now. Please try again.' };
+            }
+            const missingProd = (input.items || []).find(it => it.product_id && !productsMap[Number(it.product_id)]);
+            if (missingProd) {
+                return { success: false, error: `Referenced catalog product #${missingProd.product_id} was not found.` };
             }
         }
 
@@ -548,15 +525,13 @@ export class MakeOrderService {
             return { success: false, error: attrValidation.error };
         }
 
-        // Enrich items with product rules if not already present on the item
+        // Enrich catalog items strictly from DB product rules (never let client max_discount_* override catalog caps)
         const enrichedItems = input.items.map(it => {
-            const dbProd = it.product_id ? productsMap[it.product_id] : null;
+            const dbProd = it.product_id ? productsMap[Number(it.product_id)] : null;
             return {
                 ...it,
-                max_discount_type: it.max_discount_type || dbProd?.max_discount_type || null,
-                max_discount_value: it.max_discount_value !== undefined && it.max_discount_value !== null && it.max_discount_value !== ''
-                    ? it.max_discount_value
-                    : (dbProd?.max_discount_value ?? null)
+                max_discount_type: dbProd ? (dbProd.max_discount_type || null) : (it.max_discount_type || null),
+                max_discount_value: dbProd ? (dbProd.max_discount_value ?? null) : (it.max_discount_value ?? null),
             };
         });
 
@@ -606,20 +581,9 @@ export class MakeOrderService {
             return { success: false, error: payment.error };
         }
 
-        // Deterministically resolve customer
-        let resolvedCustId: number | null = null;
-        if (input.customer_id || input.customer_phone || input.customer_name) {
-            const resolved = await this.resolveOrCreateCustomer({
-                customerId: input.customer_id ? Number(input.customer_id) : undefined,
-                customerName: input.customer_name,
-                customerPhone: input.customer_phone,
-                customerEmail: input.customer_email,
-                shippingAddress: input.shipping_address
-            });
-            if (resolved) {
-                resolvedCustId = resolved.id;
-            }
-        }
+        // Customer resolution/creation is performed inside the same database
+        // transaction as the order, items and optional initial payment.
+        const resolvedCustId = input.customer_id ? Number(input.customer_id) : null;
 
         const isAdminUser = ['admin', 'superadmin', 'manager'].includes((actorSession.role || '').toLowerCase().trim());
         let effectiveSalesmanId: number | null = null;
@@ -630,9 +594,11 @@ export class MakeOrderService {
             effectiveSalesmanId = actorSession.userId || (input.salesman_id ? Number(input.salesman_id) : null);
         }
 
+        // A retry must send the same order number as the original request.
+        // The full request UUID fits the existing 50-character order number column.
         const orderNumber = (input.order_number && input.order_number.trim())
             ? input.order_number.trim()
-            : await this.generateUniqueOrderNumber();
+            : `MAKE-${idempotencyKey}`;
         const totalQty = input.items.reduce((sum, item) => sum + (Number(item.quantity) || 1), 0);
         let initialStatus = effectiveSalesmanId ? 'Pending Approval' : 'Placed';
         const isApproved = !effectiveSalesmanId;
@@ -670,7 +636,7 @@ export class MakeOrderService {
             items: pricing.items
         };
 
-        // 2. Insert order header
+        // 2. Prepare order and items for one session-authenticated database transaction.
         const orderHeaderPayload: Record<string, any> = {
             order_number: orderNumber,
             furniture_name: input.furniture_name.trim(),
@@ -712,86 +678,16 @@ export class MakeOrderService {
             admin_approval_status: contains2331 ? 'pending_review' : 'none',
             custom_details: customDetails,
             approval_status: initialApprovalStatus,
-            current_version: 1,
-            created_at: new Date().toISOString()
+            current_version: 1
         };
 
         if (input.reference_bill_no && input.reference_bill_no.trim()) {
             orderHeaderPayload.reference_bill_no = input.reference_bill_no.trim();
         }
-        if (idempotencyKey) {
-            orderHeaderPayload.outbox_operation_id = idempotencyKey;
-        }
+        orderHeaderPayload.outbox_operation_id = idempotencyKey;
 
-        let { data: createdOrder, error: orderErr } = await supabase
-            .from('make_orders')
-            .insert(orderHeaderPayload)
-            .select('id, order_number')
-            .single();
-
-        // Recover gracefully if a concurrent retry hit the unique index on outbox_operation_id (PostgreSQL 23505)
-        if (orderErr && idempotencyKey && (orderErr.code === '23505' || /outbox_operation_id|duplicate key/i.test(orderErr.message || ''))) {
-            const { data: existingOrder } = await supabase
-                .from('make_orders')
-                .select('id, order_number')
-                .eq('outbox_operation_id', idempotencyKey)
-                .maybeSingle();
-            if (existingOrder?.id) {
-                const { data: existingItems } = await supabase
-                    .from('make_order_items')
-                    .select('id, product_name')
-                    .eq('order_id', existingOrder.id);
-                return {
-                    success: true,
-                    id: existingOrder.id,
-                    order_number: existingOrder.order_number,
-                    items: existingItems || [],
-                    deduplicated: true,
-                    idempotency_key: idempotencyKey
-                };
-            }
-        }
-
-        // If insert failed due to missing columns on unmigrated schema, strip them and retry
-        if (orderErr && orderErr.message) {
-            const errMessage = orderErr.message;
-            const optionalCols = [
-                'discount_type', 'discount_value', 'discount_amount', 'final_price', 'reference_bill_no',
-                'money_received', 'amount_due', 'payment_status', 'production_hold', 'hold_reason',
-                'admin_approval_status', 'created_by', 'outbox_operation_id'
-            ];
-            const hasOptionalMissing = optionalCols.some(c => errMessage.includes(c));
-            if (hasOptionalMissing) {
-                console.warn('[MakeOrderService] Detected missing optional column on make_orders, retrying with fallback payload...');
-                const fallbackPayload = { ...orderHeaderPayload };
-                for (const c of optionalCols) {
-                    if (errMessage.includes(c)) {
-                        delete fallbackPayload[c];
-                    }
-                }
-                const retryRes = await supabase
-                    .from('make_orders')
-                    .insert(fallbackPayload)
-                    .select('id, order_number')
-                    .single();
-                createdOrder = retryRes.data;
-                orderErr = retryRes.error;
-            }
-        }
-
-        if (orderErr || !createdOrder) {
-            const retryable = this.isTransientNetworkError(orderErr);
-            return {
-                success: false,
-                retryable,
-                idempotency_key: idempotencyKey,
-                error: `Failed to create order header: ${orderErr?.message || 'Database error'}`
-            };
-        }
-
-        const orderId = createdOrder.id;
-
-        // 3. Insert items with rollback guarantee on failure (strictly using role-sanitized pricing items)
+        // Build the exact item rows before the write; the database function
+        // discards caller-supplied order IDs and binds each row transactionally.
         const itemsPayload = input.items.map((rawItem, idx) => {
             const roleSanitizedItem = rolePricing.sanitizedItems[idx] || {};
             const calculatedItem = pricing.items[idx] || {};
@@ -812,7 +708,7 @@ export class MakeOrderService {
                     : (dbProd && dbProd.cost_price === null ? null : 0.00));
 
             return {
-                order_id: orderId,
+                order_id: 0,
                 requestion_item_id: (item as any).requestion_item_id ? Number((item as any).requestion_item_id) : null,
                 product_id: item.product_id || null,
                 spec_id: item.spec_id || null,
@@ -844,48 +740,92 @@ export class MakeOrderService {
             };
         });
 
-        let { data: insertedItems, error: itemsErr } = await supabase
-            .from('make_order_items')
-            .insert(itemsPayload)
-            .select('id, product_name');
+        const collectedItemNotes = input.items
+            .map((it, idx) => {
+                const note = it.designer_notes || (it as any).custom_notes;
+                return note ? `Item #${idx + 1} (${it.product_name}): ${note}` : null;
+            })
+            .filter(Boolean);
+        let baseTimelineNote = effectiveSalesmanId ? 'Order created, awaiting salesperson approval' : 'Order placed and approved';
+        if (payment.productionHold) {
+            baseTimelineNote += ` [PRODUCTION HOLD: Outstanding balance of ৳${payment.amountDue.toLocaleString()} due]`;
+        }
+        const finalTimelineNote = (collectedItemNotes.length > 0
+            ? `${baseTimelineNote} [Item Notes: ${collectedItemNotes.join('; ')}]`
+            : baseTimelineNote).slice(0, 4000);
 
-        // Schema compatibility fallback:
-        if (itemsErr && (itemsErr.code === '42703' || (itemsErr.message && /column.*does not exist/i.test(itemsErr.message)))) {
-            console.warn('[MakeOrderService] Detected missing column on make_order_items insert:', itemsErr.message, 'Retrying with schema-compatible payload...');
-            const missingColMatch = itemsErr.message.match(/column (?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+) does not exist/i);
-            const missingCol = missingColMatch ? missingColMatch[1] : null;
+        const operatorSessionToken = SessionManager.getOperatorSessionToken();
+        if (!operatorSessionToken) {
+            return { success: false, idempotency_key: idempotencyKey, error: 'A verified TrueNAS operator session is required to create an order.' };
+        }
+        const methodAliases: Record<string, string> = {
+            CASH: 'CASH',
+            'BANK TRANSFER': 'BANK_TRANSFER',
+            'BANK TRANSFER / EFT': 'BANK_TRANSFER',
+            'BANK TRANSFER / WIRE': 'BANK_TRANSFER',
+            BANK_TRANSFER: 'BANK_TRANSFER',
+            BKASH: 'BKASH',
+            NAGAD: 'NAGAD',
+            CHEQUE: 'CHEQUE',
+            CARD: 'CARD',
+            'POS / CARD': 'CARD',
+            'POS / CREDIT CARD': 'CARD',
+            'CREDIT / DEBIT CARD': 'CARD',
+            OTHER: 'OTHER'
+        };
+        const rawInitialMethod = String((input as any).initial_payment_method || 'CASH').trim().toUpperCase();
+        const normalizedInitialMethod = methodAliases[rawInitialMethod];
+        if (!normalizedInitialMethod) {
+            return { success: false, idempotency_key: idempotencyKey, error: 'Choose a supported initial payment method.' };
+        }
+        const initialAttUrl = String((input as any).initial_payment_attachment_url || '').trim() || null;
+        const initialAttName = String((input as any).initial_payment_attachment_name || '').trim().slice(0, 255) || null;
+        if (initialAttUrl && (initialAttUrl.length > 2048 || /^\s*(data:|javascript:|vbscript:|file:)/i.test(initialAttUrl))) {
+            return { success: false, idempotency_key: idempotencyKey, error: 'Invalid payment reference attachment URL.' };
+        }
+        const initialReference = String((input as any).initial_payment_reference || input.reference_bill_no || 'INITIAL_PAYMENT').trim().slice(0, 100);
+        const initialNotes = String((input as any).initial_payment_notes || 'Initial payment recorded at order placement').trim().slice(0, 1000);
 
-            const compatiblePayload = itemsPayload.map(rawItem => {
-                const sanitized: any = { ...rawItem };
-                if (missingCol && missingCol in sanitized) {
-                    delete sanitized[missingCol];
-                } else {
-                    delete sanitized.designer_notes;
-                    delete sanitized.technical_drawing_url;
-                    delete sanitized.pdf_urls;
-                    delete sanitized.max_discount_type;
-                    delete sanitized.max_discount_value;
-                    delete sanitized.discount_type;
-                    delete sanitized.discount_value;
-                    delete sanitized.discount_amount;
-                    delete sanitized.final_item_price;
-                }
-                return sanitized;
-            });
-
-            const retryRes = await supabase
-                .from('make_order_items')
-                .insert(compatiblePayload)
-                .select('id, product_name');
-            insertedItems = retryRes.data;
-            itemsErr = retryRes.error;
+        const baseRpcArgs: Record<string, any> = {
+            p_session_token: operatorSessionToken,
+            p_order: orderHeaderPayload,
+            p_items: itemsPayload,
+            p_initial_amount: payment.moneyReceived.toFixed(2),
+            p_initial_method: normalizedInitialMethod,
+            p_initial_reference: initialReference,
+            p_initial_notes: initialNotes,
+            p_order_idempotency_key: idempotencyKey,
+            p_payment_idempotency_key: payment.moneyReceived > 0 ? idempotencyKey : null,
+            p_assign_salesperson: true,
+            p_assigned_salesman_id: effectiveSalesmanId,
+            p_order_note: finalTimelineNote
+        };
+        const rpcArgsWithAttachment = initialAttUrl
+            ? { ...baseRpcArgs, p_initial_attachment_url: initialAttUrl, p_initial_attachment_name: initialAttName }
+            : baseRpcArgs;
+        let { data: createResult, error: createErr } = await supabase.rpc('le_make_desktop_create_order', rpcArgsWithAttachment);
+        if (createErr && !initialAttUrl && String(createErr.code || '') === 'PGRST202') {
+            ({ data: createResult, error: createErr } = await supabase.rpc('le_make_desktop_create_order', baseRpcArgs));
+        }
+        if (createErr || !createResult?.success || !createResult?.id) {
+            const err = createErr || { message: 'Database rejected the order request.' };
+            return {
+                success: false,
+                retryable: this.isTransientNetworkError(err),
+                idempotency_key: idempotencyKey,
+                error: `Failed to create order: ${err.message || 'Database error'}`
+            };
         }
 
-        if (itemsErr) {
-            // ATOMIC ROLLBACK: Remove orphaned order header
-            console.error('[MakeOrderService] Items insertion failed. Rolling back order header:', itemsErr.message);
-            await supabase.from('make_orders').delete().eq('id', orderId);
-            return { success: false, error: `Order creation rolled back due to item insertion error: ${itemsErr.message}` };
+        const orderId = Number(createResult.id);
+        const persistedOrderNumber = String(createResult.order_number || orderNumber);
+        const { data: insertedItems, error: reloadItemsError } = await supabase
+            .from('make_order_items')
+            .select('id, product_name')
+            .eq('order_id', orderId)
+            .order('id', { ascending: true });
+        if (reloadItemsError) {
+            console.warn('[MakeOrderService] Order was committed but its item IDs could not be reloaded:', reloadItemsError.message);
         }
 
         const requestionItemIds = Array.from(new Set(input.items
@@ -904,69 +844,6 @@ export class MakeOrderService {
                 console.warn('[MakeOrderService] Could not mark linked costing request item ordered:', err?.message || err);
             }
         }
-
-        // 3.5 Record initial payment into make_order_payments if money received
-        if (payment.moneyReceived > 0) {
-            try {
-                const initRef = input.reference_bill_no || 'INITIAL_PAYMENT';
-                // Idempotency check: check if initial payment for this order already exists
-                const { data: existingInit } = await supabase
-                    .from('make_order_payments')
-                    .select('id, amount')
-                    .eq('order_id', orderId)
-                    .eq('reference', initRef)
-                    .maybeSingle();
-
-                if (!existingInit) {
-                    const { error: payErr } = await supabase.from('make_order_payments').insert({
-                        order_id: orderId,
-                        amount: payment.moneyReceived,
-                        payment_method: 'CASH',
-                        reference: initRef,
-                        notes: 'Initial payment recorded at order placement',
-                        received_by: actorSession.fullName || actorSession.username || 'System'
-                    });
-
-                    if (payErr) {
-                        const tableMissing = payErr.code === '42P01' || /relation.*does not exist/i.test(payErr.message);
-                        if (!tableMissing) {
-                            console.error('[MakeOrderService] Could not insert initial payment record into make_order_payments:', payErr.message);
-                            // ATOMIC ROLLBACK: Remove order items and header to prevent inconsistent state
-                            await supabase.from('make_order_items').delete().eq('order_id', orderId);
-                            await supabase.from('make_orders').delete().eq('id', orderId);
-                            return { success: false, error: `Failed to persist initial payment in payment ledger: ${payErr.message}` };
-                        }
-                    }
-                }
-            } catch (payErr: any) {
-                console.error('[MakeOrderService] Exception persisting initial payment record into make_order_payments:', payErr);
-                await supabase.from('make_order_items').delete().eq('order_id', orderId);
-                await supabase.from('make_orders').delete().eq('id', orderId);
-                return { success: false, error: `Failed to persist initial payment: ${payErr?.message || 'Database error'}` };
-            }
-        }
-
-        // 4. Initial timeline update (preserve any item notes in timeline so they are never lost)
-        const collectedItemNotes = input.items
-            .map((it, idx) => {
-                const note = it.designer_notes || (it as any).custom_notes;
-                return note ? `Item #${idx + 1} (${it.product_name}): ${note}` : null;
-            })
-            .filter(Boolean);
-        let baseTimelineNote = effectiveSalesmanId ? 'Order created, awaiting salesperson approval' : 'Order placed and approved';
-        if (payment.productionHold) {
-            baseTimelineNote += ` [PRODUCTION HOLD: Outstanding balance of ৳${payment.amountDue.toLocaleString()} due]`;
-        }
-        const finalTimelineNote = collectedItemNotes.length > 0
-            ? `${baseTimelineNote} [Item Notes: ${collectedItemNotes.join('; ')}]`
-            : baseTimelineNote;
-
-        await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: initialStatus,
-            note: finalTimelineNote,
-            updated_by: `${actorSession.fullName || actorSession.username} (${actorSession.role})`
-        });
 
         // 5. Notify salesman if assigned
         if (effectiveSalesmanId) {
@@ -1070,8 +947,10 @@ export class MakeOrderService {
         return {
             success: true,
             id: orderId,
-            order_number: orderNumber,
+            order_number: persistedOrderNumber,
             items: insertedItems || [],
+            deduplicated: Boolean(createResult.replayed),
+            idempotency_key: idempotencyKey,
             unassociatedUploads: failedAssociations.length > 0 ? failedAssociations : undefined
         };
     }
@@ -1100,375 +979,65 @@ export class MakeOrderService {
             return { success: false, error: 'Forbidden: Read-only users cannot approve MAKE orders.' };
         }
 
-        // 1b. Fetch live order
-        const { data: order, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('*')
-            .eq('id', orderId)
-            .maybeSingle();
-
-        if (fetchErr || !order) {
-            return { success: false, error: 'Order not found.' };
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) {
+            return { success: false, error: 'A verified staff session is required to approve a MAKE order.' };
         }
 
-        // 1c. Terminal state, salesperson ownership, and optimistic concurrency checks
-        if (this.isCancelledOrder(order)) {
-            return { success: false, error: 'Cannot approve a cancelled order.' };
-        }
-        if (this.isSalespersonRole(actorRoleNorm) && order.salesman_id && Number(order.salesman_id) !== Number(actorSession.userId)) {
-            return { success: false, error: 'Forbidden: Salespersons can only approve their own orders.' };
-        }
-        const concurrency = this.checkOptimisticConcurrency(order, expectedUpdatedAt, expectedVersion);
-        if (!concurrency.ok) {
-            return {
-                success: false,
-                conflict: true,
-                current_updated_at: concurrency.current_updated_at,
-                current_version: concurrency.current_version,
-                error: concurrency.error
-            };
-        }
-
-        const isAdminActor = ['admin', 'superadmin', 'manager'].includes(actorRoleNorm);
-        const canAuthorizePricingOverride = isAdminActor || Boolean(
-            actorSession.permissions?.['make_pricing_override'] || actorSession.permissions?.['pricing_override']
-        );
-
-        // Bind override actor authoritatively from server session (never trust renderer-forged authorizedBy)
+        const actorName = actorSession.fullName || actorSession.username;
         const normalizedOverride: PricingOverride | null = override
             ? {
                 ...override,
-                authorizedBy: actorSession.fullName || actorSession.username,
+                authorizedBy: actorName,
                 timestamp: override.timestamp || new Date().toISOString()
             }
             : null;
 
-        const isLossMaking = order.sale_price !== null && order.sale_price !== undefined &&
-            Number(order.sale_price) < Number(order.cost_price || 0);
-
-        if (isLossMaking && normalizedOverride && !canAuthorizePricingOverride) {
-            return {
-                success: false,
-                error: 'Forbidden: Only Administrators or Managers can authorize a pricing override on a loss-making order.'
-            };
-        }
-
-        // 2. Validate pricing rules (sale_price >= cost_price)
-        const pricingValidation = MakePricingService.validateApprovalPricing(
-            Number(order.cost_price || 0),
-            order.sale_price !== null ? Number(order.sale_price) : null,
-            normalizedOverride
-        );
-
-        if (!pricingValidation.allowed) {
-            return { success: false, error: pricingValidation.error };
-        }
-
-        // 2.3 Product 2331 / Quarantined Pricing Review Gate
-        let has2331PricingReview = (order.furniture_name || '').includes('2331') ||
-                                   (order.description || '').includes('2331') ||
-                                   order.approval_status === 'pending_pricing_review' ||
-                                   (order.hold_reason && order.hold_reason.includes('2331')) ||
-                                   order.custom_details?.pricing_review_product === '2331' ||
-                                   order.custom_details?.pricing_review_required === true;
-
-        if (!has2331PricingReview) {
-            try {
-                const { data: orderItems } = await supabase
-                    .from('make_order_items')
-                    .select('id, product_id, product_name')
-                    .eq('order_id', orderId);
-
-                if (orderItems && orderItems.length > 0) {
-                    has2331PricingReview = orderItems.some((it: any) =>
-                        (it.product_name || '').includes('2331') ||
-                        (it as any).product_code === '2331'
-                    );
-                    if (!has2331PricingReview) {
-                        const prodIds = orderItems.map((it: any) => it.product_id).filter(Boolean);
-                        if (prodIds.length > 0) {
-                            const { data: prods } = await supabase
-                                .from('make_products')
-                                .select('id, product_code')
-                                .in('id', prodIds);
-                            if (prods && prods.some((p: any) => p.product_code === '2331')) {
-                                has2331PricingReview = true;
-                            }
-                        }
-                    }
-                }
-            } catch (err) {
-                console.warn('[MakeOrderService] Could not check order items for 2331 review:', err);
-            }
-        }
-
-        let effectiveVerifiedCost = Number(order.cost_price || 0);
-
-        if (has2331PricingReview) {
-            const isPricingReviewResolved = order.admin_approval_status === 'approved' && !order.production_hold && order.approval_status !== 'pending_pricing_review';
-            if (!isPricingReviewResolved) {
-                if (!isAdminActor) {
-                    return {
-                        success: false,
-                        error: 'Cannot approve order containing Product 2331 while its pricing review remains unresolved. Administrative pricing approval is required.'
-                    };
-                }
-                if (!override || !override.overrideReason || !override.overrideReason.trim()) {
-                    return {
-                        success: false,
-                        error: 'Product 2331 requires an authorized administrative override with an explicit reason to resolve its pricing review before approval.'
-                    };
-                }
-
-                // Check 3: A reason alone must not authorize production when actual manufacturing cost is unknown.
-                // Require a verified cost or an authorized per-order cost snapshot (> 0).
-                const costSnapshot = Number(override?.verifiedCost ?? override?.authorizedCostSnapshot ?? override?.costSnapshot);
-                const hasKnownCost = effectiveVerifiedCost > 0;
-                const hasValidSnapshot = !isNaN(costSnapshot) && costSnapshot > 0;
-
-                if (!hasKnownCost && !hasValidSnapshot) {
-                    return {
-                        success: false,
-                        error: 'A reason alone cannot authorize production for Product 2331 while manufacturing cost is unknown. A verified cost or authorized per-order cost snapshot (> 0) is required.'
-                    };
-                }
-                if (hasValidSnapshot) {
-                    effectiveVerifiedCost = costSnapshot;
-                }
-            }
-        }
-
-        // 2.5 Outstanding balance & Admin approval enforcement
-        const dueAmount = Number(order.amount_due || 0);
-        const hasAdminApproval = order.admin_approval_status === 'approved';
-
-        if ((dueAmount > 0 || order.production_hold) && !isAdminActor && !hasAdminApproval) {
-            return {
-                success: false,
-                error: `Cannot start processing order with outstanding balance (৳${dueAmount.toLocaleString()}). Submit a Request for Admin Review.`
-            };
-        }
-
-        const actorName = actorSession.fullName || actorSession.username;
-        const actorRole = actorSession.role;
-        const actorId = actorSession.userId || (actorSession as any).id;
-        const verifiedOverrideReason = override?.overrideReason?.trim() || '';
-        const approvalVersion = Math.max(1, Number(order.current_version) || 1);
-
-        // 3. Create or reuse the exact pending revision snapshot.
-        const versionResult = await MakeVersionService.createSnapshot({
-            orderId,
-            versionNumber: approvalVersion,
-            changeReason: verifiedOverrideReason
-                ? `Initial approval (Pricing override: ${verifiedOverrideReason})`
-                : 'Initial order approval by salesperson',
-            actorName,
-            actorRole
+        const { data, error } = await supabase.rpc('le_make_desktop_approve_order', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_version_number: expectedVersion ?? null,
+            p_comments: notes?.trim() || null,
+            p_override: normalizedOverride,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
         });
 
-        if (!versionResult.success) {
-            return { success: false, error: `Failed to create version snapshot: ${versionResult.error}` };
-        }
-
-        // 4. Record formal approval in make_order_approvals
-        const approvalAuditNotes = has2331PricingReview
-            ? `Product 2331 override approved with verified cost ৳${effectiveVerifiedCost.toLocaleString()} by ${actorName} (${actorRole}). Reason: ${verifiedOverrideReason}`
-            : (notes || verifiedOverrideReason || 'Order approved and placed into factory queue');
-
-        const approvalAudit = await MakeVersionService.recordApprovalAudit({
-            orderId,
-            versionNumber: approvalVersion,
-            action: 'approved',
-            actedBy: actorName,
-            userRole: actorRole,
-            notesOrReason: approvalAuditNotes
-        });
-        if (!approvalAudit.success) {
-            return { success: false, error: `Failed to record approval audit: ${approvalAudit.error || 'unknown database error'}` };
-        }
-
-        // 5. Update make_orders table atomically
-        const approvalNowIso = new Date().toISOString();
-        const updatePayload: Record<string, any> = {
-            status: 'Placed',
-            approval_status: 'sales_approved',
-            is_approved: true,
-            approved_version: approvalVersion,
-            approved_by: actorName,
-            approved_at: approvalNowIso,
-            updated_at: approvalNowIso
-        };
-        if (isLossMaking && normalizedOverride && verifiedOverrideReason) {
-            updatePayload.custom_details = {
-                ...(order.custom_details || {}),
-                pricing_override: {
-                    actor_id: actorId,
-                    actor_name: actorName,
-                    actor_role: actorRole,
-                    timestamp: approvalNowIso,
-                    reason: verifiedOverrideReason,
-                    cost_price: Number(order.cost_price || 0),
-                    sale_price: Number(order.sale_price || 0),
-                    margin_delta: round2(Number(order.sale_price || 0) - Number(order.cost_price || 0))
-                }
-            };
-        }
-        if (has2331PricingReview) {
-            updatePayload.admin_approval_status = 'approved';
-            updatePayload.production_hold = false;
-            updatePayload.admin_approval_decision_by = `${actorName} (${actorRole})`;
-            updatePayload.admin_approval_decision_at = approvalNowIso;
-            updatePayload.admin_approval_notes = verifiedOverrideReason;
-            if (effectiveVerifiedCost > 0) {
-                updatePayload.cost_price = effectiveVerifiedCost;
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') {
+                return {
+                    success: false,
+                    conflict: true,
+                    error: msg || 'Conflict: Order was modified by another user during approval. Refresh and retry.'
+                };
             }
-            updatePayload.custom_details = {
-                ...(updatePayload.custom_details || order.custom_details || {}),
-                pricing_review_required: true,
-                pricing_review_status: 'RESOLVED_BY_OVERRIDE',
-                pricing_review_override: {
-                    actor_id: actorId,
-                    actor_name: actorName,
-                    actor_role: actorRole,
-                    timestamp: approvalNowIso,
-                    reason: verifiedOverrideReason,
-                    decision: 'override_approved',
-                    product_code: '2331',
-                    verified_cost: effectiveVerifiedCost,
-                    cost_snapshot: effectiveVerifiedCost
-                }
-            };
-        }
-
-        let approveQuery: any = supabase
-            .from('make_orders')
-            .update(updatePayload)
-            .eq('id', orderId);
-        if (expectedUpdatedAt && typeof approveQuery.eq === 'function') {
-            approveQuery = approveQuery.eq('updated_at', expectedUpdatedAt);
-            if (typeof approveQuery.select === 'function') {
-                approveQuery = approveQuery.select('id');
+            if (code === '42501') {
+                return { success: false, error: msg || 'Forbidden: your current staff session cannot approve this order.' };
             }
-        }
-        const approveRes = await approveQuery;
-        const updErr = approveRes?.error;
-
-        if (!updErr && expectedUpdatedAt && Array.isArray(approveRes?.data) && approveRes.data.length === 0) {
-            return {
-                success: false,
-                conflict: true,
-                error: 'Conflict: Order was modified by another user during approval. Refresh and retry.'
-            };
-        }
-
-        if (updErr) {
-            return { success: false, error: updErr.message };
-        }
-
-        // Write dedicated alteration audit trail for any authorized pricing override
-        if ((isLossMaking || has2331PricingReview) && verifiedOverrideReason) {
-            try {
-                await supabase.from('make_order_alteration_log').insert({
-                    order_id: orderId,
-                    order_number: order.order_number || '',
-                    altered_by: actorName,
-                    user_role: actorRole,
-                    action_type: has2331PricingReview ? 'pricing_review_override' : 'pricing_override',
-                    field_name: has2331PricingReview ? 'pricing_review_override' : 'pricing_override',
-                    old_value: `Cost ৳${Number(order.cost_price || 0)}, Sale ৳${order.sale_price ?? 'NULL'}`,
-                    new_value: has2331PricingReview
-                        ? `Verified Cost ৳${effectiveVerifiedCost} (Approved by ${actorName})`
-                        : `Loss override authorized by ${actorName} (${actorRole})`,
-                    reason: verifiedOverrideReason,
-                    altered_at: approvalNowIso
-                });
-            } catch (auditErr) {
-                console.warn('[MakeOrderService] Could not record pricing override alteration audit:', auditErr);
+            if (code === 'P0002') {
+                return { success: false, error: 'Order not found.' };
             }
-        }
-
-        // Snapshot verified item unit cost(s) to make_order_items (column: item_cost_price)
-        if (has2331PricingReview && effectiveVerifiedCost > 0) {
-            try {
-                const { data: orderItems } = await supabase
-                    .from('make_order_items')
-                    .select('id, product_id, product_name, quantity, item_cost_price')
-                    .eq('order_id', orderId);
-                const rows = orderItems || [];
-                if (rows.length === 1) {
-                    const qty = Math.max(1, Number(rows[0].quantity) || 1);
-                    const unitCost = round2(effectiveVerifiedCost / qty);
-                    await supabase
-                        .from('make_order_items')
-                        .update({ item_cost_price: unitCost })
-                        .eq('id', rows[0].id);
-                } else if (rows.length > 1) {
-                    // Distribute verified cost only to unpriced/2331 item(s) when unambiguous
-                    const { data: prod2331Rows } = await supabase
-                        .from('make_products')
-                        .select('id')
-                        .eq('product_code', '2331');
-                    const prod2331Ids = new Set((prod2331Rows || []).map((p: any) => Number(p.id)));
-                    const isItem2331 = (it: any) =>
-                        prod2331Ids.has(Number(it.product_id)) ||
-                        String(it.product_name || '').includes('2331');
-
-                    const targetItems = rows.filter(isItem2331);
-                    const otherPricedTotal = rows
-                        .filter((it: any) => !isItem2331(it))
-                        .reduce((sum: number, it: any) => {
-                            const c = Number(it.item_cost_price);
-                            return sum + (Number.isFinite(c) && c > 0 ? c * (Number(it.quantity) || 1) : 0);
-                        }, 0);
-
-                    if (targetItems.length === 1) {
-                        const qty = Math.max(1, Number(targetItems[0].quantity) || 1);
-                        const remainingCost = Math.max(0, round2(effectiveVerifiedCost - otherPricedTotal));
-                        if (remainingCost > 0) {
-                            await supabase
-                                .from('make_order_items')
-                                .update({ item_cost_price: round2(remainingCost / qty) })
-                                .eq('id', targetItems[0].id);
-                        }
-                    } else if (targetItems.length > 1 && otherPricedTotal === 0) {
-                        const totalTargetQty = targetItems.reduce((s: number, it: any) => s + Math.max(1, Number(it.quantity) || 1), 0);
-                        const sharedUnitCost = round2(effectiveVerifiedCost / Math.max(1, totalTargetQty));
-                        for (const ti of targetItems) {
-                            await supabase
-                                .from('make_order_items')
-                                .update({ item_cost_price: sharedUnitCost })
-                                .eq('id', ti.id);
-                        }
-                    }
-                }
-            } catch (itemErr) {
-                console.warn('[MakeOrderService] Could not snapshot item_cost_price:', itemErr);
+            if (code === '22023') {
+                return { success: false, error: msg || 'Order cannot be approved with the supplied details or pricing state.' };
             }
+            return { success: false, error: msg || 'Order approval service is temporarily unavailable.' };
         }
 
-        // 6. Record in timeline updates
-        await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: 'Placed',
-            note: has2331PricingReview
-                ? `Order approved with administrative pricing override and verified cost ৳${effectiveVerifiedCost.toLocaleString()} by ${actorName} (${actorRole}). Reason: ${verifiedOverrideReason}`
-                : `Order approved by ${actorName} (${actorRole})`,
-            updated_by: `${actorName} (${actorRole})`
-        });
-
-        // 7. Notify designer that order was approved
-        if (order.designer_name) {
+        // Best-effort post-commit notification to designer (never alters order/ledger state)
+        if (data.designer_name) {
             try {
                 const { data: designer } = await supabase
                     .from('users')
                     .select('id')
-                    .or(`username.eq."${order.designer_name}",full_name.eq."${order.designer_name}"`)
+                    .or(`username.eq.${this.quoteFilterValue(String(data.designer_name))},full_name.eq.${this.quoteFilterValue(String(data.designer_name))}`)
                     .maybeSingle();
 
                 if (designer) {
                     await supabase.from('notifications').insert({
                         title: 'Order Approved for Production',
-                        message: `Order #${order.order_number || order.id} ("${order.furniture_name}") has been approved by ${actorName}.`,
+                        message: `Order #${data.order_number || orderId} ("${data.furniture_name || 'MAKE Order'}") has been approved by ${actorName}.`,
                         recipient_id: designer.id,
                         sender_id: actorSession.userId,
                         action_path: '/make/track',
@@ -1601,34 +1170,13 @@ export class MakeOrderService {
     }): Promise<{ success: boolean; version?: number; totalCostPrice?: number; totalSalePrice?: number | null; conflict?: boolean; current_updated_at?: string | null; current_version?: number | null; error?: string }> {
         const { orderId, costPrice, salePrice, items, actorSession, modificationReason, expectedUpdatedAt, expectedVersion } = params;
 
-        // 1. Fetch current order
-        const { data: current, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('*')
-            .eq('id', orderId)
-            .maybeSingle();
-
-        if (fetchErr) return { success: false, error: `Failed to load order: ${fetchErr.message}` };
-        if (!current) return { success: false, error: 'Order not found' };
-
-        if (this.isCancelledOrder(current)) {
-            return { success: false, error: 'Cannot update pricing or specifications on a cancelled order.' };
+        if (!actorSession || !actorSession.role) {
+            return { success: false, error: 'Authentication session is invalid or missing.' };
         }
-        if (String(current.status || '').trim().toLowerCase() === 'delivered') {
-            return { success: false, error: 'Cannot update pricing or specifications on a delivered order.' };
+        const role = String(actorSession.role || '').toLowerCase().trim();
+        if (this.isReadOnlyRole(role)) {
+            return { success: false, error: 'Forbidden: Read-only users cannot update pricing or specifications.' };
         }
-        const pricingConcurrency = this.checkOptimisticConcurrency(current, expectedUpdatedAt, expectedVersion);
-        if (!pricingConcurrency.ok) {
-            return {
-                success: false,
-                conflict: true,
-                current_updated_at: pricingConcurrency.current_updated_at,
-                current_version: pricingConcurrency.current_version,
-                error: pricingConcurrency.error
-            };
-        }
-
-        const role = String(actorSession.role || '').toLowerCase();
         const permissions = actorSession.permissions || {};
         const isAdminActor = ['admin', 'superadmin', 'manager'].includes(role);
         const protectedPriceRole = ['salesperson', 'salesman', 'sales', 'factory_manager', 'factory manager', 'factory'].includes(role);
@@ -1638,245 +1186,66 @@ export class MakeOrderService {
         const canEditSale = isAdminActor || (!protectedPriceRole && (Object.prototype.hasOwnProperty.call(permissions, 'set_make_sale_price')
             ? !!permissions.set_make_sale_price
             : ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role)));
-        const comparablePrice = (value: unknown): number | null => value === undefined || value === null || value === '' ? null : Number(value);
 
-        if (!canEditCost && costPrice !== undefined && comparablePrice(costPrice) !== comparablePrice(current.cost_price)) {
+        if (protectedPriceRole) {
+            return { success: false, error: 'Forbidden: Your user group cannot edit order cost or sale prices.' };
+        }
+        if (!canEditCost && costPrice !== undefined) {
             return { success: false, error: 'Your user group cannot edit order cost prices.' };
         }
-        if (!canEditSale && salePrice !== undefined && comparablePrice(salePrice) !== comparablePrice(current.sale_price)) {
+        if (!canEditSale && salePrice !== undefined) {
             return { success: false, error: 'Your user group cannot edit order sale prices.' };
         }
 
-        let calcCostPrice = 0;
-        let calcSalePrice = 0;
-        let hasItemCost = false;
-        let hasItemSale = false;
-
-        // 2. Validate and total item changes before writing anything.
-        const itemUpdates: Array<{ item: any; itemQty: number; itemCost: number; hasSale: boolean }> = [];
-        if (Array.isArray(items) && items.length > 0) {
-            for (const item of items) {
-                const itemQty = Math.max(1, Number(item.quantity) || 1);
-                const itemCost = Math.max(0, Number(item.item_cost_price) || 0);
-                calcCostPrice += itemCost * itemQty;
-                if (itemCost > 0) hasItemCost = true;
-
-                const hasSale = item.item_sale_price !== undefined && item.item_sale_price !== null && item.item_sale_price !== '';
-                if (hasSale) {
-                    const parsedSale = Math.max(0, Number(item.item_sale_price) || 0);
-                    calcSalePrice += parsedSale * itemQty;
-                    hasItemSale = true;
-                }
-                if (item.id) itemUpdates.push({ item, itemQty, itemCost, hasSale });
-            }
-        }
-
-        const finalCostPrice = hasItemCost ? calcCostPrice : (Number(costPrice) || 0);
-        const finalSalePrice = hasItemSale ? calcSalePrice : (salePrice ? Number(salePrice) : null);
-
-        if (finalCostPrice <= 0) {
-            return { success: false, error: 'Cost price must be greater than 0.' };
-        }
         if (Array.isArray(items) && items.some(item => !item?.id)) {
             return { success: false, error: 'Every edited order item must include its current item ID. Refresh Track Orders and try again.' };
         }
         if (Array.isArray(items) && new Set(items.map(item => String(item.id))).size !== items.length) {
             return { success: false, error: 'Duplicate order items were submitted. Refresh Track Orders and try again.' };
         }
-        if (!canEditCost && comparablePrice(finalCostPrice) !== comparablePrice(current.cost_price)) {
-            return { success: false, error: 'Your user group cannot change the order cost total.' };
-        }
-        if (!canEditSale && comparablePrice(finalSalePrice) !== comparablePrice(current.sale_price)) {
-            return { success: false, error: 'Your user group cannot change the order sale total.' };
-        }
 
-        // Do not accept an item id from another order (or stale UI state).
-        let currentById = new Map<string, any>();
-        if (itemUpdates.length > 0) {
-            const itemIds = itemUpdates.map(({ item }) => String(item.id));
-            const { data: ownedItems, error: ownedItemsErr } = await supabase
-                .from('make_order_items')
-                .select('*')
-                .eq('order_id', orderId)
-                .in('id', itemIds);
-            if (ownedItemsErr) {
-                return { success: false, error: `Failed to validate order items: ${ownedItemsErr.message}` };
-            }
-            const ownedIds = new Set((ownedItems || []).map((row: any) => String(row.id)));
-            const missingId = itemIds.find(id => !ownedIds.has(id));
-            if (missingId) {
-                return { success: false, error: `Order item ${missingId} is no longer part of this order. Refresh Track Orders and try again.` };
-            }
-            currentById = new Map((ownedItems || []).map((row: any) => [String(row.id), row]));
-            for (const { item } of itemUpdates) {
-                const existing = currentById.get(String(item.id)) as any;
-                if (!canEditCost && comparablePrice(item.item_cost_price) !== comparablePrice(existing.item_cost_price)) {
-                    return { success: false, error: 'Your user group cannot edit order item cost prices.' };
-                }
-                if (!canEditSale && comparablePrice(item.item_sale_price) !== comparablePrice(existing.item_sale_price)) {
-                    return { success: false, error: 'Your user group cannot edit order item sale prices.' };
-                }
-                if (!canEditCost && comparablePrice(item.quantity) !== comparablePrice(existing.quantity)) {
-                    return { success: false, error: 'Your user group cannot change item quantities through designer pricing.' };
-                }
-            }
+        const operatorSessionToken = SessionManager.getOperatorSessionToken();
+        if (!operatorSessionToken) {
+            return { success: false, error: 'A verified staff session is required to save pricing.' };
         }
 
-        const isReModification = Number(current.approved_version || 0) > 0 ||
-            current.approval_status === 'sales_approved' || String(current.status || '').trim().toLowerCase() === 'placed';
-        const nextVersion = isReModification ? (current.current_version || 1) + 1 : (current.current_version || 1);
-        const paymentFields = this.computeUpdatedPaymentFields(current, finalSalePrice);
-
-        const actorName = actorSession.fullName || actorSession.username;
-        const actorRole = actorSession.role;
-        const mutatedOriginalItems: any[] = [];
-        let createdVersionNumber: number | null = null;
-        let auditTimestamp: string | null = null;
-
-        // 3. Audit approved-order modifications. The immutable vN+1 snapshot is
-        // written after item updates so the version reflects the designer's new data.
-        if (isReModification) {
-            auditTimestamp = new Date().toISOString();
-            const auditRes = await supabase.from('make_order_alteration_log').insert({
-                order_id: orderId,
-                altered_by: actorName,
-                user_role: actorRole,
-                field_name: 'pricing_and_specs',
-                old_value: `v${current.current_version}: Cost ৳${current.cost_price || 0}, Sale ৳${current.sale_price || 0}`,
-                new_value: `v${nextVersion}: Cost ৳${finalCostPrice}, Sale ৳${finalSalePrice || 0}`,
-                reason: modificationReason || 'Designer adjusted individual product specifications/pricing',
-                altered_at: auditTimestamp
-            });
-            if (auditRes?.error) return { success: false, error: `Could not record order modification audit: ${auditRes.error.message}` };
-        }
-
-        // Save item-level details cleanly and roll back if any subsequent step fails.
-        for (const { item, itemQty, itemCost, hasSale } of itemUpdates) {
-            const { data: updatedItem, error: itemUpdateErr } = await supabase
-                .from('make_order_items')
-                .update({
-                    quantity: itemQty,
-                    item_cost_price: itemCost,
-                    item_sale_price: hasSale ? Number(item.item_sale_price) : null,
-                    spec_name: item.spec_name ?? '',
-                    size_label: item.size_label ?? '',
-                    color_name: item.color_name ?? '',
-                    salesperson_note: item.salesperson_note || null,
-                    designer_notes: item.designer_notes || null,
-                    technical_drawing_url: item.technical_drawing_url || null
-                })
-                .eq('id', item.id)
-                .eq('order_id', orderId)
-                .select('id')
-                .maybeSingle();
-            if (itemUpdateErr) {
-                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
-                return { success: false, error: `Failed to save order item ${item.id}: ${itemUpdateErr.message}` };
-            }
-            if (!updatedItem) {
-                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
-                return { success: false, error: `Order item ${item.id} was not updated. Refresh Track Orders and try again.` };
-            }
-            const origRow = currentById.get(String(item.id));
-            if (origRow) mutatedOriginalItems.push(origRow);
-        }
-
-        if (isReModification) {
-            const { data: latestItems, error: latestItemsError } = await supabase.from('make_order_items').select('*').eq('order_id', orderId).order('id', { ascending: true });
-            if (latestItemsError) {
-                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
-                return { success: false, error: `Could not read the revised order items: ${latestItemsError.message}` };
-            }
-            const snapshotOrder = {
-                ...current,
-                cost_price: finalCostPrice,
-                sale_price: finalSalePrice,
-                ...paymentFields,
-                current_version: nextVersion,
-                approved_version: null,
-                approval_status: 'modification_pending_approval',
-                status: 'Modification Pending Approval',
-                is_approved: false,
-                rejection_reason: null,
-                updated_at: new Date().toISOString()
-            };
-            const snapshotResult = await MakeVersionService.createSnapshot({
-                orderId,
-                versionNumber: nextVersion,
-                changeReason: modificationReason || `Designer submitted revised order v${nextVersion}; salesperson re-approval required`,
-                actorName,
-                actorRole,
-                snapshotOverride: { order: snapshotOrder, items: latestItems || [], timestamp: new Date().toISOString() }
-            });
-            if (!snapshotResult.success) {
-                await this.rollbackOrderMutation({ orderId, originalItems: mutatedOriginalItems, auditTimestamp });
-                return { success: false, error: `Could not save revised order v${nextVersion}: ${snapshotResult.error || 'snapshot failed'}` };
-            }
-            createdVersionNumber = nextVersion;
-        }
-
-        // 4. Update make_orders table including recomputed payment & hold totals
-        const headerUpdatePayload: Record<string, any> = {
-            cost_price: finalCostPrice,
-            sale_price: finalSalePrice,
-            ...paymentFields,
-            current_version: nextVersion,
-            approved_version: isReModification ? null : current.approved_version,
-            approval_status: isReModification ? 'modification_pending_approval' : 'awaiting_sales_approval',
-            status: isReModification ? 'Modification Pending Approval' : 'Awaiting Salesperson Approval',
-            rejection_reason: null,
-            updated_at: new Date().toISOString()
-        };
-        let headerUpdateQuery: any = supabase.from('make_orders').update(headerUpdatePayload).eq('id', orderId);
-        if (expectedUpdatedAt && typeof headerUpdateQuery.eq === 'function') {
-            headerUpdateQuery = headerUpdateQuery.eq('updated_at', expectedUpdatedAt);
-            if (typeof headerUpdateQuery.select === 'function') {
-                headerUpdateQuery = headerUpdateQuery.select('id');
-            }
-        }
-        const headerUpdateRes = await headerUpdateQuery;
-        const updErr = headerUpdateRes?.error;
-
-        if (!updErr && expectedUpdatedAt && Array.isArray(headerUpdateRes?.data) && headerUpdateRes.data.length === 0) {
-            await this.rollbackOrderMutation({
-                orderId,
-                originalItems: mutatedOriginalItems,
-                createdVersionNumber,
-                auditTimestamp
-            });
-            return {
-                success: false,
-                conflict: true,
-                error: 'Conflict: Order was modified by another user while saving designer pricing. Refresh and try again.'
-            };
-        }
-
-        if (updErr) {
-            await this.rollbackOrderMutation({
-                orderId,
-                originalItems: mutatedOriginalItems,
-                createdVersionNumber,
-                auditTimestamp
-            });
-            return { success: false, error: updErr.message };
-        }
-
-        // 5. Timeline update
-        const { error: timelineErr } = await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: isReModification ? 'Modification Pending Approval' : 'Awaiting Salesperson Approval',
-            note: `Cost price set to ৳${finalCostPrice.toLocaleString()}${finalSalePrice ? ` | Sale price: ৳${finalSalePrice.toLocaleString()}` : ''}${isReModification ? ` (v${nextVersion} requires re-approval)` : ''}`,
-            updated_by: `${actorName} (${actorRole})`
+        const { data, error } = await supabase.rpc('le_make_desktop_save_pricing_and_specs', {
+            p_session_token: operatorSessionToken,
+            p_order_id: Number(orderId),
+            p_cost_price: costPrice !== undefined && costPrice !== null ? Number(costPrice).toFixed(2) : null,
+            p_sale_price: salePrice !== undefined && salePrice !== null ? Number(salePrice).toFixed(2) : null,
+            p_items: Array.isArray(items) && items.length > 0 ? items : null,
+            p_modification_reason: modificationReason?.trim() || null,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
         });
-        if (timelineErr) console.error('[MakeOrderService] Failed to add designer pricing timeline entry:', timelineErr);
 
-        // 6. Notify salesperson
-        if (current.salesman_id) {
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') {
+                return { success: false, conflict: true, error: msg || 'Conflict: Order changed while pricing was being saved. Refresh and try again.' };
+            }
+            if (code === '42501') {
+                return { success: false, error: msg || 'Forbidden: your user group cannot update pricing on this order.' };
+            }
+            if (code === 'P0002') {
+                return { success: false, error: msg || 'Order or order item not found. Refresh Track Orders and try again.' };
+            }
+            if (code === '22023' || code === '23514') {
+                return { success: false, error: msg || 'Pricing update rejected by database validation. Check prices and payment balance.' };
+            }
+            return { success: false, error: msg || 'Could not save pricing and payment totals. Check the order and try again.' };
+        }
+
+        // Best-effort post-commit notification to salesperson
+        if (data.salesman_id) {
             try {
+                const isReMod = Boolean(data.is_re_modification);
                 await supabase.from('notifications').insert({
-                    title: isReModification ? 'Order Modified — Re-approval Required' : 'Order Ready for Sales Approval',
-                    message: `Order #${current.order_number || current.id} ("${current.furniture_name}") requires your review and approval.`,
-                    recipient_id: current.salesman_id,
+                    title: isReMod ? 'Order Modified — Re-approval Required' : 'Order Ready for Sales Approval',
+                    message: `Order #${data.order_number || orderId} ("${data.furniture_name || 'MAKE Order'}") requires your review and approval.`,
+                    recipient_id: data.salesman_id,
                     sender_id: actorSession.userId,
                     action_path: '/make/track',
                     action_label: 'Review Order',
@@ -1889,9 +1258,9 @@ export class MakeOrderService {
 
         return {
             success: true,
-            version: nextVersion,
-            totalCostPrice: finalCostPrice,
-            totalSalePrice: finalSalePrice
+            version: Number(data.version || 1),
+            totalCostPrice: Number(data.total_cost_price ?? 0),
+            totalSalePrice: data.total_sale_price === null || data.total_sale_price === undefined ? null : Number(data.total_sale_price)
         };
     }
 
@@ -1969,491 +1338,56 @@ export class MakeOrderService {
             return { success: false, error: 'Unauthorized: Session or user identity required' };
         }
 
-        const { data: current, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('*')
-            .eq('id', orderId)
-            .maybeSingle();
-
-        if (fetchErr || !current) return { success: false, error: 'Order not found' };
-
-        if (this.isCancelledOrder(current)) {
-            return { success: false, error: 'Cannot modify a cancelled order.' };
-        }
-        const alterConcurrency = this.checkOptimisticConcurrency(current, expectedUpdatedAt, expectedVersion);
-        if (!alterConcurrency.ok) {
-            return {
-                success: false,
-                conflict: true,
-                current_updated_at: alterConcurrency.current_updated_at,
-                current_version: alterConcurrency.current_version,
-                error: alterConcurrency.error
-            };
-        }
-
-        const role = (actorSession.role || '').toLowerCase();
+        const role = (actorSession.role || '').toLowerCase().trim();
         const isAdmin = role === 'admin' || role === 'superadmin' || role === 'manager';
         const isDesigner = role === 'furniture_designer' || role === 'furniture designer' || role === 'designer' || role === 'make_designer';
-        const isSalesperson = role === 'salesperson' || role === 'salesman';
+        const isSalesperson = role === 'salesperson' || role === 'salesman' || role === 'sales';
 
-        // 1. Strict denial for salespersons
         if (isSalesperson) {
-            return {
-                success: false,
-                error: 'Forbidden: Salespersons cannot modify production orders.'
-            };
+            return { success: false, error: 'Forbidden: Salespersons cannot modify production orders.' };
         }
-
-        // 2. Canonical stage progression check
-        // Stages at or after "Production On Going" are post-production
-        const postProductionStages = [
-            'production on going',
-            'in production',
-            'primary qc',
-            'color ongoing',
-            'color ongoing (oven)',
-            'qc final',
-            'packaging',
-            'ready to ship',
-            'delivered',
-            // legacy stage names mapped defensively:
-            'welding',
-            'painting',
-            'ready for dispatch'
-        ];
-
-        const currentStageNorm = (current.status || '').trim().toLowerCase();
-        const hasProductionStarted = postProductionStages.includes(currentStageNorm);
-
-        if (hasProductionStarted && !isAdmin) {
-            return {
-                success: false,
-                error: `Order has entered "${current.status}". At or after "Production On Going", only Administrators can modify orders.`
-            };
-        }
-
         if (!isAdmin && !isDesigner) {
-            return {
-                success: false,
-                error: 'Forbidden: You do not have permission to modify this order.'
-            };
+            return { success: false, error: 'Forbidden: You do not have permission to modify this order.' };
         }
 
-        const actorName = actorSession.fullName || actorSession.username || 'System';
-        const actorRole = actorSession.role || (isAdmin ? 'Admin' : 'Designer');
-        const actionContext = hasProductionStarted ? 'admin_post_production_override' : 'order_modification';
-        const auditReason = reason?.trim() || '';
-
-        const auditRows: any[] = [];
-        const changedFieldNames: Set<string> = new Set();
-
-        // 3. Process Item Changes (Product replacement, quantity change, spec/size/color modification)
-        // Fetch current items for order
-        const { data: existingItems } = await supabase
-            .from('make_order_items')
-            .select('*')
-            .eq('order_id', orderId)
-            .order('id', { ascending: true });
-
-        const itemsList = existingItems || [];
-        let itemsModified = false;
-        const mutatedItemSnapshots = new Map<string, any>();
-        let createdVersionNumber: number | null = null;
-        let persistedAuditTimestamp: string | null = null;
-
-        // If itemChanges array is provided:
-        if (itemChanges.length > 0) {
-            for (const itUpd of itemChanges) {
-                const targetItemId = itUpd.id || itUpd.itemId;
-                const currentItem = itemsList.find((it: any) => String(it.id) === String(targetItemId)) || (itemsList.length === 1 ? itemsList[0] : null);
-                if (!currentItem) continue;
-
-                const itemPayload: Record<string, any> = {};
-
-                // Product Replacement
-                const newProductId = itUpd.productId || itUpd.product_id;
-                if (newProductId && String(newProductId) !== String(currentItem.product_id)) {
-                    // Fetch new product details from catalog
-                    const { data: prodData } = await supabase
-                        .from('make_products')
-                        .select('id, product_name, product_code')
-                        .eq('id', newProductId)
-                        .maybeSingle();
-
-                    if (prodData) {
-                        itemPayload.product_id = prodData.id;
-                        itemPayload.product_name = prodData.product_name;
-                        itemPayload.is_customized = false;
-
-                        auditRows.push({
-                            order_id: orderId,
-                            order_number: current.order_number || '',
-                            altered_by: actorName,
-                            user_role: actorRole,
-                            action_type: 'product_replacement',
-                            field_name: 'product_id',
-                            old_value: `${currentItem.product_name} (ID: ${currentItem.product_id})`,
-                            new_value: `${prodData.product_name} (ID: ${prodData.id})`,
-                            reason: auditReason,
-                            altered_at: new Date().toISOString()
-                        });
-                        changedFieldNames.add('product');
-                        itemsModified = true;
-                    }
-                }
-
-                // Quantity change
-                if (itUpd.quantity !== undefined && itUpd.quantity !== null) {
-                    const newQty = Math.max(1, Number(itUpd.quantity) || 1);
-                    if (Number(currentItem.quantity) !== newQty) {
-                        itemPayload.quantity = newQty;
-                        auditRows.push({
-                            order_id: orderId,
-                            order_number: current.order_number || '',
-                            altered_by: actorName,
-                            user_role: actorRole,
-                            action_type: 'quantity_change',
-                            field_name: `quantity (item #${currentItem.id})`,
-                            old_value: String(currentItem.quantity),
-                            new_value: String(newQty),
-                            reason: auditReason,
-                            altered_at: new Date().toISOString()
-                        });
-                        changedFieldNames.add('quantity');
-                        itemsModified = true;
-                    }
-                }
-
-                // Attributes (spec, size, color)
-                if (itUpd.spec_name !== undefined && itUpd.spec_name !== currentItem.spec_name) {
-                    itemPayload.spec_name = itUpd.spec_name;
-                    itemPayload.spec_id = itUpd.spec_id || itUpd.specId || null;
-                    itemsModified = true;
-                    changedFieldNames.add('specification');
-                }
-                if (itUpd.size_label !== undefined && itUpd.size_label !== currentItem.size_label) {
-                    itemPayload.size_label = itUpd.size_label;
-                    itemPayload.size_id = itUpd.size_id || itUpd.sizeId || null;
-                    itemsModified = true;
-                    changedFieldNames.add('size');
-                }
-                if (itUpd.color_name !== undefined && itUpd.color_name !== currentItem.color_name) {
-                    itemPayload.color_name = itUpd.color_name;
-                    itemPayload.color_id = itUpd.color_id || itUpd.colorId || null;
-                    itemsModified = true;
-                    changedFieldNames.add('color');
-                }
-                if (itUpd.item_cost_price !== undefined && itUpd.item_cost_price !== currentItem.item_cost_price) {
-                    if (itUpd.item_cost_price === null || itUpd.item_cost_price === '') {
-                        itemPayload.item_cost_price = null;
-                    } else {
-                        const parsedCost = Number(itUpd.item_cost_price);
-                        if (!Number.isFinite(parsedCost) || parsedCost < 0) {
-                            await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                            return { success: false, error: 'Item cost price must be a non-negative number.' };
-                        }
-                        itemPayload.item_cost_price = round2(parsedCost);
-                    }
-                    itemsModified = true;
-                }
-                if (itUpd.item_sale_price !== undefined && itUpd.item_sale_price !== currentItem.item_sale_price) {
-                    itemPayload.item_sale_price = itUpd.item_sale_price !== null ? Number(itUpd.item_sale_price) : null;
-                    itemsModified = true;
-                }
-
-                if (Object.keys(itemPayload).length > 0) {
-                    const itemUpdRes = await supabase
-                        .from('make_order_items')
-                        .update(itemPayload)
-                        .eq('id', currentItem.id);
-                    if (itemUpdRes?.error) {
-                        await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                        return { success: false, error: itemUpdRes.error.message || 'Failed to update order item.' };
-                    }
-                    if (!mutatedItemSnapshots.has(String(currentItem.id))) {
-                        mutatedItemSnapshots.set(String(currentItem.id), { ...currentItem });
-                    }
-                }
-            }
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) {
+            return { success: false, error: 'A verified staff session is required to alter an order.' };
         }
 
-        // Support flat changes: product_id or quantity on single-item orders
-        if (changes.product_id && itemsList.length > 0) {
-            const firstItem = itemsList[0];
-            if (String(firstItem.product_id) !== String(changes.product_id)) {
-                const { data: prodData } = await supabase
-                    .from('make_products')
-                    .select('id, product_name, product_code')
-                    .eq('id', changes.product_id)
-                    .maybeSingle();
+        const { data, error } = await supabase.rpc('le_make_desktop_alter_order', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_header_changes: changes || {},
+            p_item_changes: Array.isArray(itemChanges) ? itemChanges : [],
+            p_reason: reason?.trim() || null,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
+        });
 
-                if (prodData) {
-                    const prodUpdRes = await supabase
-                        .from('make_order_items')
-                        .update({ product_id: prodData.id, product_name: prodData.product_name, is_customized: false })
-                        .eq('id', firstItem.id);
-                    if (prodUpdRes?.error) {
-                        await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                        return { success: false, error: prodUpdRes.error.message || 'Failed to replace order product.' };
-                    }
-                    if (!mutatedItemSnapshots.has(String(firstItem.id))) {
-                        mutatedItemSnapshots.set(String(firstItem.id), { ...firstItem });
-                    }
-
-                    auditRows.push({
-                        order_id: orderId,
-                        order_number: current.order_number || '',
-                        altered_by: actorName,
-                        user_role: actorRole,
-                        action_type: 'product_replacement',
-                        field_name: 'product_id',
-                        old_value: `${firstItem.product_name} (ID: ${firstItem.product_id})`,
-                        new_value: `${prodData.product_name} (ID: ${prodData.id})`,
-                        reason: auditReason,
-                        altered_at: new Date().toISOString()
-                    });
-                    changedFieldNames.add('product');
-                    itemsModified = true;
-                }
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') {
+                return { success: false, conflict: true, error: msg || 'Conflict: Order was modified by another user while saving changes. Refresh and try again.' };
             }
-        }
-
-        if (changes.quantity !== undefined && itemsList.length > 0 && !changedFieldNames.has('quantity')) {
-            const firstItem = itemsList[0];
-            const newQty = Math.max(1, Number(changes.quantity) || 1);
-            if (Number(firstItem.quantity) !== newQty) {
-                const qtyUpdRes = await supabase
-                    .from('make_order_items')
-                    .update({ quantity: newQty })
-                    .eq('id', firstItem.id);
-                if (qtyUpdRes?.error) {
-                    await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                    return { success: false, error: qtyUpdRes.error.message || 'Failed to update item quantity.' };
-                }
-                if (!mutatedItemSnapshots.has(String(firstItem.id))) {
-                    mutatedItemSnapshots.set(String(firstItem.id), { ...firstItem });
-                }
-
-                auditRows.push({
-                    order_id: orderId,
-                    order_number: current.order_number || '',
-                    altered_by: actorName,
-                    user_role: actorRole,
-                    action_type: 'quantity_change',
-                    field_name: 'quantity',
-                    old_value: String(firstItem.quantity),
-                    new_value: String(newQty),
-                    reason: auditReason,
-                    altered_at: new Date().toISOString()
-                });
-                changedFieldNames.add('quantity');
-                itemsModified = true;
+            if (code === '42501') {
+                return { success: false, error: msg || 'Forbidden: You do not have permission to modify this order.' };
             }
-        }
-
-        // 4. Recalculate totals if items were modified (strictly using valid make_orders columns)
-        const filteredOrderChanges: Record<string, any> = {};
-
-        if (itemsModified) {
-            const { data: updatedItems, error: reloadItemsErr } = await supabase
-                .from('make_order_items')
-                .select('*')
-                .eq('order_id', orderId);
-            if (reloadItemsErr) {
-                await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                return { success: false, error: reloadItemsErr.message };
+            if (code === 'P0002') {
+                return { success: false, error: 'Order not found' };
             }
-
-            const allItems = updatedItems || [];
-            const totalQty = allItems.reduce((acc, it) => acc + (Number(it.quantity) || 1), 0);
-            const totalCost = round2(allItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.item_cost_price) || 0)), 0));
-            const anyPricedSale = allItems.some((it) => it.item_sale_price !== null && it.item_sale_price !== undefined);
-            const totalSale = anyPricedSale
-                ? round2(allItems.reduce((acc, it) => acc + ((Number(it.quantity) || 1) * (Number(it.item_sale_price) || 0)), 0))
-                : (current.sale_price !== null && current.sale_price !== undefined ? round2(Number(current.sale_price)) : null);
-
-            filteredOrderChanges.quantity = totalQty;
-            filteredOrderChanges.cost_price = totalCost;
-            filteredOrderChanges.sale_price = totalSale;
-
-            const paymentFields = this.computeUpdatedPaymentFields(current, totalSale);
-            filteredOrderChanges.discount_amount = paymentFields.discount_amount;
-            filteredOrderChanges.final_price = paymentFields.final_price;
-            filteredOrderChanges.money_received = round2(Math.max(0, Number(current.money_received || 0)));
-            filteredOrderChanges.amount_due = paymentFields.amount_due;
-            filteredOrderChanges.payment_status = paymentFields.payment_status;
-            filteredOrderChanges.production_hold = paymentFields.production_hold;
-            filteredOrderChanges.hold_reason = paymentFields.hold_reason;
-
-            // If there is a primary item product name, keep furniture_name consistent
-            if (allItems.length === 1 && allItems[0].product_name) {
-                filteredOrderChanges.furniture_name = allItems[0].product_name;
+            if (code === '22023' || code === '23514') {
+                return { success: false, error: msg || 'Order alteration rejected by database validation.' };
             }
-        }
-
-        // 5. Order Header level editable fields
-        const ALTERABLE_HEADER_FIELDS = [
-            'furniture_name',
-            'description',
-            'quantity',
-            'priority',
-            'delivery_date',
-            'target_delivery_date',
-            'requested_delivery_date',
-            'shipping_address',
-            'delivery_address',
-            'location_landmark',
-            'receiver_name',
-            'receiver_phone',
-            'special_instructions',
-            'customer_name',
-            'customer_phone',
-            'customer_email'
-        ];
-
-        for (const [field, newVal] of Object.entries(changes)) {
-            if (ALTERABLE_HEADER_FIELDS.includes(field)) {
-                if (field === 'quantity' && changedFieldNames.has('quantity')) continue;
-                const currentVal = current[field];
-                if (String(currentVal ?? '') !== String(newVal ?? '')) {
-                    filteredOrderChanges[field] = field === 'quantity' ? Math.max(1, Number(newVal) || 1) : newVal;
-                    auditRows.push({
-                        order_id: orderId,
-                        order_number: current.order_number || '',
-                        altered_by: actorName,
-                        user_role: actorRole,
-                        action_type: field === 'quantity' ? 'quantity_change' : actionContext,
-                        field_name: field,
-                        old_value: String(currentVal ?? ''),
-                        new_value: String(newVal ?? ''),
-                        reason: auditReason,
-                        altered_at: new Date().toISOString()
-                    });
-                    changedFieldNames.add(field);
-                }
-            }
-        }
-
-        if (auditRows.length === 0 && Object.keys(filteredOrderChanges).length === 0) {
-            return { success: true, message: 'No changes detected', order_number: current.order_number };
-        }
-
-        const designerRevisingApprovedOrder = isDesigner && (
-            Number(current.approved_version || 0) > 0 ||
-            current.approval_status === 'sales_approved' ||
-            String(current.status || '').trim().toLowerCase() === 'placed'
-        );
-        if (designerRevisingApprovedOrder) {
-            const currentVersion = Math.max(1, Number(current.current_version) || 1);
-            const nextVersion = currentVersion + 1;
-            filteredOrderChanges.current_version = nextVersion;
-            filteredOrderChanges.approved_version = null;
-            filteredOrderChanges.approval_status = 'modification_pending_approval';
-            filteredOrderChanges.status = 'Modification Pending Approval';
-            filteredOrderChanges.is_approved = false;
-            filteredOrderChanges.rejection_reason = null;
-            const { data: latestItems, error: latestItemsError } = await supabase.from('make_order_items').select('*').eq('order_id', orderId).order('id', { ascending: true });
-            if (latestItemsError) {
-                await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                return { success: false, error: `Could not read the revised order items: ${latestItemsError.message}` };
-            }
-            const projectedOrder = { ...current, ...filteredOrderChanges, updated_at: new Date().toISOString() };
-            const snapshot = await MakeVersionService.createSnapshot({
-                orderId,
-                versionNumber: nextVersion,
-                changeReason: reason?.trim() || `Designer submitted revised order v${nextVersion}; salesperson re-approval is required.`,
-                actorName,
-                actorRole,
-                snapshotOverride: { order: projectedOrder, items: latestItems || [], timestamp: new Date().toISOString() }
-            });
-            if (!snapshot.success) {
-                await this.rollbackOrderMutation({ orderId, originalItems: Array.from(mutatedItemSnapshots.values()) });
-                return { success: false, error: `Could not save revised order v${nextVersion}: ${snapshot.error || 'snapshot failed'}` };
-            }
-            createdVersionNumber = nextVersion;
-            auditRows.push({
-                order_id: orderId,
-                altered_by: actorName,
-                user_role: actorRole,
-                field_name: 'order_version',
-                old_value: `v${currentVersion}`,
-                new_value: `v${nextVersion}`,
-                reason: reason?.trim() || 'Designer modification requires salesperson re-approval',
-                altered_at: new Date().toISOString()
-            });
-        }
-
-        // 6. Save audit rows cleanly (shared timestamp enables exact rollback if header update fails)
-        if (auditRows.length > 0) {
-            persistedAuditTimestamp = new Date().toISOString();
-            const stampedAuditRows = auditRows.map((row) => ({ ...row, altered_at: persistedAuditTimestamp }));
-            const auditRes = await supabase.from('make_order_alteration_log').insert(stampedAuditRows);
-            if (auditRes?.error) {
-                await this.rollbackOrderMutation({
-                    orderId,
-                    originalItems: Array.from(mutatedItemSnapshots.values()),
-                    createdVersionNumber
-                });
-                return { success: false, error: auditRes.error.message || 'Failed to save alteration audit log.' };
-            }
-        }
-
-        // 7. Update order header atomically (compensating rollback on failure or optimistic-concurrency conflict)
-        if (Object.keys(filteredOrderChanges).length > 0) {
-            filteredOrderChanges.updated_at = new Date().toISOString();
-            let alterUpdateQuery: any = supabase
-                .from('make_orders')
-                .update(filteredOrderChanges)
-                .eq('id', orderId);
-            if (expectedUpdatedAt && typeof alterUpdateQuery.eq === 'function') {
-                alterUpdateQuery = alterUpdateQuery.eq('updated_at', expectedUpdatedAt);
-                if (typeof alterUpdateQuery.select === 'function') {
-                    alterUpdateQuery = alterUpdateQuery.select('id');
-                }
-            }
-            const alterUpdateRes = await alterUpdateQuery;
-            const updateErr = alterUpdateRes?.error;
-
-            if (!updateErr && expectedUpdatedAt && Array.isArray(alterUpdateRes?.data) && alterUpdateRes.data.length === 0) {
-                await this.rollbackOrderMutation({
-                    orderId,
-                    originalItems: Array.from(mutatedItemSnapshots.values()),
-                    createdVersionNumber,
-                    auditTimestamp: persistedAuditTimestamp
-                });
-                return {
-                    success: false,
-                    conflict: true,
-                    error: 'Conflict: Order was modified by another user while saving changes. Refresh and try again.'
-                };
-            }
-
-            if (updateErr) {
-                await this.rollbackOrderMutation({
-                    orderId,
-                    originalItems: Array.from(mutatedItemSnapshots.values()),
-                    createdVersionNumber,
-                    auditTimestamp: persistedAuditTimestamp
-                });
-                return { success: false, error: updateErr.message };
-            }
-        }
-
-        if (designerRevisingApprovedOrder) {
-            const nextVersion = Math.max(1, Number(current.current_version) || 1) + 1;
-            const { error: timelineError } = await supabase.from('make_order_updates').insert({
-                order_id: orderId,
-                status: 'Modification Pending Approval',
-                note: `Designer submitted v${nextVersion}; salesperson approval is required before production continues.`,
-                updated_by: `${actorName} (${actorRole})`
-            });
-            if (timelineError) console.warn('[MakeOrderService] Failed to write version timeline update:', timelineError.message);
+            return { success: false, error: msg || 'Could not save order changes. Check the order and try again.' };
         }
 
         return {
             success: true,
-            changed: Array.from(changedFieldNames),
-            order_number: current.order_number
+            changed: Array.isArray(data.changed) ? data.changed : [],
+            message: data.message || undefined,
+            order_number: data.order_number || undefined
         };
     }
 
@@ -2464,9 +1398,9 @@ export class MakeOrderService {
     public static async cancelOrder(params: {
         orderId: number | string;
         reason: string;
-        actorSession: { userId: number; username: string; fullName: string; role: string; permissions?: Record<string, boolean> };
         expectedUpdatedAt?: string | null;
         expectedVersion?: number | null;
+        idempotencyKey?: string | null;
     }): Promise<{
         success: boolean;
         conflict?: boolean;
@@ -2474,204 +1408,63 @@ export class MakeOrderService {
         current_version?: number | null;
         order_number?: string;
         financiallyProtected?: boolean;
+        deduplicated?: boolean;
+        idempotency_key?: string;
         warning?: string;
         error?: string;
     }> {
-        const { orderId, reason, actorSession, expectedUpdatedAt, expectedVersion } = params;
-        if (!actorSession || typeof actorSession !== 'object' || !actorSession.role) {
-            return { success: false, error: 'Forbidden: Unauthenticated session.' };
+        const { orderId, reason, expectedUpdatedAt, expectedVersion } = params;
+        const normalizedOrderId = Number(orderId);
+        if (!Number.isSafeInteger(normalizedOrderId) || normalizedOrderId <= 0) {
+            return { success: false, error: 'Invalid MAKE order identifier.' };
         }
         const cleanReason = String(reason || '').trim();
-        if (cleanReason.length < 3) {
+        if (cleanReason.length < 3 || cleanReason.length > 1000) {
             return { success: false, error: 'A cancellation reason (at least 3 characters) is required.' };
         }
-
-        const role = (actorSession.role || '').toLowerCase().trim();
-        if (this.isReadOnlyRole(role) || ['factory_manager', 'factory manager', 'factory'].includes(role)) {
-            return { success: false, error: 'Forbidden: Your role cannot cancel MAKE orders.' };
+        if (expectedVersion !== undefined && expectedVersion !== null
+            && (!Number.isInteger(expectedVersion) || expectedVersion < 1)) {
+            return { success: false, error: 'Invalid expected order version.' };
         }
-        const isAdmin = ['admin', 'superadmin', 'manager'].includes(role);
-        const isDesigner = ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role);
-        const isSalesperson = this.isSalespersonRole(role);
-        const hasExplicitCancelPerm = Boolean(actorSession.permissions?.['cancel_make_order'] || actorSession.permissions?.['delete_make_order']);
-        if (!isAdmin && !isDesigner && !isSalesperson && !hasExplicitCancelPerm) {
-            return { success: false, error: 'Forbidden: You do not have permission to cancel MAKE orders.' };
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) {
+            return { success: false, error: 'A verified TrueNAS operator session is required to cancel an order.' };
         }
-
-        const { data: order, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('*')
-            .eq('id', orderId)
-            .maybeSingle();
-
-        if (fetchErr || !order) {
-            return { success: false, error: 'Order not found.' };
+        const idempotencyKey = String(params.idempotencyKey || randomUUID()).trim();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(idempotencyKey)) {
+            return { success: false, error: 'A valid cancellation request key is required.' };
         }
 
-        if (this.isCancelledOrder(order)) {
-            return { success: false, error: 'Order is already cancelled.' };
-        }
-        const statusNorm = String(order.status || '').trim().toLowerCase();
-        if (statusNorm === 'delivered' || statusNorm === 'completed') {
-            return { success: false, error: 'Delivered orders cannot be cancelled. Use the returns/credit note workflow instead.' };
-        }
-
-        const postProductionStages = [
-            'production on going', 'in production', 'primary qc', 'color ongoing',
-            'color ongoing (oven)', 'qc final', 'packaging', 'ready to ship',
-            'delivered', 'welding', 'painting', 'ready for dispatch'
-        ];
-        const hasProductionStarted = postProductionStages.includes(statusNorm) ||
-            postProductionStages.includes(String(order.current_stage || '').trim().toLowerCase());
-
-        if (hasProductionStarted && !isAdmin) {
+        const { data, error } = await supabase.rpc('le_make_desktop_cancel_order', {
+            p_session_token: sessionToken,
+            p_order_id: normalizedOrderId,
+            p_reason: cleanReason,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null,
+            p_idempotency_key: idempotencyKey
+        });
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            if (code === '42501') return { success: false, error: 'Forbidden: your current TrueNAS staff session cannot cancel this order.' };
+            if (code === 'P0002') return { success: false, error: 'Order not found.' };
+            if (code === '40001' || code === 'PT409') return { success: false, conflict: true, error: 'Conflict: the order changed while cancellation was being saved. Refresh and try again.' };
+            if (code === '23505') return { success: false, conflict: true, error: 'This cancellation key was already used with different details.' };
+            if (code === '22023') return { success: false, error: 'The order cannot be cancelled with the supplied details or current status.' };
             return {
                 success: false,
-                error: `Order is already in "${order.status}". Only Administrators can cancel orders once production has started.`
+                idempotency_key: idempotencyKey,
+                error: 'Cancellation service is temporarily unavailable. Retry the same cancellation request key.'
             };
         }
 
-        let hasPostedBill = Boolean(order.bill_id);
-        if (!hasPostedBill && order.reference_bill_no && String(order.reference_bill_no).trim() !== '') {
-            try {
-                const { data: billRow } = await supabase
-                    .from('bills')
-                    .select('id')
-                    .eq('invoice_number', String(order.reference_bill_no).trim())
-                    .maybeSingle();
-                if (billRow?.id) {
-                    hasPostedBill = true;
-                }
-            } catch {
-                // Non-fatal in minimal unit mocks
-            }
-        }
-
-        if (isSalesperson && !isAdmin) {
-            if (order.salesman_id && Number(order.salesman_id) !== Number(actorSession.userId)) {
-                return { success: false, error: 'Forbidden: Salespersons can only cancel their own orders.' };
-            }
-            if (Number(order.money_received || 0) > 0 || hasPostedBill) {
-                return {
-                    success: false,
-                    error: 'Forbidden: Orders with recorded payments or linked bills require Administrator authorization to cancel.'
-                };
-            }
-        }
-
-        const concurrency = this.checkOptimisticConcurrency(order, expectedUpdatedAt, expectedVersion);
-        if (!concurrency.ok) {
-            return {
-                success: false,
-                conflict: true,
-                current_updated_at: concurrency.current_updated_at,
-                current_version: concurrency.current_version,
-                error: concurrency.error
-            };
-        }
-
-        const actorName = actorSession.fullName || actorSession.username || 'User';
-        const actorRole = actorSession.role;
-        const nowIso = new Date().toISOString();
-        const hasFinancialRecords = Boolean(
-            hasPostedBill ||
-            Number(order.money_received || 0) > 0
-        );
-
-        const updatePayload: Record<string, any> = {
-            status: 'Cancelled',
-            current_stage: 'Cancelled',
-            approval_status: 'cancelled',
-            is_approved: false,
-            production_hold: false,
-            rejection_reason: cleanReason,
-            updated_at: nowIso,
-            custom_details: {
-                ...(order.custom_details && typeof order.custom_details === 'object' ? order.custom_details : {}),
-                cancellation: {
-                    actor_id: actorSession.userId,
-                    actor_name: actorName,
-                    actor_role: actorRole,
-                    timestamp: nowIso,
-                    reason: cleanReason,
-                    previous_status: order.status || null,
-                    previous_stage: order.current_stage || null,
-                    previous_approval_status: order.approval_status || null,
-                    money_received: Number(order.money_received || 0),
-                    reference_bill_no: order.reference_bill_no || null,
-                    financially_protected: hasFinancialRecords
-                }
-            }
-        };
-
-        let cancelQuery: any = supabase.from('make_orders').update(updatePayload).eq('id', orderId);
-        if (expectedUpdatedAt && typeof cancelQuery.eq === 'function') {
-            cancelQuery = cancelQuery.eq('updated_at', expectedUpdatedAt);
-            if (typeof cancelQuery.select === 'function') {
-                cancelQuery = cancelQuery.select('id');
-            }
-        }
-        const cancelRes = await cancelQuery;
-        if (cancelRes?.error) {
-            return { success: false, error: `Failed to cancel order: ${cancelRes.error.message}` };
-        }
-        if (expectedUpdatedAt && Array.isArray(cancelRes?.data) && cancelRes.data.length === 0) {
-            return {
-                success: false,
-                conflict: true,
-                error: 'Conflict: Order was modified by another user while cancelling. Refresh and try again.'
-            };
-        }
-
-        // Write structured alteration audit + timeline entry (preserve all order items, payments, and bills untouched)
-        try {
-            await supabase.from('make_order_alteration_log').insert({
-                order_id: orderId,
-                order_number: order.order_number || '',
-                altered_by: actorName,
-                user_role: actorRole,
-                action_type: 'order_cancelled',
-                field_name: 'status',
-                old_value: String(order.status || ''),
-                new_value: 'Cancelled',
-                reason: cleanReason,
-                altered_at: nowIso
-            });
-        } catch (auditErr) {
-            console.warn('[MakeOrderService] Could not record cancellation alteration log:', auditErr);
-        }
-
-        try {
-            const financialNote = hasFinancialRecords
-                ? ' [Existing payment/bill records preserved intact for financial reconciliation]'
-                : '';
-            await supabase.from('make_order_updates').insert({
-                order_id: orderId,
-                status: 'Cancelled',
-                stage: 'Cancelled',
-                note: `Order cancelled by ${actorName} (${actorRole}). Reason: ${cleanReason}${financialNote}`,
-                updated_by: `${actorName} (${actorRole})`
-            });
-        } catch (timelineErr) {
-            console.warn('[MakeOrderService] Could not record cancellation timeline update:', timelineErr);
-        }
-
-        // Best-effort cancellation of any pending dispatch handoff so logistics does not ship a cancelled order
-        try {
-            await supabase
-                .from('bill_shipping')
-                .update({ status: 'cancelled', delivery_note: `MAKE order cancelled: ${cleanReason}` })
-                .eq('make_order_id', orderId)
-                .eq('status', 'ready_to_ship');
-        } catch {
-            // Non-fatal if bill_shipping has no matching row or table absent in unit mocks
-        }
-
+        const financiallyProtected = Boolean(data.financially_protected);
         return {
             success: true,
-            order_number: order.order_number,
-            financiallyProtected: hasFinancialRecords,
-            warning: hasFinancialRecords
+            order_number: data.order_number || undefined,
+            financiallyProtected,
+            deduplicated: Boolean(data.replayed || data.already_cancelled),
+            idempotency_key: idempotencyKey,
+            warning: financiallyProtected
                 ? 'Order cancelled safely; existing payment and/or bill records were preserved intact for financial reconciliation.'
                 : undefined
         };
@@ -2685,105 +1478,42 @@ export class MakeOrderService {
     public static async deleteOrder(
         orderId: number | string,
         actorSession: { userId: number; username: string; fullName: string; role: string; permissions?: Record<string, boolean> }
-    ): Promise<{ success: boolean; error?: string; financiallyProtected?: boolean }> {
+    ): Promise<{ success: boolean; error?: string; financiallyProtected?: boolean; cancelled?: boolean; message?: string }> {
         if (!actorSession || typeof actorSession !== 'object' || !actorSession.role) {
-            return {
-                success: false,
-                error: 'Forbidden: Unauthenticated session.'
-            };
+            return { success: false, error: 'Forbidden: Unauthenticated session.' };
         }
 
-        // 1. Role verification: only Designer or Admin
-        const role = (actorSession.role || '').toLowerCase();
-        const isAdmin = role === 'admin' || role === 'superadmin';
-        const isDesigner = role === 'designer' || role === 'furniture designer' || role === 'make_designer';
-        const hasPerm = !!(actorSession.permissions?.['delete_make_order'] || actorSession.permissions?.['make_delete']);
-
+        const role = actorSession.role.toLowerCase().trim();
+        const isAdmin = ['admin', 'superadmin'].includes(role);
+        const isDesigner = ['designer', 'furniture_designer', 'furniture designer', 'make_designer'].includes(role);
+        const hasPerm = Boolean(actorSession.permissions?.delete_make_order || actorSession.permissions?.make_delete);
         if (!isAdmin && !isDesigner && !hasPerm) {
-            return {
-                success: false,
-                error: 'Forbidden: Only Furniture Designers or Administrators can delete MAKE orders.'
-            };
+            return { success: false, error: 'Forbidden: Only Furniture Designers or Administrators can delete MAKE orders.' };
         }
 
-        // 2. Fetch order to inspect financial dependencies
-        const { data: order, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('id, order_number, status, reference_bill_no, bill_id, money_received')
-            .eq('id', orderId)
-            .maybeSingle();
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) return { success: false, error: 'A verified TrueNAS operator session is required to delete an order.' };
+        const { data, error } = await supabase.rpc('le_make_desktop_delete_order', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_reason: `Order deletion requested by ${actorSession.fullName || actorSession.username || 'staff'} (${role})`
+        });
 
-        if (fetchErr || !order) {
-            return { success: false, error: 'Order not found for deletion.' };
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            if (code === '42501') return { success: false, error: 'Forbidden: your current TrueNAS staff session cannot delete this order.' };
+            if (code === 'P0002') return { success: false, error: 'Order not found.' };
+            return { success: false, error: 'Order could not be safely deleted. Refresh the order and contact an administrator if the problem continues.' };
         }
 
-        // 3. Financial dependency check
-        // If order has an active reference bill, posted bill link, or recorded customer payments, protect ledger history.
-        let protectionReason: string | null = null;
-        if (order.reference_bill_no && order.reference_bill_no.trim() !== '') {
-            const { data: bill } = await supabase
-                .from('bills')
-                .select('id, invoice_number, grand_total')
-                .eq('invoice_number', order.reference_bill_no.trim())
-                .maybeSingle();
-
-            if (bill) {
-                protectionReason = `Bill #${bill.invoice_number}`;
-            }
-        }
-        if (!protectionReason && order.bill_id) {
-            protectionReason = `Bill ID #${order.bill_id}`;
-        }
-        if (!protectionReason && Number(order.money_received || 0) > 0) {
-            protectionReason = `recorded payment (৳${Number(order.money_received).toLocaleString()})`;
-        }
-
-        if (protectionReason) {
-            // Financially protected: Do NOT physically destroy accounting history!
-            // Safely cancel/void the order status rather than breaking ledger integrity.
-            await supabase.from('make_orders').update({
-                status: 'Cancelled',
-                approval_status: 'cancelled',
-                rejection_reason: `Order cancelled by ${actorSession.fullName || actorSession.username} (Protected by active ${protectionReason})`,
-                updated_at: new Date().toISOString()
-            }).eq('id', orderId);
-
-            await supabase.from('make_order_updates').insert({
-                order_id: orderId,
-                status: 'Cancelled',
-                note: `Order cancelled (Financially protected under ${protectionReason} - physical record preserved for ledger history)`,
-                updated_by: `${actorSession.fullName || actorSession.username} (${actorSession.role})`
-            });
-
-            return {
-                success: true,
-                financiallyProtected: true,
-                error: `Order is linked to active ${protectionReason}. To protect ledger integrity, the order status was safely set to Cancelled rather than destroyed.`
-            };
-        }
-
-        // 4. Transactional deletion of deletable unposted order
-        try {
-            // Delete dependent records in order to ensure clean cascade across any DB engine
-            await supabase.from('make_order_payments').delete().eq('order_id', orderId);
-            await supabase.from('make_order_items').delete().eq('order_id', orderId);
-            await supabase.from('make_order_updates').delete().eq('order_id', orderId);
-            await supabase.from('make_order_versions').delete().eq('order_id', orderId);
-            await supabase.from('make_order_approvals').delete().eq('order_id', orderId);
-            await supabase.from('make_order_parts').delete().eq('order_id', orderId);
-            await supabase.from('make_order_alteration_log').delete().eq('order_id', orderId);
-
-            // Delete order header
-            const { error: delErr } = await supabase.from('make_orders').delete().eq('id', orderId);
-            if (delErr) {
-                return { success: false, error: `Failed to delete order header: ${delErr.message}` };
-            }
-
-            return { success: true };
-        } catch (err: any) {
-            console.error('[MakeOrderService] Deletion error:', err);
-            return { success: false, error: err.message || 'Transaction error during order deletion' };
-        }
+        return {
+            success: true,
+            financiallyProtected: Boolean(data.financially_protected),
+            cancelled: Boolean(data.cancelled),
+            message: data.financially_protected
+                ? 'Order cancelled. Existing order and payment history were preserved.'
+                : 'Order deleted.'
+        };
     }
 
     /**
@@ -2792,24 +1522,13 @@ export class MakeOrderService {
     public static async requestProductionApproval(
         orderId: number,
         notes: string | undefined,
-        actorSession: UserSession
-    ): Promise<{ success: boolean; error?: string; message?: string }> {
-        const { data: order, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('id, order_number, furniture_name, status, approval_status, salesman_id, amount_due, production_hold, admin_approval_status')
-            .eq('id', orderId)
-            .maybeSingle();
-
-        if (fetchErr) return { success: false, error: `Failed to load order: ${fetchErr.message}` };
-        if (!order) return { success: false, error: 'Order not found.' };
-        if (this.isCancelledOrder(order)) return { success: false, error: 'Cannot request production approval for a cancelled order.' };
-
-        const role = (actorSession.role || '').toLowerCase().trim();
-        if (this.isReadOnlyRole(role)) {
+        actorSession: UserSession,
+        expectedUpdatedAt?: string | null,
+        expectedVersion?: number | null
+    ): Promise<{ success: boolean; conflict?: boolean; error?: string; message?: string }> {
+        const role = (actorSession?.role || '').toLowerCase().trim();
+        if (!actorSession || !role || this.isReadOnlyRole(role)) {
             return { success: false, error: 'Forbidden: Read-only users cannot request production release approval.' };
-        }
-        if (this.isSalespersonRole(role) && order.salesman_id && Number(order.salesman_id) !== Number(actorSession.userId)) {
-            return { success: false, error: 'Forbidden: Salespersons can only request production approval for their own orders.' };
         }
         const requestPermission = actorSession.permissions?.['request_make_production_approval'];
         if (role !== 'admin' && role !== 'superadmin' && role !== 'manager' && requestPermission === false) {
@@ -2818,40 +1537,32 @@ export class MakeOrderService {
         if (!['salesperson', 'salesman', 'sales', 'admin', 'superadmin', 'manager'].includes(role) && requestPermission !== true) {
             return { success: false, error: 'Only Sales or Admin can request production release for an order with a due balance.' };
         }
-        const due = Number(order.amount_due || 0);
-        if (due <= 0) return { success: false, error: 'This order has no outstanding payment due.' };
-        if (order.admin_approval_status === 'approved') {
-            return { success: false, error: 'Admin has already approved this order for production.' };
+
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) {
+            return { success: false, error: 'A verified staff session is required to request production approval.' };
         }
 
-        const requester = actorSession.fullName || actorSession.username || 'Staff';
-        const nowIso = new Date().toISOString();
-
-        const { error: updErr } = await supabase
-            .from('make_orders')
-            .update({
-                admin_approval_status: 'pending',
-                admin_approval_requested_by: requester,
-                admin_approval_requested_at: nowIso,
-                admin_approval_notes: notes || null,
-                updated_at: nowIso
-            })
-            .eq('id', orderId);
-
-        if (updErr) {
-            return { success: false, error: `Failed to update approval status: ${updErr.message}` };
-        }
-
-        const noteText = `Production release approval requested from Admin${notes ? ': ' + notes : ''}`;
-        const { error: timelineErr } = await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: 'Pending Admin Approval',
-            note: noteText,
-            updated_by: requester
+        const { data, error } = await supabase.rpc('le_make_desktop_request_production_approval', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_notes: notes?.trim() || null,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
         });
-        if (timelineErr) console.error('[MakeOrderService] Failed to add production approval request to timeline:', timelineErr);
 
-        // Notify admins
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') return { success: false, conflict: true, error: msg || 'Conflict: Order changed while requesting production approval.' };
+            if (code === '42501') return { success: false, error: msg || 'Forbidden: your current session cannot request production release approval for this order.' };
+            if (code === 'P0002') return { success: false, error: 'Order not found.' };
+            if (code === '22023') return { success: false, error: msg || 'Production approval cannot be requested for this order.' };
+            return { success: false, error: msg || 'Failed to submit production approval request.' };
+        }
+
+        // Best-effort post-commit notification to admins
+        const requester = actorSession.fullName || actorSession.username || 'Staff';
         try {
             const { data: adminUsers } = await supabase
                 .from('users')
@@ -2860,11 +1571,11 @@ export class MakeOrderService {
                 .eq('is_active', 1);
 
             if (adminUsers && adminUsers.length > 0) {
-                const balMsg = order.amount_due ? `৳${Number(order.amount_due).toLocaleString()}` : 'unpaid balance';
+                const balMsg = data.amount_due ? `৳${Number(data.amount_due).toLocaleString()}` : 'unpaid balance';
                 for (const adm of adminUsers) {
                     await supabase.from('notifications').insert({
                         title: 'Production Approval Requested',
-                        message: `${requester} requested production approval for Order ${order.order_number} ("${order.furniture_name}") with ${balMsg} due.${notes ? ' Note: ' + notes : ''}`,
+                        message: `${requester} requested production approval for Order ${data.order_number || orderId} ("${data.furniture_name || 'MAKE Order'}") with ${balMsg} due.${notes ? ' Note: ' + notes : ''}`,
                         recipient_id: adm.id,
                         sender_id: actorSession.userId,
                         action_path: '/make/track',
@@ -2877,7 +1588,7 @@ export class MakeOrderService {
             console.warn('[MakeOrderService] Error sending approval request notifications:', notifErr);
         }
 
-        return { success: true, message: 'Production approval request submitted to Administrators.' };
+        return { success: true, message: data.message || 'Production approval request submitted to Administrators.' };
     }
 
     /**
@@ -2888,11 +1599,13 @@ export class MakeOrderService {
         orderId: number,
         decision: 'approved' | 'rejected',
         notes: string | undefined,
-        actorSession: UserSession
-    ): Promise<{ success: boolean; decision?: 'approved' | 'rejected'; error?: string; message?: string }> {
-        const role = (actorSession.role || '').toLowerCase();
+        actorSession: UserSession,
+        expectedUpdatedAt?: string | null,
+        expectedVersion?: number | null
+    ): Promise<{ success: boolean; conflict?: boolean; decision?: 'approved' | 'rejected'; error?: string; message?: string }> {
+        const role = (actorSession?.role || '').toLowerCase().trim();
         const isAdmin = role === 'admin' || role === 'superadmin';
-        const decisionPermission = actorSession.permissions?.['decide_make_production_approval'];
+        const decisionPermission = actorSession?.permissions?.['decide_make_production_approval'];
         if (!isAdmin && decisionPermission !== true) {
             return { success: false, error: 'Forbidden: Only Administrators can decide production approval.' };
         }
@@ -2900,55 +1613,39 @@ export class MakeOrderService {
             return { success: false, error: 'Forbidden: your user group cannot decide production approval.' };
         }
 
-        const { data: order, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('id, order_number, furniture_name, amount_due, production_hold, admin_approval_status, created_by')
-            .eq('id', orderId)
-            .maybeSingle();
-
-        if (fetchErr) return { success: false, error: `Failed to load order: ${fetchErr.message}` };
-        if (!order) return { success: false, error: 'Order not found.' };
-
-        const approver = actorSession.fullName || actorSession.username || 'Admin';
-        const nowIso = new Date().toISOString();
-        const isApproved = decision === 'approved';
-
-        const updatePayload: Record<string, any> = {
-            admin_approval_status: decision,
-            admin_approval_decision_by: approver,
-            admin_approval_decision_at: nowIso,
-            admin_approval_notes: notes || null,
-            // If approved, release the production hold override; if rejected, keep production hold active
-            production_hold: !isApproved,
-            updated_at: nowIso
-        };
-
-        const { error: updErr } = await supabase
-            .from('make_orders')
-            .update(updatePayload)
-            .eq('id', orderId);
-
-        if (updErr) {
-            return { success: false, error: `Failed to record approval decision: ${updErr.message}` };
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) {
+            return { success: false, error: 'A verified staff session is required to decide production approval.' };
         }
 
-        const actionText = isApproved ? 'APPROVED' : 'REJECTED';
-        const noteText = `Production release ${actionText} by ${approver}${notes ? ': ' + notes : ''}${isApproved ? ' (Production hold override active)' : ''}`;
-
-        await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: isApproved ? 'Approved for Production' : 'Hold Confirmed',
-            note: noteText,
-            updated_by: approver
+        const { data, error } = await supabase.rpc('le_make_desktop_decide_production_approval', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_decision: decision,
+            p_notes: notes?.trim() || null,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
         });
 
-        // Notify order creator if available
-        if (order.created_by) {
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') return { success: false, conflict: true, error: msg || 'Conflict: Order changed while recording production approval decision.' };
+            if (code === '42501') return { success: false, error: msg || 'Forbidden: Only Administrators can decide production approval.' };
+            if (code === 'P0002') return { success: false, error: 'Order not found.' };
+            if (code === '22023') return { success: false, error: msg || 'Invalid production approval decision.' };
+            return { success: false, error: msg || 'Failed to record approval decision.' };
+        }
+
+        // Best-effort post-commit notification to creator if available
+        if (data.created_by) {
             try {
+                const approver = actorSession.fullName || actorSession.username || 'Admin';
+                const actionText = decision === 'approved' ? 'APPROVED' : 'REJECTED';
                 await supabase.from('notifications').insert({
                     title: `Production Approval ${actionText}`,
-                    message: `Production release for Order ${order.order_number} ("${order.furniture_name}") was ${actionText.toLowerCase()} by ${approver}.${notes ? ' Note: ' + notes : ''}`,
-                    recipient_id: order.created_by,
+                    message: `Production release for Order ${data.order_number || orderId} ("${data.furniture_name || 'MAKE Order'}") was ${actionText.toLowerCase()} by ${approver}.${notes ? ' Note: ' + notes : ''}`,
+                    recipient_id: data.created_by,
                     sender_id: actorSession.userId,
                     action_path: '/make/track',
                     action_label: 'View Order',
@@ -2962,7 +1659,7 @@ export class MakeOrderService {
         return {
             success: true,
             decision,
-            message: `Production approval successfully ${decision}.`
+            message: data.message || `Production approval successfully ${decision}.`
         };
     }
 
@@ -2975,6 +1672,9 @@ export class MakeOrderService {
         paymentMethod?: string;
         reference?: string;
         notes?: string;
+        attachmentUrl?: string | null;
+        attachmentName?: string | null;
+        idempotencyKey: string;
         expectedUpdatedAt?: string | null;
         actorSession: UserSession;
     }): Promise<{
@@ -2987,133 +1687,80 @@ export class MakeOrderService {
         paymentStatus?: string;
         productionHold?: boolean;
     }> {
-        const { orderId, amount, paymentMethod, reference, notes, expectedUpdatedAt, actorSession } = params;
+        const { orderId, amount, paymentMethod, reference, notes, attachmentUrl, attachmentName, idempotencyKey, actorSession } = params as any;
 
         const actorRole = String(actorSession?.role || '').toLowerCase().trim();
         if (!actorSession || !actorRole || this.isReadOnlyRole(actorRole) || ['factory_manager', 'factory manager', 'factory'].includes(actorRole)) {
             return { success: false, error: 'Forbidden: You do not have permission to record MAKE order payments.' };
         }
 
-        if (typeof amount !== 'number' || isNaN(amount) || amount <= 0) {
-            return { success: false, error: 'Payment amount must be a positive number.' };
+        if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0 || Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-7) {
+            return { success: false, error: 'Payment amount must be positive and have no more than two decimal places.' };
+        }
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(idempotencyKey || ''))) {
+            return { success: false, error: 'A valid payment request key is required.' };
         }
 
-        const { data: order, error: fetchErr } = await supabase
-            .from('make_orders')
-            .select('id, order_number, furniture_name, status, approval_status, salesman_id, updated_at, current_version, final_price, sale_price, money_received, amount_due, payment_status, production_hold, admin_approval_status')
-            .eq('id', orderId)
-            .maybeSingle();
+        const methodAliases: Record<string, string> = {
+            CASH: 'CASH',
+            'BANK TRANSFER': 'BANK_TRANSFER',
+            'BANK TRANSFER / EFT': 'BANK_TRANSFER',
+            'BANK TRANSFER / WIRE': 'BANK_TRANSFER',
+            BANK_TRANSFER: 'BANK_TRANSFER',
+            BKASH: 'BKASH',
+            NAGAD: 'NAGAD',
+            CHEQUE: 'CHEQUE',
+            CARD: 'CARD',
+            'POS / CARD': 'CARD',
+            'POS / CREDIT CARD': 'CARD',
+            'CREDIT / DEBIT CARD': 'CARD',
+            OTHER: 'OTHER'
+        };
+        const normalizedMethod = methodAliases[String(paymentMethod || 'CASH').trim().toUpperCase()];
+        if (!normalizedMethod) return { success: false, error: 'Choose a supported payment method.' };
 
-        if (fetchErr || !order) {
-            return { success: false, error: 'Order not found.' };
+        const cleanAttachmentUrl = String(attachmentUrl || '').trim() || null;
+        const cleanAttachmentName = String(attachmentName || '').trim().slice(0, 255) || null;
+        if (cleanAttachmentUrl && (cleanAttachmentUrl.length > 2048 || /^\s*(data:|javascript:|vbscript:|file:)/i.test(cleanAttachmentUrl))) {
+            return { success: false, error: 'Invalid payment attachment reference URL.' };
         }
 
-        if (this.isCancelledOrder(order)) {
-            return { success: false, error: 'Cannot record payment on a cancelled order.' };
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) return { success: false, error: 'A verified TrueNAS operator session is required to record a payment.' };
+
+        // A single session-authenticated database operation owns the order lock,
+        // ledger insert, attachment reference, totals, payment history, and idempotent response.
+        const paymentRpcPayload: Record<string, any> = {
+            p_session_token: sessionToken,
+            p_order_id: orderId,
+            p_amount: amount.toFixed(2),
+            p_payment_method: normalizedMethod,
+            p_reference: reference?.trim() || null,
+            p_notes: notes?.trim() || null,
+            p_idempotency_key: idempotencyKey
+        };
+        if (cleanAttachmentUrl) {
+            paymentRpcPayload.p_attachment_url = cleanAttachmentUrl;
+            paymentRpcPayload.p_attachment_name = cleanAttachmentName;
         }
-        if (this.isSalespersonRole(actorRole) && order.salesman_id && Number(order.salesman_id) !== Number(actorSession.userId)) {
-            return { success: false, error: 'Forbidden: Salespersons can only record payments on their own orders.' };
+        const { data, error } = await supabase.rpc('le_make_desktop_record_order_payment', paymentRpcPayload);
+
+        if (error || !data?.success || !data?.order) {
+            const code = String(error?.code || '');
+            if (code === '42501') return { success: false, error: 'Forbidden: your current TrueNAS staff session cannot record this payment.' };
+            if (code === 'P0002') return { success: false, error: 'Order not found or unavailable to this staff account.' };
+            if (code === '23505') return { success: false, conflict: true, error: 'This payment key was already used with different details. Review the payment before submitting a new request.' };
+            if (code === '22023' || code === '23514') return { success: false, error: 'Payment was rejected by the database validation. Refresh the order and check its balance and payment details.' };
+            return { success: false, error: 'Payment service is temporarily unavailable. Retry the same payment request; its key prevents duplicate recording.' };
         }
-        const payConcurrency = this.checkOptimisticConcurrency(order, expectedUpdatedAt, null);
-        if (!payConcurrency.ok) {
-            return { success: false, conflict: true, error: payConcurrency.error };
-        }
-
-        const cleanRef = reference ? String(reference).trim() : null;
-        if (cleanRef) {
-            try {
-                const { data: dupPay } = await supabase
-                    .from('make_order_payments')
-                    .select('id, amount')
-                    .eq('order_id', orderId)
-                    .eq('reference', cleanRef)
-                    .maybeSingle();
-                if (dupPay && Math.abs(Number(dupPay.amount) - Number(amount)) < 0.01) {
-                    return {
-                        success: true,
-                        deduplicated: true,
-                        moneyReceived: Number(order.money_received || 0),
-                        amountDue: Number(order.amount_due || 0),
-                        paymentStatus: order.payment_status || 'unpaid',
-                        productionHold: Boolean(order.production_hold)
-                    };
-                }
-            } catch {
-                // Non-fatal in minimal unit mocks
-            }
-        }
-
-        const totalOrderPrice = order.final_price !== null && order.final_price !== undefined
-            ? Number(order.final_price)
-            : Number(order.sale_price || 0);
-
-        const currentReceived = Number(order.money_received || 0);
-        const newReceived = Math.round((currentReceived + amount + Number.EPSILON) * 100) / 100;
-
-        if (totalOrderPrice > 0 && newReceived > totalOrderPrice + 0.01) {
-            return {
-                success: false,
-                error: `Total payments (৳${newReceived.toLocaleString()}) cannot exceed the order price (৳${totalOrderPrice.toLocaleString()}).`
-            };
-        }
-
-        const newAmountDue = Math.max(0, Math.round((totalOrderPrice - newReceived + Number.EPSILON) * 100) / 100);
-        const newPaymentStatus = newAmountDue <= 0 ? 'paid' : (newReceived > 0 ? 'partial' : 'unpaid');
-        // If balance cleared, hold is false; if still balance, hold is false only if admin approved
-        const newProductionHold = newAmountDue > 0 && order.admin_approval_status !== 'approved';
-        const receiver = actorSession.fullName || actorSession.username || 'Staff';
-
-        // 1. Insert payment record into make_order_payments
-        const { data: paymentRow, error: payErr } = await supabase.from('make_order_payments').insert({
-            order_id: orderId,
-            amount,
-            payment_method: paymentMethod || 'CASH',
-            reference: reference || null,
-            notes: notes || null,
-            received_by: receiver
-        }).select('id').single();
-
-        if (payErr) {
-            return { success: false, error: `Payment was not recorded in the payment ledger: ${payErr.message}` };
-        }
-
-        // 2. Update order header
-        const { error: updErr } = await supabase
-            .from('make_orders')
-            .update({
-                money_received: newReceived,
-                amount_due: newAmountDue,
-                payment_status: newPaymentStatus,
-                production_hold: newProductionHold,
-                hold_reason: newProductionHold ? `Outstanding balance of ৳${newAmountDue.toLocaleString()} due` : null,
-                updated_at: new Date().toISOString()
-            })
-            .eq('id', orderId);
-
-        if (updErr) {
-            if (paymentRow?.id) {
-                const { error: rollbackErr } = await supabase.from('make_order_payments').delete().eq('id', paymentRow.id);
-                if (rollbackErr) console.error('[MakeOrderService] Failed to remove payment ledger row after order update failure:', rollbackErr);
-            }
-            return { success: false, error: `Failed to update order financial status: ${updErr.message}` };
-        }
-
-        // 3. Add order timeline entry
-        const timelineMsg = `Payment of ৳${amount.toLocaleString()} received (${paymentMethod || 'CASH'}${reference ? ', Ref: ' + reference : ''}). Remaining balance: ৳${newAmountDue.toLocaleString()}${newProductionHold ? ' [HOLD ACTIVE]' : ' [HOLD RELEASED]'}`;
-        const { error: timelineErr } = await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: newProductionHold ? 'Production Hold' : (order.status || 'Payment Received'),
-            note: timelineMsg,
-            updated_by: receiver
-        });
-        if (timelineErr) console.error('[MakeOrderService] Failed to add payment timeline entry:', timelineErr);
 
         return {
             success: true,
-            moneyReceived: newReceived,
-            amountDue: newAmountDue,
-            paymentStatus: newPaymentStatus,
-            productionHold: newProductionHold
+            deduplicated: Boolean(data.replayed),
+            moneyReceived: Number(data.order.money_received),
+            amountDue: Number(data.order.amount_due),
+            paymentStatus: String(data.order.payment_status || 'unpaid'),
+            productionHold: Boolean(data.order.production_hold)
         };
     }
 
@@ -3126,72 +1773,35 @@ export class MakeOrderService {
         orderId: number;
         itemId: number;
         actorSession: { userId: number; username: string; fullName: string; role: string };
-    }): Promise<{ success: boolean; error?: string }> {
-        const { orderId, itemId, actorSession } = params;
-        const role = (actorSession.role || '').toLowerCase().trim();
+        expectedUpdatedAt?: string | null;
+        expectedVersion?: number | null;
+    }): Promise<{ success: boolean; conflict?: boolean; error?: string }> {
+        const { orderId, itemId, actorSession, expectedUpdatedAt, expectedVersion } = params;
+        const role = (actorSession?.role || '').toLowerCase().trim();
         const isDesigner = ['furniture_designer', 'furniture designer', 'designer', 'make_designer'].includes(role);
         const isAdmin = ['admin', 'superadmin', 'manager'].includes(role);
         if (!isDesigner && !isAdmin) return { success: false, error: 'Only Furniture Designers or Administrators can remove an order item.' };
 
-        const { data: order, error: orderErr } = await supabase.from('make_orders')
-            .select('id, order_number, furniture_name, status, approval_status, bill_id, bill_item_id, money_received, custom_details')
-            .eq('id', orderId).maybeSingle();
-        if (orderErr) return { success: false, error: `Failed to load order: ${orderErr.message}` };
-        if (!order) return { success: false, error: 'Order not found.' };
-        if (order.approval_status !== 'awaiting_designer') {
-            return { success: false, error: 'Items can only be removed during the initial designer review, before Sales approval. Use the order alteration workflow for later changes.' };
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) return { success: false, error: 'A verified staff session is required to remove an order item.' };
+
+        const { data, error } = await supabase.rpc('le_make_desktop_remove_order_item', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_item_id: Number(itemId),
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
+        });
+
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') return { success: false, conflict: true, error: msg || 'Conflict: Order changed while removing item. Refresh Track Orders and try again.' };
+            if (code === '42501') return { success: false, error: msg || 'Only Furniture Designers or Administrators can remove an order item.' };
+            if (code === 'P0002') return { success: false, error: msg || 'The selected item is no longer part of this order. Refresh Track Orders.' };
+            if (code === '22023') return { success: false, error: msg || 'Item cannot be removed in the current order state.' };
+            return { success: false, error: msg || 'Failed to remove order item.' };
         }
-        if (order.bill_id || order.bill_item_id) return { success: false, error: 'This order is linked to a bill and its items cannot be removed here.' };
-        if (Number(order.money_received || 0) > 0) return { success: false, error: 'This order has received payment. Reconcile the payment before removing an item.' };
-
-        const { data: items, error: itemsErr } = await supabase.from('make_order_items')
-            .select('*').eq('order_id', orderId).order('id', { ascending: true });
-        if (itemsErr) return { success: false, error: `Failed to load order items: ${itemsErr.message}` };
-        const allItems = items || [];
-        const target = allItems.find((item: any) => String(item.id) === String(itemId));
-        if (!target) return { success: false, error: 'The selected item is no longer part of this order. Refresh Track Orders.' };
-        if (allItems.length <= 1) return { success: false, error: 'An order must keep at least one product. Cancel the entire order if it should not proceed.' };
-
-        const actorName = actorSession.fullName || actorSession.username || 'User';
-        const remaining = allItems.filter((item: any) => String(item.id) !== String(itemId));
-        const { error: auditErr } = await supabase.from('make_order_alteration_log').insert({
-            order_id: orderId,
-            order_number: order.order_number || '',
-            altered_by: actorName,
-            user_role: role,
-            action_type: 'product_removed_during_designer_review',
-            field_name: 'make_order_items',
-            old_value: `${target.product_name} (Qty: ${target.quantity})`,
-            new_value: 'Removed during designer review',
-            reason: 'Designer review before Sales approval',
-            altered_at: new Date().toISOString()
-        });
-        if (auditErr) return { success: false, error: `Could not record the item removal audit: ${auditErr.message}` };
-
-        const { data: deleted, error: deleteErr } = await supabase.from('make_order_items').delete()
-            .eq('id', itemId).eq('order_id', orderId).select('id').maybeSingle();
-        if (deleteErr) return { success: false, error: `Failed to remove order item: ${deleteErr.message}` };
-        if (!deleted) return { success: false, error: 'The item was not removed. Refresh Track Orders and try again.' };
-
-        const totalQuantity = remaining.reduce((sum: number, item: any) => sum + (Number(item.quantity) || 1), 0);
-        const updatedDetails = order.custom_details && typeof order.custom_details === 'object'
-            ? { ...order.custom_details, items: remaining }
-            : order.custom_details;
-        const { error: updateErr } = await supabase.from('make_orders').update({
-            quantity: totalQuantity,
-            furniture_name: remaining.length === 1 ? remaining[0].product_name : order.furniture_name,
-            custom_details: updatedDetails,
-            updated_at: new Date().toISOString()
-        }).eq('id', orderId);
-        if (updateErr) return { success: false, error: `Item was removed, but order summary could not be refreshed: ${updateErr.message}. Contact an administrator before approval.` };
-
-        const { error: timelineErr } = await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: order.status,
-            note: `Furniture Designer removed ${target.product_name} (Qty: ${target.quantity}) during initial review.`,
-            updated_by: `${actorName} (${role})`
-        });
-        if (timelineErr) console.error('[MakeOrderService] Failed to add item removal timeline entry:', timelineErr);
         return { success: true };
     }
 
@@ -3200,71 +1810,37 @@ export class MakeOrderService {
         itemId: number;
         quantity: number;
         actorSession: { userId: number; username: string; fullName: string; role: string };
-    }): Promise<{ success: boolean; error?: string }> {
-        const { orderId, itemId, quantity, actorSession } = params;
-        const role = (actorSession.role || '').toLowerCase().trim();
+        expectedUpdatedAt?: string | null;
+        expectedVersion?: number | null;
+    }): Promise<{ success: boolean; conflict?: boolean; error?: string }> {
+        const { orderId, itemId, quantity, actorSession, expectedUpdatedAt, expectedVersion } = params;
+        const role = (actorSession?.role || '').toLowerCase().trim();
         if (!['furniture_designer', 'furniture designer', 'designer', 'make_designer', 'admin', 'superadmin', 'manager'].includes(role)) {
             return { success: false, error: 'Only Furniture Designers or Administrators can change item quantities during initial review.' };
         }
         if (!Number.isInteger(quantity) || quantity < 1) return { success: false, error: 'Quantity must be a positive whole number.' };
 
-        const { data: order, error: orderErr } = await supabase.from('make_orders')
-            .select('id, order_number, status, approval_status, bill_id, bill_item_id, money_received, custom_details')
-            .eq('id', orderId).maybeSingle();
-        if (orderErr) return { success: false, error: `Failed to load order: ${orderErr.message}` };
-        if (!order) return { success: false, error: 'Order not found.' };
-        if (order.approval_status !== 'awaiting_designer') return { success: false, error: 'Item quantities can only be changed during initial designer review, before Sales approval.' };
-        if (order.bill_id || order.bill_item_id) return { success: false, error: 'This order is linked to a bill and its items cannot be changed here.' };
-        if (Number(order.money_received || 0) > 0) return { success: false, error: 'This order has received payment. Reconcile the payment before changing item quantities.' };
+        const sessionToken = SessionManager.getOperatorSessionToken();
+        if (!sessionToken) return { success: false, error: 'A verified staff session is required to change item quantities.' };
 
-        const { data: items, error: itemsErr } = await supabase.from('make_order_items')
-            .select('*').eq('order_id', orderId).order('id', { ascending: true });
-        if (itemsErr) return { success: false, error: `Failed to load order items: ${itemsErr.message}` };
-        const allItems = items || [];
-        const target = allItems.find((item: any) => String(item.id) === String(itemId));
-        if (!target) return { success: false, error: 'The selected item is no longer part of this order. Refresh Track Orders.' };
-        const oldQuantity = Number(target.quantity) || 1;
-        if (oldQuantity === quantity) return { success: true };
-
-        const actorName = actorSession.fullName || actorSession.username || 'User';
-        const { error: auditErr } = await supabase.from('make_order_alteration_log').insert({
-            order_id: orderId,
-            order_number: order.order_number || '',
-            altered_by: actorName,
-            user_role: role,
-            action_type: 'quantity_change_during_designer_review',
-            field_name: `quantity (item #${itemId})`,
-            old_value: String(oldQuantity),
-            new_value: String(quantity),
-            reason: 'Designer review before Sales approval',
-            altered_at: new Date().toISOString()
+        const { data, error } = await supabase.rpc('le_make_desktop_update_item_quantity', {
+            p_session_token: sessionToken,
+            p_order_id: Number(orderId),
+            p_item_id: Number(itemId),
+            p_quantity: quantity,
+            p_expected_updated_at: expectedUpdatedAt || null,
+            p_expected_version: expectedVersion ?? null
         });
-        if (auditErr) return { success: false, error: `Could not record the quantity-change audit: ${auditErr.message}` };
 
-        const { data: changedItem, error: itemErr } = await supabase.from('make_order_items')
-            .update({ quantity }).eq('id', itemId).eq('order_id', orderId).select('id').maybeSingle();
-        if (itemErr) return { success: false, error: `Failed to update item quantity: ${itemErr.message}` };
-        if (!changedItem) return { success: false, error: 'The item was not updated. Refresh Track Orders and try again.' };
-
-        const updatedItems = allItems.map((item: any) => String(item.id) === String(itemId) ? { ...item, quantity } : item);
-        const totalQuantity = updatedItems.reduce((sum: number, item: any) => sum + (Number(item.quantity) || 1), 0);
-        const updatedDetails = order.custom_details && typeof order.custom_details === 'object'
-            ? { ...order.custom_details, items: updatedItems }
-            : order.custom_details;
-        const { error: orderUpdateErr } = await supabase.from('make_orders').update({
-            quantity: totalQuantity,
-            custom_details: updatedDetails,
-            updated_at: new Date().toISOString()
-        }).eq('id', orderId);
-        if (orderUpdateErr) return { success: false, error: `Item quantity changed, but the order summary could not be refreshed: ${orderUpdateErr.message}. Contact an administrator before approval.` };
-
-        const { error: timelineErr } = await supabase.from('make_order_updates').insert({
-            order_id: orderId,
-            status: order.status,
-            note: `${target.product_name} quantity changed from ${oldQuantity} to ${quantity} during designer review.`,
-            updated_by: `${actorName} (${role})`
-        });
-        if (timelineErr) console.error('[MakeOrderService] Failed to add item quantity timeline entry:', timelineErr);
+        if (error || !data?.success) {
+            const code = String(error?.code || '');
+            const msg = String(error?.message || '');
+            if (code === '40001' || code === 'PT409') return { success: false, conflict: true, error: msg || 'Conflict: Order changed while updating item quantity. Refresh Track Orders and try again.' };
+            if (code === '42501') return { success: false, error: msg || 'Only Furniture Designers or Administrators can change item quantities during initial review.' };
+            if (code === 'P0002') return { success: false, error: msg || 'The selected item is no longer part of this order. Refresh Track Orders.' };
+            if (code === '22023') return { success: false, error: msg || 'Item quantity cannot be changed in the current order state.' };
+            return { success: false, error: msg || 'Failed to update item quantity.' };
+        }
         return { success: true };
     }
 

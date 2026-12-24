@@ -14,6 +14,7 @@ const UserList: React.FC = () => {
     const [users, setUsers] = useState<any[]>([]);
     const [groups, setGroups] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
     const [editingUser, setEditingUser] = useState<any>(null);
     const [usernameError, setUsernameError] = useState('');
     const [usernameChecking, setUsernameChecking] = useState(false);
@@ -28,6 +29,7 @@ const UserList: React.FC = () => {
 
     const fetchData = async () => {
         setLoading(true);
+        setLoadError('');
         try {
             const requestingUserId = parseInt(localStorage.getItem('user_id') || '0');
             // @ts-ignore
@@ -35,11 +37,14 @@ const UserList: React.FC = () => {
                 window.electron.getUsers({ requestingUserId }),
                 window.electron.getUserGroups({ requestingUserId })
             ]);
-            setUsers(usersData || []);
-            setGroups(groupsData || []);
-        } catch (error) {
+            setUsers(Array.isArray(usersData) ? usersData : []);
+            setGroups(Array.isArray(groupsData) ? groupsData : []);
+        } catch (error: any) {
+            const rawMsg = String(error?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '').trim();
+            const message = rawMsg || 'Failed to load users and groups.';
             console.error('Failed to fetch data:', error);
-            showToast('Failed to load users and groups.', 'error');
+            setLoadError(message);
+            showToast(message, 'error');
         } finally {
             setLoading(false);
         }
@@ -208,6 +213,16 @@ const UserList: React.FC = () => {
                         <tbody>
                             {loading ? (
                                 <tr><td colSpan={6} className="empty-state">Loading...</td></tr>
+                            ) : loadError ? (
+                                <tr>
+                                    <td colSpan={6} className="empty-state" role="alert" style={{ color: '#b91c1c', padding: '1.5rem' }}>
+                                        <div style={{ fontWeight: 700, marginBottom: 6 }}>Unable to load users and groups</div>
+                                        <div style={{ fontSize: '0.88rem', opacity: 0.9, marginBottom: 10 }}>{loadError}</div>
+                                        <button type="button" className="create-btn" onClick={fetchData} style={{ padding: '0.4rem 0.9rem', fontSize: '0.85rem' }}>
+                                            Retry
+                                        </button>
+                                    </td>
+                                </tr>
                             ) : filtered.length === 0 ? (
                                 <tr><td colSpan={6} className="empty-state">No users found.</td></tr>
                             ) : (

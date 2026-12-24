@@ -190,9 +190,9 @@ describe('MAKE Module Comprehensive Audit & Feature Test Suite', () => {
       expect(perms.canEditSalePrice).toBe(false);
     });
 
-    it('returns correct composite pricing permissions for Salesperson', () => {
+    it('returns correct composite pricing permissions for Salesperson (D1 cost hidden)', () => {
       const perms = getUserPricingPermissions('salesperson');
-      expect(perms.canViewCostPrice).toBe(true);
+      expect(perms.canViewCostPrice).toBe(false);
       expect(perms.canEditCostPrice).toBe(false);
       expect(perms.canViewSalePrice).toBe(false);
       expect(perms.canEditSalePrice).toBe(false);
@@ -299,7 +299,8 @@ describe('MAKE Module Comprehensive Audit & Feature Test Suite', () => {
         amount: 15000,
         paymentMethod: 'BKASH',
         reference: 'TRX-87391823',
-        notes: 'Second installment via bKash merchant'
+        notes: 'Second installment via bKash merchant',
+        idempotency_key: '123e4567-e89b-42d3-a456-426614174000'
       };
 
       const result = RecordOrderPaymentSchema.safeParse(validPayload);

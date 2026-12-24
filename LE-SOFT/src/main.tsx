@@ -3,15 +3,9 @@ import ReactDOM from 'react-dom/client'
 import { HashRouter } from 'react-router-dom'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { queryClient } from './providers/queryClient'
-import { AbilityContext, defineAbilityFor } from './security/ability'
 import { ThemeProvider } from './context/ThemeContext'
 import App from './App.tsx'
 import './index.css'
-
-const userRole = localStorage.getItem('user_role') || '';
-let permissions = {};
-try { permissions = JSON.parse(localStorage.getItem('user_permissions') || '{}'); } catch {}
-const ability = defineAbilityFor(userRole, permissions);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Production-Safe Global Error Listeners (Window onerror & Unhandled Rejection)
@@ -45,13 +39,11 @@ window.addEventListener('unhandledrejection', (event) => {
 ReactDOM.createRoot(document.getElementById('app')!).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
-      <AbilityContext.Provider value={ability}>
-        <ThemeProvider>
-          <HashRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-            <App />
-          </HashRouter>
-        </ThemeProvider>
-      </AbilityContext.Provider>
+      <ThemeProvider>
+        <HashRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <App />
+        </HashRouter>
+      </ThemeProvider>
     </QueryClientProvider>
   </React.StrictMode>,
 )

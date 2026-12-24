@@ -123,7 +123,8 @@ export class MakeSearchService {
                 baseQuery = baseQuery.eq('is_active', true);
             }
             if (params.category) {
-                baseQuery = baseQuery.ilike('category', `%${params.category}%`);
+                const escapedCat = String(params.category).replace(/[\\%_]/g, (m) => `\\${m}`);
+                baseQuery = baseQuery.ilike('category', `%${escapedCat}%`);
             }
 
             let { data, error } = await baseQuery;
@@ -137,7 +138,10 @@ export class MakeSearchService {
                     colors:make_product_colors(*)
                 `).order('product_name', { ascending: true }).limit(limit);
                 if (activeOnly) q2 = q2.eq('is_active', true);
-                if (params.category) q2 = q2.ilike('category', `%${params.category}%`);
+                if (params.category) {
+                    const escapedCat = String(params.category).replace(/[\\%_]/g, (m) => `\\${m}`);
+                    q2 = q2.ilike('category', `%${escapedCat}%`);
+                }
                 const fallback = await q2;
                 data = fallback.data;
                 if (data) data.forEach((p: any) => { p.images = []; });

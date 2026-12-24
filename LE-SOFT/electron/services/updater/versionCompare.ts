@@ -98,6 +98,32 @@ export function getManualUpdateFeedUrl(owner: string, repo: string): string {
 }
 
 /**
+ * Validates a GitHub release page URL against the exact repository origin and path prefix.
+ * Falls back to `/releases/latest` if the candidate is missing or does not match.
+ */
+export function getAllowedReleasePageUrl(
+    candidateUrl: unknown,
+    owner: string,
+    repo: string,
+): string {
+    const fallback = `https://github.com/${owner}/${repo}/releases/latest`;
+    if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) return fallback;
+    try {
+        const parsed = new URL(candidateUrl.trim());
+        const expectedPrefix = `/${owner}/${repo}/releases`;
+        const isExactPrefix =
+            parsed.pathname === expectedPrefix ||
+            parsed.pathname.startsWith(`${expectedPrefix}/`);
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com' || parsed.port !== '' || parsed.username || parsed.password || !isExactPrefix) {
+            return fallback;
+        }
+        return parsed.toString();
+    } catch {
+        return fallback;
+    }
+}
+
+/**
  * Picks the highest release strictly newer than `currentVersion`.
  *
  * Mirrors electron-updater's default `allowPrerelease` behaviour:

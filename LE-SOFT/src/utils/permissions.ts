@@ -95,13 +95,34 @@ export const isAdmin = (roleOverride?: string): boolean => {
 export const isFurnitureDesigner = (roleOverride?: string): boolean => {
     if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return false;
     const u = getUser();
-    const role = (roleOverride || u.role || localStorage.getItem('user_role') || '').toLowerCase();
-    const groupName = (roleOverride || u.user_group_name || u.user_groups?.name || '').toLowerCase();
+    const role = (roleOverride || u.role || localStorage.getItem('user_role') || '').toLowerCase().trim();
+    const groupName = (roleOverride || u.user_group_name || u.user_groups?.name || '').toLowerCase().trim();
+
+    // BUG-D2 Fix: Sales and Factory roles must NEVER inherit Furniture Designer privileges via group flags
+    if (
+        role === 'salesperson' ||
+        role === 'salesman' ||
+        role === 'sales' ||
+        role === 'factory_manager' ||
+        role === 'factory manager' ||
+        role === 'factory' ||
+        role === 'make_factory_manager' ||
+        role === 'metal_factory_manager' ||
+        role === 'wooden_factory_manager' ||
+        role === 'fabric_factory_manager' ||
+        groupName.includes('salesperson') ||
+        groupName.includes('salesman') ||
+        groupName.includes('factory')
+    ) {
+        return false;
+    }
+
     const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
     return (
         role === 'furniture_designer' ||
         role === 'furniture designer' ||
         role === 'designer' ||
+        role === 'make_designer' ||
         groupName.includes('furniture designer') ||
         groupName.includes('designer') ||
         (!!perms.set_make_cost_price && !!perms.set_make_sale_price)
@@ -111,6 +132,7 @@ export const isFurnitureDesigner = (roleOverride?: string): boolean => {
 /** True if user belongs to the Salesperson / Salesman group. */
 export const isSalesperson = (roleOverride?: string): boolean => {
     if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return false;
+    if (isFactoryManager(roleOverride) || isFurnitureDesigner(roleOverride)) return false;
     const u = getUser();
     const role = (roleOverride || u.role || localStorage.getItem('user_role') || '').toLowerCase();
     const groupName = (roleOverride || u.user_group_name || u.user_groups?.name || '').toLowerCase();
@@ -126,7 +148,7 @@ export const isSalesperson = (roleOverride?: string): boolean => {
     );
 };
 
-/** True if user belongs to the Factory Manager group. */
+/** True if user belongs to the Factory Manager group (Main or Departmental). */
 export const isFactoryManager = (roleOverride?: string): boolean => {
     if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return false;
     const u = getUser();
@@ -136,9 +158,66 @@ export const isFactoryManager = (roleOverride?: string): boolean => {
         role === 'factory_manager' ||
         role === 'factory manager' ||
         role === 'factory' ||
+        role === 'metal_factory_manager' ||
+        role === 'wooden_factory_manager' ||
+        role === 'fabric_factory_manager' ||
         groupName.includes('factory manager') ||
         groupName.includes('factory')
     );
+};
+
+export const getFactoryDepartment = (roleOverride?: string): 'metal' | 'wooden' | 'fabric' | null => {
+    if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return null;
+    const u = getUser();
+    const role = (roleOverride || u.role || localStorage.getItem('user_role') || '').toLowerCase();
+    const groupName = (roleOverride || u.user_group_name || u.user_groups?.name || '').toLowerCase();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    const permDept = String(perms.make_department || '').toLowerCase();
+    if (role === 'metal_factory_manager' || permDept === 'metal' || groupName.includes('metal factory') || groupName.includes('metal manager')) return 'metal';
+    if (role === 'wooden_factory_manager' || permDept === 'wooden' || permDept === 'wood' || groupName.includes('wooden factory') || groupName.includes('wood factory') || groupName.includes('wooden manager')) return 'wooden';
+    if (role === 'fabric_factory_manager' || permDept === 'fabric' || groupName.includes('fabric factory') || groupName.includes('fabric manager')) return 'fabric';
+    return null;
+};
+
+export const isMainFactoryManager = (roleOverride?: string): boolean => {
+    return isFactoryManager(roleOverride) && getFactoryDepartment(roleOverride) === null;
+};
+
+export const canViewProductParts = (roleOverride?: string): boolean => {
+    if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return true;
+    if (isFactoryManager(roleOverride) || isFurnitureDesigner(roleOverride)) return true;
+    return false;
+};
+
+export const canViewCombinedManufacturingCost = (roleOverride?: string): boolean => {
+    if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return true;
+    if (isMainFactoryManager(roleOverride) || isFurnitureDesigner(roleOverride)) return true;
+    return false;
+};
+
+/** D2: Only Admin, Superadmin, and Furniture Designer approve component cost proposals. */
+export const canApprovePartCost = (roleOverride?: string): boolean => {
+    if (isSuperadmin(roleOverride) || isAdmin(roleOverride) || isFurnitureDesigner(roleOverride)) return true;
+    return false;
+};
+
+/** D3: Departmental managers default read-only; own-dept spec/cost editing granted separately. */
+export const canEditOwnPartSpecs = (roleOverride?: string): boolean => {
+    if (isSuperadmin(roleOverride) || isAdmin(roleOverride) || isFurnitureDesigner(roleOverride)) return true;
+    const u = getUser();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    if (getFactoryDepartment(roleOverride) !== null) return !!perms.edit_own_part_specs;
+    if (isMainFactoryManager(roleOverride)) return !!perms.edit_make_product_parts || !!perms.write_make_catalog;
+    return false;
+};
+
+export const canEditOwnPartCost = (roleOverride?: string): boolean => {
+    if (isSuperadmin(roleOverride) || isAdmin(roleOverride) || isFurnitureDesigner(roleOverride)) return true;
+    const u = getUser();
+    const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
+    if (getFactoryDepartment(roleOverride) !== null) return !!perms.edit_own_part_cost;
+    if (isMainFactoryManager(roleOverride)) return !!perms.edit_make_product_parts_cost;
+    return false;
 };
 
 /**
@@ -150,13 +229,16 @@ export const canModifyAllInfo = (): boolean => {
 };
 
 /**
- * True if the current user can view the Cost Price of products/orders:
- * Superadmin and Admin always retain access.
- * Cost is visible to designers, salespersons, and factory managers by workflow policy.
+ * True if the current user can view the combined/legacy internal Cost Price of products/orders.
+ * D1: Salesman NEVER sees internal manufacturing costs, including legacy flat cost_price.
+ * D3: Departmental managers see only their own part cost, NEVER combined or legacy flat cost_price.
+ * D4: Main Factory Manager, Furniture Designer, Admin, and Superadmin retain combined cost visibility.
  */
 export const canViewCostPrice = (roleOverride?: string): boolean => {
     if (isSuperadmin(roleOverride) || isAdmin(roleOverride)) return true;
-    if (isSalesperson(roleOverride) || isFurnitureDesigner(roleOverride) || isFactoryManager(roleOverride)) return true;
+    if (isSalesperson(roleOverride)) return false;
+    if (getFactoryDepartment(roleOverride) !== null) return false;
+    if (isFurnitureDesigner(roleOverride) || isMainFactoryManager(roleOverride)) return true;
     const u = getUser();
     const perms: Record<string, any> = typeof u.permissions === 'object' ? (u.permissions || {}) : {};
     if (perms['view_product_cost_price'] !== undefined) {

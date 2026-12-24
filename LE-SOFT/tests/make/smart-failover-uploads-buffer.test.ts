@@ -1882,7 +1882,12 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
                 eq: vi.fn(() => ({ maybeSingle }))
             }))
         };
-        const trustedNasClient: any = { from: vi.fn(() => makeOrdersQuery) };
+        const { SessionManager } = await import('../../electron/session-manager');
+        const tokenSpy = vi.spyOn(SessionManager, 'getOperatorSessionToken').mockReturnValue('test-operator-session-token');
+        const trustedNasClient: any = {
+            from: vi.fn(() => makeOrdersQuery),
+            rpc: vi.fn().mockResolvedValue({ data: null, error: { code: 'P0002', message: 'Order not found.' } })
+        };
         failover.registerClients({ nas: trustedNasClient, supabase: null, supabaseAdmin: null, makeGateway: null });
         (failover as any).activeTarget = 'nas';
         const outbox = DurableOutboxService.getInstance();
@@ -1895,6 +1900,7 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
             actorName: 'Floor Manager',
             actorRole: 'Factory Manager'
         });
+        tokenSpy.mockRestore();
 
         expect(resNonExistent.success).toBe(false);
         expect(resNonExistent.error).toContain(`Parent order "${nonExistentId}" does not exist in database or pending outbox.`);
@@ -1965,9 +1971,17 @@ describe('LE-SOFT: Smart Database Failover, Reliable Image Uploads & 1 GB Buffer
                 })
             }))
         };
+        // This scenario measures queue throughput with a controlled client. App
+        // startup may finish asynchronously and re-register its real NAS client
+        // while the test runs, making the result depend on network credentials.
+        const registerClients = outbox.registerClients.bind(outbox);
+        vi.spyOn(outbox, 'registerClients').mockImplementation((clients) => {
+            if (clients.nas === mockClient && clients.supabase === null) registerClients(clients);
+        });
         outbox.registerClients({ nas: mockClient, supabase: null });
+        const pressureRunId = Date.now();
         const operations = Array.from({ length: 160 }, (_, index) => ({
-            id: `pressure_${Date.now()}_${index}`,
+            id: `pressure_${pressureRunId}_${index}`,
             entityType: 'pressure_probe',
             operation: 'insert' as const,
             payload: { id: `row_${index}`, sequence: index },

@@ -119,9 +119,54 @@ function createStatefulSupabase() {
         return builder;
     };
 
+    const rpc = vi.fn(async (fn: string, args: any) => {
+        if (fn === 'le_make_desktop_advance_stage') {
+            const order = store.make_orders.find((o) => Number(o.id) === Number(args.p_order_id));
+            if (!order) return { data: null, error: { code: 'P0002', message: 'Order not found.' } };
+            if (order.production_hold && order.admin_approval_status !== 'approved') {
+                return { data: null, error: { code: '42501', message: 'Cannot advance production stage: Order is on Production Hold.' } };
+            }
+            const stages = ['Work in process', 'Production On Going', 'Primary QC', 'Color Ongoing (oven)', 'QC Final', 'Packaging', 'Ready to Ship', 'Delivered'];
+            const curIdx = stages.indexOf(order.status);
+            const targetIdx = stages.indexOf(args.p_target_stage);
+            if (targetIdx === -1) return { data: null, error: { code: '22023', message: 'Invalid production stage.' } };
+            if (curIdx < 0 && targetIdx !== 0) {
+                return { data: null, error: { code: '22023', message: 'Initial production stage must be "Work in process".' } };
+            }
+            if (curIdx < 0 && targetIdx === 0 && order.approval_status !== 'sales_approved') {
+                return { data: null, error: { code: '42501', message: 'Salesperson approval is required before the factory can start production.' } };
+            }
+            if (curIdx >= 0 && (targetIdx > curIdx + 1 || targetIdx < curIdx)) {
+                return { data: null, error: { code: '22023', message: 'Stages must be updated sequentially.' } };
+            }
+            order.status = args.p_target_stage;
+            order.current_stage = args.p_target_stage;
+            store.make_order_updates.push({ id: ++nextId, order_id: order.id, status: args.p_target_stage, stage: args.p_target_stage, note: args.p_note || '' });
+            return { data: { success: true, order_id: order.id, stage: args.p_target_stage, photo_url: args.p_photo_url || null }, error: null };
+        }
+        if (fn === 'le_make_desktop_approve_order') {
+            const order = store.make_orders.find((o) => Number(o.id) === Number(args.p_order_id));
+            if (!order) return { data: null, error: { code: 'P0002', message: 'Order not found.' } };
+            const has2331 = String(order.furniture_name || '').includes('2331') || order.approval_status === 'pending_pricing_review';
+            if (has2331 && (!args.p_override?.overrideReason || !(Number(args.p_override?.verifiedCost) > 0))) {
+                return { data: null, error: { code: '22023', message: 'Product 2331 requires an authorized administrative override with verified cost_price snapshot.' } };
+            }
+            if ((Number(order.amount_due || 0) > 0 || order.production_hold) && order.admin_approval_status !== 'approved') {
+                return { data: null, error: { code: '42501', message: 'Cannot approve order with unpaid balance / Production Hold.' } };
+            }
+            order.status = 'Placed';
+            order.approval_status = 'sales_approved';
+            order.is_approved = true;
+            store.make_order_versions.push({ id: ++nextId, order_id: order.id, version_number: order.current_version || 1 });
+            store.make_order_approvals.push({ id: ++nextId, order_id: order.id, version_number: order.current_version || 1, action: 'approved' });
+            return { data: { success: true, order_id: order.id, version: order.current_version || 1 }, error: null };
+        }
+        return { data: null, error: null };
+    });
+
     const client = {
         from,
-        rpc: vi.fn().mockResolvedValue({ data: null, error: null }),
+        rpc,
         channel: vi.fn(() => ({ send: vi.fn().mockResolvedValue({}) })),
         removeChannel: vi.fn(),
         auth: {
@@ -231,6 +276,7 @@ describe('Priority 1 — Legacy MAKE IPC Approval & Hold Bypass Remediation', ()
 
     beforeEach(() => {
         SessionManager.clearSession();
+        SessionManager.setOperatorSessionToken('synthetic-ipc-bypass-operator-token');
         resetStore();
     });
 

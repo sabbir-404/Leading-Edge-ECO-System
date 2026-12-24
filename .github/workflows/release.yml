@@ -9,12 +9,12 @@ on:
       version:
         description: 'Release version without leading v'
         required: true
-        default: '1.9.3-test.3'
+        default: '1.9.4'
       prerelease:
         description: 'Mark GitHub release as prerelease'
         type: boolean
         required: true
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -28,7 +28,76 @@ jobs:
         with:
           submodules: false
 
-      - name: Create Release Container (Prerelease-Safe)
+      - name: Enforce Release Signing Policy (One-Release Unsigned Exception for v1.9.4)
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "$RELEASE_VERSION" ]]; then
+            tag="v${RELEASE_VERSION}"
+          else
+            tag="v1.9.4"
+          fi
+          is_pre="false"
+          if [[ "$tag" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+            is_pre="true"
+          fi
+          # Explicit, authorized, ONE-RELEASE unsigned exception ONLY for v1.9.4.
+          # All future stable releases remain fail-closed requiring signing and notarization.
+          allow_unsigned_v194="false"
+          if [[ "$tag" == "v1.9.4" ]]; then
+            allow_unsigned_v194="true"
+          fi
+
+          has_win="false"
+          if [[ -n "${WIN_CSC_LINK:-}" && -n "${WIN_CSC_KEY_PASSWORD:-}" ]]; then
+            has_win="true"
+          fi
+          has_mac_cert="false"
+          if [[ -n "${CSC_LINK:-}" && -n "${CSC_KEY_PASSWORD:-}" ]]; then
+            has_mac_cert="true"
+          fi
+          has_mac_notary="false"
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+            has_mac_notary="true"
+          elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            has_mac_notary="true"
+          fi
+
+          echo "Release tag: $tag (prerelease=$is_pre, one_release_unsigned_exception=$allow_unsigned_v194)"
+          echo "Windows Authenticode secrets configured: $has_win"
+          echo "macOS Developer ID cert secrets configured: $has_mac_cert"
+          echo "macOS notarization secrets configured: $has_mac_notary"
+
+          if [[ "$is_pre" == "false" && "$allow_unsigned_v194" != "true" ]]; then
+            missing=()
+            [[ "$has_win" != "true" ]] && missing+=("WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD")
+            [[ "$has_mac_cert" != "true" ]] && missing+=("CSC_LINK + CSC_KEY_PASSWORD")
+            [[ "$has_mac_notary" != "true" ]] && missing+=("(APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER) OR (APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID)")
+            if (( ${#missing[@]} > 0 )); then
+              echo "::error::Stable release $tag blocked: missing required signing/notarization secrets: ${missing[*]}"
+              exit 1
+            fi
+          fi
+
+          if [[ "$allow_unsigned_v194" == "true" && ( "$has_win" != "true" || "$has_mac_cert" != "true" || "$has_mac_notary" != "true" ) ]]; then
+            echo "::warning::Authorized ONE-RELEASE unsigned exception active for $tag. Packages will be built UNSIGNED and clearly labeled in release notes."
+          fi
+
+      - name: Create Draft Release Container (Publish After Verification)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
@@ -41,7 +110,7 @@ jobs:
           elif [[ -n "$RELEASE_VERSION" ]]; then
             tag="v${RELEASE_VERSION}"
           else
-            tag="v1.9.3-test.3"
+            tag="v1.9.4"
           fi
 
           title="LE-SOFT ${tag#v}"
@@ -57,20 +126,50 @@ jobs:
               "" \
               "- Primary target: Windows x64 NSIS Installer (\`LESOFT-Setup-${tag#v}.exe\`)" \
               "- Secondary target: macOS Apple Silicon (\`LESOFT-${tag#v}-arm64.dmg\` / \`.zip\`)" \
-              "- Frozen \`v1.9.2\` release artifacts remain untouched." \
-              "- Marked as GitHub pre-release so production stable installs are not auto-upgraded." \
+              "- Frozen \`v1.9.2\` and prior \`v1.9.3-test.2\` release artifacts remain untouched." \
+              "- Marked as GitHub pre-release so production stable installs are not auto-upgraded." > "$notes_file"
+          elif [[ "$tag" == "v1.9.4" ]]; then
+            printf '%s\n' \
+              "## ⚠️ Temporary Unsigned Release Notice (One-Release Exception)" \
               "" \
-              "### Installation & Testing Notes" \
-              "1. Download and run \`LESOFT-Setup-${tag#v}.exe\` on Windows x64 (or \`.dmg\` on macOS)." \
-              "2. Activate with an Ed25519 V2 License Key for your Machine ID (\`LE-XXXX-XXXX-XXXX\`)." \
-              "3. Sign in with your TrueNAS ERP account (automatic workstation enrollment over Tailscale/LAN runs on first sign-in without manual NAS JWT entry)." > "$notes_file"
+              "- **Windows x64 packages are temporarily unsigned.** Microsoft Defender SmartScreen or other Windows security controls may warn or block installation." \
+              "- **macOS arm64 packages are not Developer ID signed or Apple notarized.** macOS Gatekeeper may block launching or installation." \
+              "- **In-app updating may be restricted by operating-system security controls** (especially on macOS, where automatic installation requires Developer ID signing; the app falls back to opening this official release page)." \
+              "- **Download packages only from this official GitHub release:** https://github.com/sabbir-404/Leading-Edge-ECO-System/releases/tag/v1.9.4" \
+              "- **Verify SHA-256 checksums** against \`SHA256SUMS-windows.txt\` and \`SHA256SUMS-macos.txt\` before installing." \
+              "- A future properly signed and notarized release will restore the intended trusted distribution experience. **Do not disable operating-system security globally.**" \
+              "" \
+              "## Included Desktop Fixes" \
+              "- **Phase 7A:** Strict IPC cost-field stripping for unauthorized roles, RBAC precedence fixes, secure Electron PDF/print worksheet workflow, Product Parts React Hook fix, drawing upload & preview." \
+              "- **Phase 8:** Dashboard \`get-users\` error isolation and parity hardening." \
+              "- **Phase 11:** User Management ACL loading fix (granted columns only + honest Retry error banners) and MAKE Product Parts sidebar/navigation restoration." \
+              "- **Updater:** Floating \`UpdateBanner\` and Settings manual-update button now open the validated official GitHub release page via allowlisted IPC instead of calling \`downloadUpdate()\` on unsigned macOS builds." \
+              "" \
+              "## Release Artifacts" \
+              "- **Windows x64 (unsigned):** \`LESOFT-Setup-1.9.4.exe\`, \`LESOFT-Setup-1.9.4.exe.blockmap\`, \`latest.yml\`, \`SHA256SUMS-windows.txt\`" \
+              "- **macOS arm64 (unsigned, unnotarized):** \`LESOFT-1.9.4-arm64.dmg\`, \`LESOFT-1.9.4-arm64-mac.zip\`, \`*.blockmap\`, \`latest-mac.yml\`, \`SHA256SUMS-macos.txt\`" \
+              "" \
+              "## Manual Verification & Installation" \
+              "1. Download the installer strictly from this release page." \
+              "2. Compare its SHA-256 hash against \`SHA256SUMS-windows.txt\` or \`SHA256SUMS-macos.txt\`." \
+              "3. Install over your existing LE-SOFT installation; your local database, configuration, encryption keys, and TrueNAS connection settings are preserved." \
+              "" \
+              "Prior releases (\`v1.9.2\`, \`v1.9.3-test.2\`, \`v1.9.3-test.3\`) remain untouched." > "$notes_file"
           else
-            printf 'LE-SOFT %s release.\n' "${tag#v}" > "$notes_file"
+            printf '%s\n' \
+              "LE-SOFT ${tag#v} (Stable Release)" \
+              "" \
+              "### Signed Release Artifacts" \
+              "- Windows x64 (Authenticode-signed, RFC 3161 timestamped): \`LESOFT-Setup-${tag#v}.exe\`, \`.blockmap\`, \`latest.yml\`, \`SHA256SUMS-windows.txt\`" \
+              "- macOS arm64 (Developer ID signed & Apple notarized): \`LESOFT-${tag#v}-arm64.dmg\`, \`.zip\`, \`.blockmap\`, \`latest-mac.yml\`, \`SHA256SUMS-macos.txt\`" > "$notes_file"
           fi
 
           if ! gh release view "$tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
             if [[ "$is_pre" == "true" ]]; then
               gh release create "$tag" --repo "$RELEASE_REPO" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file" --prerelease
+            elif [[ "$tag" == "v1.9.4" ]]; then
+              # Create as draft first so all assets, checksums, and metadata are independently verified before public promotion.
+              gh release create "$tag" --repo "$RELEASE_REPO" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file" --draft
             else
               gh release create "$tag" --repo "$RELEASE_REPO" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file"
             fi
@@ -132,10 +231,208 @@ jobs:
           CI: true
           LE_SOFT_ENVIRONMENT: testing
 
+      - name: Validate Windows Authenticode Signing Certificate
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ($env:RELEASE_VERSION) {
+            $tag = "v$env:RELEASE_VERSION"
+          } else {
+            $pkgVersion = (Get-Content package.json | ConvertFrom-Json).version
+            $tag = "v$pkgVersion"
+          }
+          $isPre = ($tag -match '-') -or ($env:INPUT_PRERELEASE -eq 'true')
+          $allowUnsignedV194 = ($tag -eq 'v1.9.4')
+
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -or [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)) {
+            if (-not $isPre -and -not $allowUnsignedV194) {
+              throw "Stable Windows release $tag requires WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD GitHub Actions secrets."
+            }
+            Write-Warning "Signing secrets absent for $tag (prerelease=$isPre, one_release_unsigned_exception=$allowUnsignedV194); building UNSIGNED Windows installer."
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP ("lesoft-win-sign-" + [Guid]::NewGuid().ToString('N') + ".pfx")
+          $createdTemp = $false
+          try {
+            if (Test-Path -LiteralPath $env:WIN_CSC_LINK) {
+              $pfxBytes = [System.IO.File]::ReadAllBytes($env:WIN_CSC_LINK)
+            } else {
+              $cleanB64 = ($env:WIN_CSC_LINK -replace '\s+', '')
+              try {
+                $pfxBytes = [System.Convert]::FromBase64String($cleanB64)
+              } catch {
+                throw "WIN_CSC_LINK is neither a valid local file path nor valid base64-encoded PFX content."
+              }
+            }
+            [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+            $createdTemp = $true
+
+            $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $env:WIN_CSC_KEY_PASSWORD, $flags)
+
+            if (-not $cert.HasPrivateKey) {
+              throw "Windows signing certificate does not contain a private key."
+            }
+            if ($cert.Subject -eq $cert.Issuer) {
+              throw "Self-signed certificate rejected ($($cert.Subject)). Use a CA-issued Code Signing certificate."
+            }
+
+            $now = [DateTime]::UtcNow
+            if ($now -lt $cert.NotBefore.ToUniversalTime()) {
+              throw "Windows signing certificate is not yet valid (NotBefore UTC: $($cert.NotBefore.ToUniversalTime().ToString('u')))."
+            }
+            if ($now -gt $cert.NotAfter.ToUniversalTime()) {
+              throw "Windows signing certificate has expired (NotAfter UTC: $($cert.NotAfter.ToUniversalTime().ToString('u')))."
+            }
+
+            $hasCodeSignEku = $false
+            foreach ($ext in $cert.Extensions) {
+              if ($ext -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+                foreach ($oid in $ext.EnhancedKeyUsages) {
+                  if ($oid.Value -eq '1.3.6.1.5.5.7.3.3') {
+                    $hasCodeSignEku = $true
+                  }
+                }
+              }
+            }
+            if (-not $hasCodeSignEku) {
+              throw "Windows signing certificate is missing Code Signing EKU (1.3.6.1.5.5.7.3.3)."
+            }
+
+            Write-Host "Windows Code Signing certificate validated:"
+            Write-Host "  Subject:    $($cert.Subject)"
+            Write-Host "  Issuer:     $($cert.Issuer)"
+            Write-Host "  Thumbprint: $($cert.Thumbprint)"
+            Write-Host "  Valid From: $($cert.NotBefore.ToUniversalTime().ToString('u'))"
+            Write-Host "  Valid To:   $($cert.NotAfter.ToUniversalTime().ToString('u'))"
+            Write-Host "  EKU Code Signing (1.3.6.1.5.5.7.3.3): True"
+            $cert.Dispose()
+          } finally {
+            if ($createdTemp -and (Test-Path -LiteralPath $pfxPath)) {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+
       - name: Build Windows Release
-        run: npm run dist
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ($env:RELEASE_VERSION) {
+            $tag = "v$env:RELEASE_VERSION"
+          } else {
+            $pkgVersion = (Get-Content package.json | ConvertFrom-Json).version
+            $tag = "v$pkgVersion"
+          }
+          $isPre = ($tag -match '-') -or ($env:INPUT_PRERELEASE -eq 'true')
+          $hasWinCreds = (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)) -and (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD))
+          $allowUnsignedV194 = ($tag -eq 'v1.9.4')
+
+          node build-electron.cjs
+          if ($hasWinCreds -or (-not $isPre -and -not $allowUnsignedV194)) {
+            npx electron-builder --win --publish never --config.forceCodeSigning=true
+          } else {
+            npx electron-builder --win --publish never --config.forceCodeSigning=false
+          }
+
+      - name: Verify Windows Authenticode Status & latest.yml
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ($env:RELEASE_VERSION) {
+            $tag = "v$env:RELEASE_VERSION"
+          } else {
+            $pkgVersion = (Get-Content package.json | ConvertFrom-Json).version
+            $tag = "v$pkgVersion"
+          }
+          $isPre = ($tag -match '-') -or ($env:INPUT_PRERELEASE -eq 'true')
+          $hasWinCreds = (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)) -and (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD))
+          $allowUnsignedV194 = ($tag -eq 'v1.9.4')
+          $requireSigned = $hasWinCreds -or (-not $isPre -and -not $allowUnsignedV194)
+
+          $exe = (Get-ChildItem release -Filter 'LESOFT-Setup-*.exe' | Select-Object -First 1).FullName
+          if (-not $exe) {
+            throw "Windows setup installer not found in release/"
+          }
+          $appExe = (Join-Path (Resolve-Path 'release').Path 'win-unpacked\LESOFT.exe')
+          $targets = @($exe)
+          if (Test-Path -LiteralPath $appExe) {
+            $targets += $appExe
+          }
+
+          foreach ($target in $targets) {
+            $sig = Get-AuthenticodeSignature -FilePath $target
+            Write-Host "Artifact: $target"
+            Write-Host "  Authenticode Status: $($sig.Status)"
+            Write-Host "  Status Message:      $($sig.StatusMessage)"
+            if ($requireSigned) {
+              if ($sig.Status -ne 'Valid') {
+                throw "MANDATORY SIGNING FAILURE: $target has Authenticode Status='$($sig.Status)' (expected 'Valid')."
+              }
+              if (-not $sig.SignerCertificate) {
+                throw "MANDATORY SIGNING FAILURE: $target is missing SignerCertificate."
+              }
+              if (-not $sig.TimeStamperCertificate) {
+                throw "MANDATORY SIGNING FAILURE: $target is missing RFC 3161 TimeStamperCertificate."
+              }
+              $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+              $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::Online
+              $chainValid = $chain.Build($sig.SignerCertificate)
+              if (-not $chainValid) {
+                $statuses = ($chain.ChainStatus | ForEach-Object { "$($_.Status): $($_.StatusInformation)" }) -join '; '
+                throw "MANDATORY SIGNING FAILURE: X.509 certificate chain validation failed for $target -> $statuses"
+              }
+              Write-Host "  Publisher Subject:   $($sig.SignerCertificate.Subject)"
+              Write-Host "  Issuer:              $($sig.SignerCertificate.Issuer)"
+              Write-Host "  Thumbprint:          $($sig.SignerCertificate.Thumbprint)"
+              Write-Host "  Valid To (UTC):      $($sig.SignerCertificate.NotAfter.ToUniversalTime().ToString('u'))"
+              Write-Host "  Timestamper:         $($sig.TimeStamperCertificate.Subject)"
+              Write-Host "  Chain Status:        Valid"
+            } else {
+              Write-Warning "UNSIGNED ARTIFACT (exception active for $tag): $target Authenticode Status=$($sig.Status)"
+            }
+          }
+
+          # Verify release/latest.yml matches the exact generated installer bytes
+          $latestRaw = Get-Content release/latest.yml -Raw
+          if ($latestRaw -notmatch 'sha512:\s*(\S+)') {
+            throw "release/latest.yml is missing required sha512 field."
+          }
+          $expectedSha512 = $Matches[1].Trim()
+          $actualBytes = [System.IO.File]::ReadAllBytes($exe)
+          $sha = [System.Security.Cryptography.SHA512]::Create()
+          $actualSha512 = [System.Convert]::ToBase64String($sha.ComputeHash($actualBytes))
+          $sha.Dispose()
+          if ($actualSha512 -ne $expectedSha512) {
+            throw "latest.yml SHA-512 mismatch! Expected $expectedSha512 but installer computes $actualSha512."
+          }
+          $exeName = [System.IO.Path]::GetFileName($exe)
+          if ($latestRaw -notmatch [Regex]::Escape($exeName)) {
+            throw "release/latest.yml does not reference installer filename '$exeName'."
+          }
+          Write-Host "Verified release/latest.yml matches exact Windows installer SHA-512 and filename ($exeName, size=$($actualBytes.Length) bytes)."
 
       - name: Run Windows NSIS Installer Smoke Test
         run: npm run test:installer
@@ -223,12 +520,232 @@ jobs:
           fi
           npx electron-builder install-app-deps
 
+      - name: Validate macOS Developer ID Signing & Notarization Prerequisites
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "$RELEASE_VERSION" ]]; then
+            tag="v${RELEASE_VERSION}"
+          else
+            pkg_version=$(node -p "require('./package.json').version")
+            tag="v${pkg_version}"
+          fi
+          is_pre="false"
+          if [[ "$tag" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+            is_pre="true"
+          fi
+          allow_unsigned_v194="false"
+          if [[ "$tag" == "v1.9.4" ]]; then
+            allow_unsigned_v194="true"
+          fi
+
+          has_cert="false"
+          if [[ -n "${CSC_LINK:-}" && -n "${CSC_KEY_PASSWORD:-}" ]]; then
+            has_cert="true"
+          fi
+          has_notary="false"
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+            has_notary="true"
+          elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            has_notary="true"
+          fi
+
+          echo "macOS Developer ID cert configured: $has_cert"
+          echo "macOS notarization configured: $has_notary"
+          if [[ "$is_pre" == "false" && "$allow_unsigned_v194" != "true" && ( "$has_cert" != "true" || "$has_notary" != "true" ) ]]; then
+            echo "::error::Stable macOS release $tag requires Developer ID signing (CSC_LINK, CSC_KEY_PASSWORD) and notarization."
+            exit 1
+          fi
+
+          if [[ "$has_cert" == "true" ]]; then
+            tmp_p12="$(mktemp "${RUNNER_TEMP}/lesoft-mac-cert-XXXXXX.p12")"
+            tmp_pem="$(mktemp "${RUNNER_TEMP}/lesoft-mac-cert-XXXXXX.pem")"
+            trap 'rm -f "$tmp_p12" "$tmp_pem"' EXIT
+            if [[ -f "${CSC_LINK}" ]]; then
+              cp "${CSC_LINK}" "$tmp_p12"
+            else
+              printf '%s' "${CSC_LINK}" | tr -d '[:space:]' | base64 --decode > "$tmp_p12"
+            fi
+            openssl pkcs12 -in "$tmp_p12" -passin env:CSC_KEY_PASSWORD -clcerts -nokeys -out "$tmp_pem"
+            openssl x509 -in "$tmp_pem" -noout -checkend 0
+            subject="$(openssl x509 -in "$tmp_pem" -noout -subject)"
+            issuer="$(openssl x509 -in "$tmp_pem" -noout -issuer)"
+            echo "macOS certificate $subject"
+            echo "macOS certificate $issuer"
+            if [[ "${subject#subject=}" == "${issuer#issuer=}" ]]; then
+              echo "::error::Self-signed macOS certificate rejected."
+              exit 1
+            fi
+            if [[ "$is_pre" == "false" && "$subject" != *"Developer ID Application"* ]]; then
+              echo "::error::Stable macOS release requires a 'Developer ID Application' certificate."
+              exit 1
+            fi
+          else
+            echo "::warning::Authorized ONE-RELEASE unsigned macOS build for $tag (no Developer ID cert or notarization)."
+          fi
+
       - name: Build macOS Release
-        run: npm run dist:mac
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "$RELEASE_VERSION" ]]; then
+            tag="v${RELEASE_VERSION}"
+          else
+            pkg_version=$(node -p "require('./package.json').version")
+            tag="v${pkg_version}"
+          fi
+          is_pre="false"
+          if [[ "$tag" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+            is_pre="true"
+          fi
+          allow_unsigned_v194="false"
+          if [[ "$tag" == "v1.9.4" ]]; then
+            allow_unsigned_v194="true"
+          fi
+
+          has_cert="false"
+          if [[ -n "${CSC_LINK:-}" && -n "${CSC_KEY_PASSWORD:-}" ]]; then
+            has_cert="true"
+          fi
+          has_notary="false"
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+            has_notary="true"
+          elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            has_notary="true"
+          fi
+
+          # Support APPLE_API_KEY stored as inline .p8 contents or base64 in GitHub Secrets.
+          tmp_key=""
+          cleanup() {
+            if [[ -n "$tmp_key" && -f "$tmp_key" ]]; then rm -f "$tmp_key"; fi
+          }
+          trap cleanup EXIT
+          if [[ -n "${APPLE_API_KEY:-}" && ! -f "${APPLE_API_KEY}" ]]; then
+            tmp_key="$(mktemp "${RUNNER_TEMP}/AuthKey_XXXXXX.p8")"
+            if [[ "$APPLE_API_KEY" == *"BEGIN PRIVATE KEY"* ]]; then
+              printf '%s\n' "$APPLE_API_KEY" > "$tmp_key"
+            else
+              printf '%s' "$APPLE_API_KEY" | base64 --decode > "$tmp_key"
+            fi
+            chmod 600 "$tmp_key"
+            export APPLE_API_KEY="$tmp_key"
+          fi
+
+          node build-electron.cjs
+          if [[ "$has_cert" == "true" && "$has_notary" == "true" ]]; then
+            npx electron-builder --mac --publish never --config.forceCodeSigning=true
+          elif [[ "$is_pre" == "false" && "$allow_unsigned_v194" != "true" ]]; then
+            echo "::error::Refusing to build unsigned stable macOS release $tag."
+            exit 1
+          else
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+            npx electron-builder --mac --publish never \
+              --config.forceCodeSigning=false \
+              --config.mac.notarize=false \
+              --config.mac.hardenedRuntime=false \
+              --config.mac.identity=null
+          fi
+
+      - name: Verify macOS Signature Status & latest-mac.yml
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          RELEASE_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! -s release/latest-mac.yml ]] || ! grep -q 'sha512:' release/latest-mac.yml; then
+            echo "::error::release/latest-mac.yml is missing or lacks sha512 metadata."
+            exit 1
+          fi
+          dmg="$(ls release/*.dmg | head -n 1)"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "$RELEASE_VERSION" ]]; then
+            tag="v${RELEASE_VERSION}"
+          else
+            pkg_version=$(node -p "require('./package.json').version")
+            tag="v${pkg_version}"
+          fi
+          is_pre="false"
+          if [[ "$tag" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+            is_pre="true"
+          fi
+          allow_unsigned_v194="false"
+          if [[ "$tag" == "v1.9.4" ]]; then
+            allow_unsigned_v194="true"
+          fi
+          has_signed_creds="false"
+          if [[ -n "${CSC_LINK:-}" && -n "${CSC_KEY_PASSWORD:-}" && ( ( -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ) || ( -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ) ) ]]; then
+            has_signed_creds="true"
+          fi
+
+          if [[ "$has_signed_creds" == "true" || ( "$is_pre" == "false" && "$allow_unsigned_v194" != "true" ) ]]; then
+            codesign --verify --deep --strict --verbose=2 "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+            xcrun stapler validate "$dmg"
+
+            mnt="$(mktemp -d "${RUNNER_TEMP}/lesoft-dmg-check-XXXXXX")"
+            trap 'hdiutil detach "$mnt" -quiet 2>/dev/null || true; rm -rf "$mnt"' EXIT
+            hdiutil attach "$dmg" -mountpoint "$mnt" -nobrowse -readonly -quiet
+            app_path="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n 1)"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            spctl --assess --type execute --verbose=2 "$app_path"
+            xcrun stapler validate "$app_path"
+          else
+            echo "::warning::UNSIGNED macOS ARTIFACT (one-release exception for $tag) — reporting actual signature status:"
+            codesign -dv --verbose=2 "$dmg" 2>&1 || true
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg" 2>&1 || true
+          fi
+
+          node -e "
+            const fs = require('fs');
+            const crypto = require('crypto');
+            const path = require('path');
+            const yaml = require('js-yaml');
+            const doc = yaml.load(fs.readFileSync('release/latest-mac.yml', 'utf8'));
+            for (const f of doc.files || []) {
+              const p = path.join('release', f.url);
+              if (!fs.existsSync(p)) throw new Error('Missing file listed in latest-mac.yml: ' + p);
+              const actual = crypto.createHash('sha512').update(fs.readFileSync(p)).digest('base64');
+              if (actual !== f.sha512) throw new Error('SHA-512 mismatch for ' + f.url);
+              console.log('Verified ' + f.url + ' (' + fs.statSync(p).size + ' bytes, SHA-512 exact match)');
+            }
+          "
 
       - name: Generate macOS SHA-256 Checksums
         run: |
-          shasum -a 256 release/*.dmg release/*.zip release/latest-mac.yml | sed 's|release/||g' > release/SHA256SUMS-macos.txt
+          shasum -a 256 release/*.dmg release/*.zip release/*.blockmap release/latest-mac.yml | sed 's|release/||g' > release/SHA256SUMS-macos.txt
           cat release/SHA256SUMS-macos.txt
 
       - name: Publish macOS Release Assets
@@ -250,6 +767,7 @@ jobs:
           gh release upload "$tag" \
             release/*.dmg \
             release/*.zip \
+            release/*.blockmap \
             release/latest-mac.yml \
             release/SHA256SUMS-macos.txt \
             --repo "$RELEASE_REPO" \
@@ -262,6 +780,7 @@ jobs:
           path: |
             LE-SOFT/release/*.dmg
             LE-SOFT/release/*.zip
+            LE-SOFT/release/*.blockmap
             LE-SOFT/release/latest-mac.yml
             LE-SOFT/release/SHA256SUMS-macos.txt
           if-no-files-found: warn

@@ -20,16 +20,23 @@ export const useKeyboardShortcuts = (shortcuts: ShortcutMap) => {
         const handleKeyDown = (event: KeyboardEvent) => {
             const latestShortcuts = shortcutsRef.current;
 
-            // Check if user is typing in an input/textarea
-            const target = event.target as HTMLElement;
-            const isInput =
-                target.tagName === 'INPUT' ||
-                target.tagName === 'TEXTAREA' ||
-                target.isContentEditable;
+            // Check if user is typing in an input/textarea/select
+            const target = event.target as HTMLElement | null;
+            const isInput = Boolean(
+                target && (
+                    target.tagName === 'INPUT' ||
+                    target.tagName === 'TEXTAREA' ||
+                    target.tagName === 'SELECT' ||
+                    target.isContentEditable
+                )
+            );
 
-            // Esc should always work to close modals even if in input
+            // Never navigate backward via global Escape while typing inside an input or while a modal/overlay is open
             if (event.key === 'Escape') {
-                if (latestShortcuts['Escape']) {
+                const hasOpenOverlay = Boolean(
+                    document.querySelector('[role="dialog"], .modal-overlay, .le-make-modal-backdrop, .make-tutorial-overlay, .profile-modal-overlay')
+                );
+                if (!isInput && !hasOpenOverlay && latestShortcuts['Escape']) {
                     latestShortcuts['Escape']();
                 }
                 return;

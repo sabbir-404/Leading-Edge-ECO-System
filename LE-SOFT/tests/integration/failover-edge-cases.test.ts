@@ -178,7 +178,7 @@ describe('Failover & Replication Edge Cases — 15 Scenario Regression Suite (Ph
     });
 
     // ─── SCENARIO 3 ────────────────────────────────────────────────────────
-    it('Scenario 3: Supabase Cloud returns 42501 (RLS denied) classified as authorization error, not network timeout', () => {
+    it('Scenario 3: SQLSTATE 42501 (RLS denied) is an authorization error, not a network timeout', () => {
         const rlsError = {
             status: 403,
             code: '42501',

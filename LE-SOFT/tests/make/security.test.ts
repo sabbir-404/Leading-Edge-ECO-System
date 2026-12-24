@@ -10,6 +10,7 @@ vi.mock('../../electron/supabase', () => {
     return {
         supabase: {
             from: vi.fn(),
+            rpc: vi.fn(),
             storage: {
                 from: vi.fn()
             }
@@ -21,6 +22,13 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
     beforeEach(() => {
         SessionManager.clearSession();
         vi.clearAllMocks();
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
+        vi.mocked(supabase.rpc).mockResolvedValue({ data: { success: true, id: 888, order_number: 'MAKE-2026-888001' }, error: null } as any);
+        const itemRead: any = {};
+        itemRead.select = vi.fn(() => itemRead);
+        itemRead.eq = vi.fn(() => itemRead);
+        itemRead.order = vi.fn().mockResolvedValue({ data: [], error: null });
+        vi.mocked(supabase.from).mockReturnValue(itemRead);
     });
 
     describe('1. Session Management & Identity Boundary', () => {
@@ -202,6 +210,7 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
                 furniture_name: 'Custom Reception Desk',
                 customer_name: 'Alpha Corporate',
                 customer_phone: '+880 1711 000001',
+                idempotency_key: '8b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2240',
                 priority: 'High' as const,
                 items: [
                     {
@@ -213,46 +222,16 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
                 ]
             };
 
-            let deleteCalledOnOrderId: number | null = null;
-
-            (supabase.from as any).mockImplementation((table: string) => {
-                if (table === 'billing_customers') {
-                    return createCustomerMock();
-                }
-                if (table === 'make_orders') {
-                    return {
-                        insert: vi.fn().mockReturnThis(),
-                        select: vi.fn().mockReturnThis(),
-                        single: vi.fn().mockResolvedValue({
-                            data: { id: 999, order_number: 'MAKE-2026-999001' },
-                            error: null
-                        }),
-                        delete: vi.fn().mockImplementation(() => ({
-                            eq: vi.fn().mockImplementation((col: string, val: any) => {
-                                if (col === 'id') deleteCalledOnOrderId = val;
-                                return Promise.resolve({ error: null });
-                            })
-                        }))
-                    };
-                }
-                if (table === 'make_order_items') {
-                    return {
-                        insert: vi.fn().mockReturnThis(),
-                        select: vi.fn().mockResolvedValue({
-                            data: null,
-                            error: { message: 'Foreign key violation: invalid spec_id' }
-                        })
-                    };
-                }
-                return {};
-            });
+            vi.mocked(supabase.rpc).mockResolvedValue({ data: null, error: { message: 'simulated atomic item write failure' } } as any);
 
             const result = await MakeOrderService.createOrder(orderInput, actorSession);
 
             expect(result.success).toBe(false);
-            expect(result.error).toContain('Order creation rolled back due to item insertion error');
-            // Verify rollback was executed on the created order ID
-            expect(deleteCalledOnOrderId).toBe(999);
+            expect(result.error).toContain('simulated atomic item write failure');
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_create_order', expect.objectContaining({
+                p_session_token: 'synthetic-test-operator-session',
+                p_order_idempotency_key: orderInput.idempotency_key
+            }));
         });
 
         it('should successfully complete order creation when header and items succeed', async () => {
@@ -267,6 +246,7 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
                 furniture_name: 'Executive Credenza',
                 customer_name: 'Beta Industries',
                 customer_phone: '', // Optional empty phone
+                idempotency_key: '9b7e6fc8-21e9-4d5b-8ce4-a3f54a0f2241',
                 priority: 'Normal' as const,
                 items: [
                     {
@@ -278,49 +258,12 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
                 ]
             };
 
-            let deleteCalled = false;
-
-            (supabase.from as any).mockImplementation((table: string) => {
-                if (table === 'billing_customers') {
-                    return createCustomerMock();
-                }
-                if (table === 'make_orders') {
-                    return {
-                        insert: vi.fn().mockReturnThis(),
-                        select: vi.fn().mockReturnThis(),
-                        single: vi.fn().mockResolvedValue({
-                            data: { id: 888, order_number: 'MAKE-2026-888001' },
-                            error: null
-                        }),
-                        delete: vi.fn().mockImplementation(() => {
-                            deleteCalled = true;
-                            return { eq: vi.fn().mockResolvedValue({ error: null }) };
-                        })
-                    };
-                }
-                if (table === 'make_order_items') {
-                    return {
-                        insert: vi.fn().mockReturnThis(),
-                        select: vi.fn().mockResolvedValue({
-                            data: [{ id: 10, product_name: 'Credenza Unit' }],
-                            error: null
-                        })
-                    };
-                }
-                if (table === 'make_order_updates') {
-                    return {
-                        insert: vi.fn().mockResolvedValue({ error: null })
-                    };
-                }
-                return {};
-            });
-
             const result = await MakeOrderService.createOrder(orderInput, actorSession);
 
             expect(result.success).toBe(true);
             expect(result.id).toBe(888);
-            expect(result.order_number).toMatch(/^MAKE-\d{4}-\d{6}$/);
-            expect(deleteCalled).toBe(false);
+            expect(result.order_number).toBe('MAKE-2026-888001');
+            expect(supabase.rpc).toHaveBeenCalledWith('le_make_desktop_create_order', expect.objectContaining({ p_order_idempotency_key: orderInput.idempotency_key }));
         });
 
         it('should reject order creation if customer_name is missing or whitespace', async () => {
@@ -376,41 +319,11 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
                 role: 'designer'
             };
 
-            (supabase.from as any).mockImplementation((table: string) => {
-                if (table === 'billing_customers') {
-                    return createCustomerMock();
-                }
-                if (table === 'make_orders') {
-                    return {
-                        insert: vi.fn().mockReturnThis(),
-                        select: vi.fn().mockReturnThis(),
-                        single: vi.fn().mockResolvedValue({
-                            data: { id: 777, order_number: 'MAKE-2026-777001' },
-                            error: null
-                        })
-                    };
-                }
-                if (table === 'make_order_items') {
-                    return {
-                        insert: vi.fn().mockReturnThis(),
-                        select: vi.fn().mockResolvedValue({
-                            data: [{ id: 1, product_name: 'Table' }],
-                            error: null
-                        })
-                    };
-                }
-                if (table === 'make_order_updates') {
-                    return {
-                        insert: vi.fn().mockResolvedValue({ error: null })
-                    };
-                }
-                return {};
-            });
-
             // 1. Without phone (undefined)
             const res1 = await MakeOrderService.createOrder({
                 furniture_name: 'Table 1',
                 customer_name: 'Client Alpha',
+                idempotency_key: 'aa7e6fc8-21e9-4d5b-8ce4-a3f54a0f2242',
                 priority: 'Normal' as const,
                 items: [{ product_name: 'Table', quantity: 1 }]
             }, actorSession);
@@ -421,6 +334,7 @@ describe('MAKE V1 — Security & Hardened Boundary Tests', () => {
                 furniture_name: 'Table 2',
                 customer_name: 'Client Beta',
                 customer_phone: '+880 1712 345678',
+                idempotency_key: 'bb7e6fc8-21e9-4d5b-8ce4-a3f54a0f2243',
                 priority: 'Normal' as const,
                 items: [{ product_name: 'Table', quantity: 1 }]
             }, actorSession);

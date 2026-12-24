@@ -45,10 +45,6 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
 // ordered pipeline for the visual stepper
 const PIPELINE = ['pending_payment', 'paid', 'packaging', 'ready_to_ship', 'out_for_delivery', 'delivered'];
 
-const userRole = localStorage.getItem('user_role') || 'admin';
-const userName = localStorage.getItem('user_name') || 'Admin';
-const allowedStatuses = ROLE_PERMISSIONS[userRole] || [];
-
 // ── Helpers ────────────────────────────────────────────────────────────────
 function nextActionRole(currentStatus: string): { roleLabel: string; color: string } | null {
     const nextStatuses = STATUS_FLOW[currentStatus] || [];
@@ -135,6 +131,9 @@ function printShippingLabel(s: any) {
 
 // ── Component ──────────────────────────────────────────────────────────────
 const ShippingDashboard: React.FC = () => {
+    const userRole = (localStorage.getItem('user_role') || '').trim().toLowerCase();
+    const userName = localStorage.getItem('user_name') || '';
+    const allowedStatuses = ROLE_PERMISSIONS[userRole === 'superadmin' || userRole === 'manager' ? 'admin' : userRole] || [];
     const [shipments, setShipments] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [filter, setFilter] = useState('all');

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { X, Plus, Upload, RotateCcw, Check, RefreshCw, AlertCircle } from 'lucide-react';
-import { canManageGlobalProductAttributes, getUserPricingPermissions } from '../../../utils/permissions';
+import { X, Plus, Upload, RotateCcw, Check, RefreshCw, AlertCircle, Layers } from 'lucide-react';
+import { canManageGlobalProductAttributes, canViewProductParts, getUserPricingPermissions } from '../../../utils/permissions';
+import { ProductPartsPanel } from './ProductPartsPanel';
 import { clearProductFormDraft, hasMeaningfulDraftContent, saveProductCatalogDraft } from '../../../utils/productCatalogDraft';
 import { resolveImageSrc, handleImageLoadError } from '../../../utils/imageSrc';
 import { formatSizeDisplay } from '../../../utils/formatSize';
@@ -71,6 +72,7 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
   const [inlineAttrExtra, setInlineAttrExtra] = useState('');
 
   const [saving, setSaving] = useState(false);
+  const [showPartsModal, setShowPartsModal] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [uploadState, setUploadState] = useState<{ status: 'idle' | 'uploading' | 'success' | 'error'; error?: string | null }>({ status: 'idle' });
   const [uploadingBlueprint, setUploadingBlueprint] = useState(false);
@@ -1121,7 +1123,16 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.5rem', flexWrap: 'wrap', gap: '8px' }}>
-            <div>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              {formData.id && canViewProductParts() && (
+                <button
+                  type="button"
+                  onClick={() => setShowPartsModal(true)}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 12px', background: '#fef1e8', border: '1px solid #fdba74', borderRadius: '8px', color: '#c2410c', cursor: 'pointer', fontSize: '0.8rem', fontWeight: 700 }}
+                >
+                  <Layers size={14} /> Manufacturing Parts &amp; Costing
+                </button>
+              )}
               {!formData.id && (
                 <button
                   type="button"
@@ -1152,6 +1163,19 @@ export const ProductCreateModal: React.FC<ProductCreateModalProps> = ({
           </div>
         </form>
       </div>
+      {formData.id && showPartsModal && (
+        <ProductPartsPanel
+          isOpen={showPartsModal}
+          productId={Number(formData.id)}
+          productName={formData.product_name || 'Catalog Product'}
+          productCode={formData.product_code || ''}
+          onClose={() => setShowPartsModal(false)}
+          onSaved={() => {
+            setShowPartsModal(false);
+            onSuccess(formData);
+          }}
+        />
+      )}
     </div>
   );
 };

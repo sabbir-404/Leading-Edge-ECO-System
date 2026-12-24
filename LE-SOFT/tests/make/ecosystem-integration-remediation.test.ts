@@ -6,6 +6,7 @@ import path from 'path';
 
 import { supabase, failoverEngine, saveSupabaseConfig, reinitSupabaseClients, getNasStorageAuthHeaders } from '../../electron/supabase';
 import { MakeOrderService } from '../../electron/services/make/MakeOrderService';
+import { SessionManager } from '../../electron/session-manager';
 import { DurableOutboxService } from '../../electron/services/outbox/DurableOutboxService';
 import { DurableUploadService } from '../../electron/services/media/DurableUploadService';
 import { SupabaseQuotaManager } from '../../electron/services/quota/SupabaseQuotaManager';
@@ -98,6 +99,7 @@ function createStatefulOrderSupabaseMock(options?: { failHeaderUpdate?: { code?:
     const audits: any[] = [];
     const updates: any[] = [];
     const capturedHeaderUpdatePayloads: any[] = [];
+    const capturedPricingRpcCalls: Array<{ name: string; args: any }> = [];
 
     const tableStore: Record<string, any[]> = {
         make_orders: [orderRow],
@@ -182,10 +184,18 @@ function createStatefulOrderSupabaseMock(options?: { failHeaderUpdate?: { code?:
         return builder;
     };
 
+    const rpcMock = vi.fn(async (name: string, args: any) => {
+        capturedPricingRpcCalls.push({ name, args });
+        return options?.failHeaderUpdate
+            ? { data: null, error: options.failHeaderUpdate } as any
+            : { data: { success: true }, error: null } as any;
+    });
     const mockClient: any = {
         from: vi.fn((table: string) => createBuilder(table)),
+        rpc: rpcMock,
     };
     const queryClientSpy = vi.spyOn(failoverEngine, 'getActiveQueryClient').mockReturnValue(mockClient);
+    const activeClientSpy = vi.spyOn(failoverEngine, 'getActiveClient').mockReturnValue(mockClient);
     const execWriteSpy = vi.spyOn(failoverEngine, 'executeWrite').mockImplementation(
         async (writeFn: (client: any) => any) => writeFn(mockClient)
     );
@@ -195,8 +205,10 @@ function createStatefulOrderSupabaseMock(options?: { failHeaderUpdate?: { code?:
     return {
         tableStore,
         capturedHeaderUpdatePayloads,
+        capturedPricingRpcCalls,
         restore: () => {
             queryClientSpy.mockRestore();
+            activeClientSpy.mockRestore();
             execWriteSpy.mockRestore();
         },
     };
@@ -214,6 +226,7 @@ describe('Ecosystem Integration Remediation — P0/P1 Desktop Regressions', () =
     beforeEach(() => {
         DurableOutboxService.getInstance().stopWorker();
         DurableUploadService.getInstance().stopWorker();
+        SessionManager.setOperatorSessionToken('synthetic-test-operator-session');
     });
 
     afterEach(() => {
@@ -229,38 +242,34 @@ describe('Ecosystem Integration Remediation — P0/P1 Desktop Regressions', () =
         }
     });
 
-    it('P0-DT-1a: alterOrder recomputes valid make_orders columns and never emits phantom cost/sale/balance fields', async () => {
-        const { tableStore, capturedHeaderUpdatePayloads } = createStatefulOrderSupabaseMock();
+    it('P0-DT-1a: alterOrder routes atomically through le_make_desktop_alter_order without direct header patches', async () => {
+        const { capturedHeaderUpdatePayloads, capturedPricingRpcCalls } = createStatefulOrderSupabaseMock();
 
         const res = await MakeOrderService.alterOrder(
             501,
             { quantity: 3 },
             'Designer One',
             'furniture_designer',
-            { userId: 2, username: 'designer', fullName: 'Designer One', role: 'furniture_designer' },
-            'Customer increased desk quantity to 3'
+            undefined,
+            'Customer increased desk quantity to 3',
+            { userId: 2, username: 'designer', fullName: 'Designer One', role: 'furniture_designer' }
         );
 
         expect(res.success).toBe(true);
-        expect(capturedHeaderUpdatePayloads.length).toBe(1);
-        const hdr = capturedHeaderUpdatePayloads[0];
-        expect(hdr.quantity).toBe(3);
-        expect(hdr.cost_price).toBe(12000);
-        expect(hdr.sale_price).toBe(30000);
-        expect(hdr.final_price).toBe(30000);
-        expect(hdr.amount_due).toBe(25000);
-        expect(hdr.payment_status).toBe('partial');
-        expect(hdr.production_hold).toBe(true);
-        expect(hdr).not.toHaveProperty('total_cost_price');
-        expect(hdr).not.toHaveProperty('total_sale_price');
-        expect(hdr).not.toHaveProperty('remaining_balance');
-        expect(tableStore.make_order_items[0].quantity).toBe(3);
-        expect(tableStore.make_order_versions.length).toBe(2);
+        expect(capturedHeaderUpdatePayloads).toHaveLength(0);
+        expect(capturedPricingRpcCalls).toHaveLength(1);
+        expect(capturedPricingRpcCalls[0].name).toBe('le_make_desktop_alter_order');
+        expect(capturedPricingRpcCalls[0].args).toMatchObject({
+            p_session_token: 'synthetic-test-operator-session',
+            p_order_id: 501,
+            p_header_changes: { quantity: 3 },
+            p_reason: 'Customer increased desk quantity to 3'
+        });
     });
 
-    it('P0-DT-1b: alterOrder atomically rolls back item, version snapshot, and audit rows if make_orders header update fails', async () => {
+    it('P0-DT-1b: alterOrder fails closed atomically with zero partial client writes when RPC fails', async () => {
         const { tableStore } = createStatefulOrderSupabaseMock({
-            failHeaderUpdate: { code: '42703', message: 'simulated header update failure' },
+            failHeaderUpdate: { code: '42703', message: 'simulated atomic alteration failure' },
         });
 
         const res = await MakeOrderService.alterOrder(
@@ -268,18 +277,19 @@ describe('Ecosystem Integration Remediation — P0/P1 Desktop Regressions', () =
             { quantity: 4 },
             'Designer One',
             'furniture_designer',
-            { userId: 2, username: 'designer', fullName: 'Designer One', role: 'furniture_designer' },
-            'Header failure rollback test'
+            undefined,
+            'Header failure rollback test',
+            { userId: 2, username: 'designer', fullName: 'Designer One', role: 'furniture_designer' }
         );
 
         expect(res.success).toBe(false);
-        expect(res.error).toContain('simulated header update failure');
+        expect(res.error).toContain('simulated atomic alteration failure');
         expect(tableStore.make_order_items[0].quantity).toBe(1);
         expect(tableStore.make_order_versions.length).toBe(1);
         expect(tableStore.make_order_alteration_log.length).toBe(0);
     });
 
-    it('P0-DT-1c & P1-WP+DT-1: saveDesignerSpecsAndPricing syncs final_price/amount_due/production_hold and rolls back on header failure', async () => {
+    it('P0-DT-1c & P1-WP+DT-1: saveDesignerSpecsAndPricing routes through single atomic RPC and fails closed on error', async () => {
         const okMock = createStatefulOrderSupabaseMock();
         const okRes = await MakeOrderService.saveDesignerSpecsAndPricing({
             orderId: 501,
@@ -303,9 +313,9 @@ describe('Ecosystem Integration Remediation — P0/P1 Desktop Regressions', () =
             },
         });
         expect(okRes.success).toBe(true);
-        expect(okMock.capturedHeaderUpdatePayloads[0].final_price).toBe(25000);
-        expect(okMock.capturedHeaderUpdatePayloads[0].amount_due).toBe(20000);
-        expect(okMock.capturedHeaderUpdatePayloads[0].production_hold).toBe(true);
+        expect(okMock.capturedPricingRpcCalls[0].name).toBe('le_make_desktop_save_pricing_and_specs');
+        expect(okMock.capturedPricingRpcCalls[0].args.p_cost_price).toBe('12000.00');
+        expect(okMock.capturedPricingRpcCalls[0].args.p_sale_price).toBe('25000.00');
 
         okMock.restore();
 
